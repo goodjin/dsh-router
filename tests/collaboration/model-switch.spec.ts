@@ -118,7 +118,7 @@ async function harness(options?: {
   }
 }
 
-function errorEvent(code: string, turn = 1, extra?: { status?: number; message?: string; providerRetryAfterMs?: number }): unknown {
+function errorEvent(code: string, turn = 1, extra?: { status?: number; message?: string; providerRetryAfterMs?: number; retryAfterMs?: number; retryAfter?: number }): unknown {
   return {
     type: 'turn/end',
     turn,
@@ -129,12 +129,14 @@ function errorEvent(code: string, turn = 1, extra?: { status?: number; message?:
         message: extra?.message ?? `${code} 失败`,
         status: extra?.status,
         providerRetryAfterMs: extra?.providerRetryAfterMs,
+        retryAfterMs: extra?.retryAfterMs,
+        retryAfter: extra?.retryAfter,
       },
     },
   }
 }
 
-async function endTurn(h: Harness, code: string, turn = 1, extra?: { status?: number; message?: string; providerRetryAfterMs?: number }): Promise<void> {
+async function endTurn(h: Harness, code: string, turn = 1, extra?: { status?: number; message?: string; providerRetryAfterMs?: number; retryAfterMs?: number; retryAfter?: number }): Promise<void> {
   await h.switcher.onSessionEvent({ id: CHILD }, errorEvent(code, turn, extra))
 }
 
@@ -598,14 +600,30 @@ describe('模型熔断：出错记熔断，回退链跳过熔断中的候选', (
     }
   })
 
-  it('配额 / 限流 → 5 分钟；带 Retry-After 时以它为准', async () => {
+  it('配额 / 限流 → 默认 5 小时；带明确 Retry-After 时以它为准', async () => {
     const h = await harness()
     await endTurn(h, 'RATE_LIMIT', 1, { status: 429 })
-    expect(h.breakers.get(breakerKey('deepseek', 'deepseek-chat'))?.durationMs).toBe(5 * 60_000)
+    const state = h.breakers.get(breakerKey('deepseek', 'deepseek-chat'))
+    expect(state?.durationMs).toBe(5 * 60 * 60_000)
+    expect(state?.durationSource).toBe('default')
 
     const withRetry = await harness()
-    await endTurn(withRetry, 'RATE_LIMIT', 1, { status: 429, providerRetryAfterMs: 120_000 })
-    expect(withRetry.breakers.get(breakerKey('deepseek', 'deepseek-chat'))?.durationMs).toBe(120_000)
+    await endTurn(withRetry, 'RATE_LIMIT', 1, { status: 429, providerRetryAfterMs: 5 * 60 * 60_000 })
+    const retryState = withRetry.breakers.get(breakerKey('deepseek', 'deepseek-chat'))
+    expect(retryState?.durationMs).toBe(5 * 60 * 60_000)
+    expect(retryState?.durationSource).toBe('provider')
+  })
+
+  it('消息里的真实重置窗口进入熔断状态与切换报告', async () => {
+    const h = await harness()
+    await endTurn(h, 'RATE_LIMIT', 1, { status: 429, message: 'Quota resets in 5h12m' })
+    const state = h.breakers.get(breakerKey('deepseek', 'deepseek-chat'))
+    expect(state?.durationMs).toBe(5 * 60 * 60_000 + 12 * 60_000)
+    expect(state?.durationSource).toBe('message')
+    const written = await reports(h)
+    expect(written).toHaveLength(1)
+    expect(written[0]!.body).toContain('来源=消息解析')
+    expect(written[0]!.body).toContain('5 小时 12 分钟')
   })
 
   it('传输 / 超时 / 5xx → 60 秒', async () => {
@@ -654,6 +672,7 @@ describe('模型熔断：出错记熔断，回退链跳过熔断中的候选', (
     expect(written[0]!.body).toContain('熔断：deepseek/deepseek-chat')
     expect(written[0]!.body).toContain('code=AUTH')
     expect(written[0]!.body).toContain('类别=auth')
+    expect(written[0]!.body).toContain('来源=类别默认')
     expect(written[0]!.body).toContain('30 分钟')
   })
 
@@ -676,6 +695,7 @@ describe('模型熔断：出错记熔断，回退链跳过熔断中的候选', (
     // 被熔断跳过的候选要写进报告，别让人以为没试过。
     expect(switched!.body).toContain('被熔断跳过的候选')
     expect(switched!.body).toContain('p/m2：熔断中已跳过')
+    expect(switched!.body).toContain('来源=类别默认')
   })
 
   it('剩下的候选都在熔断中 → 受阻并写明跳过了谁', async () => {

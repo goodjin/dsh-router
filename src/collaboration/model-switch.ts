@@ -16,7 +16,7 @@ import {
   breakerKey,
   clearBreaker,
   formatBreakerLine,
-  formatUntil,
+  formatBreakerTiming,
   isTripped,
   tripBreaker,
   type BreakerTable,
@@ -106,6 +106,9 @@ interface TurnError {
   code?: unknown
   status?: unknown
   message?: unknown
+  providerRetryAfterMs?: unknown
+  retryAfterMs?: unknown
+  retryAfter?: unknown
 }
 
 function warn(error: unknown): void {
@@ -202,7 +205,7 @@ export function createModelSwitch(deps: ModelSwitchDeps): ModelSwitchController 
 
   /**
    * 记一次熔断：这一轮的模型用不了（除 INVALID_REQUEST 且模型仍在目录里——那是请求本身的问题）。
-   * 按错误类别给时长（鉴权 30 分钟 / 配额 5 分钟 / 传输 60 秒 / 其余 2 分钟）。
+   * 按明确的重置时间或错误类别给时长（鉴权默认 30 分钟 / 配额默认 5 小时 / 传输默认 60 秒 / 其余默认 2 分钟）。
    */
   const trip = (candidate: RoleModelCandidate, error: TurnError): void => {
     if (deps.breakers === undefined) return
@@ -228,8 +231,8 @@ export function createModelSwitch(deps: ModelSwitchDeps): ModelSwitchController 
     if (list.length === 0) return []
     return list.map((candidate) => {
       const state = deps.breakers?.get(breakerKey(candidate.provider, candidate.model))
-      const until = state === undefined ? '熔断状态未知' : `熔断至 ${formatUntil(state.until)}`
-      return `- ${formatPair(candidate)}：熔断中已跳过（${until}）`
+      const timing = state === undefined ? '熔断状态未知' : formatBreakerTiming(state)
+      return `- ${formatPair(candidate)}：熔断中已跳过（${timing}）`
     })
   }
 

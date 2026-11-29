@@ -10,8 +10,12 @@
 
 **2026-11-29 修订二（用户定，勿改口径）**：加**熔断**。用户原话：「再对模型进行熔断设计，当连接错误后
 设计一个熔断时间，不同的错误应该有不同的熔断时间。」见「模型熔断」一节：按「提供方 + 模型」逐个记，
-不同错误类别给不同的熔断时长（鉴权 30 分钟 / 配额 5 分钟 / 传输 60 秒 / 其余 2 分钟），
+不同错误类别给不同的默认熔断时长（鉴权 30 分钟 / 配额默认 5 小时 / 传输 60 秒 / 其余 2 分钟），
 熔断中的候选在派发与回退链里被跳过；全部候选都在熔断期时仍按轮转派出，不堵死任务。
+
+**2026-11-29 修订三（用户定，勿改口径）**：配额按真实窗口计算，不再固定短时间重试。用户原话：
+「有些额度机制的，没有必要短时间重试，计算正确的时间再重试就行了，比如五小时和周限额这种。」
+明确重置时间优先、配额默认 5 小时、所有时长上限 7 天；来源优先级与可观测要求见「模型熔断」一节。
 
 宿主契约以离线镜像 `dsh-plugins/docs/official/`（`dsh-v0.2.2-rc.1`）为准。与桌面版不一致处两处都写，并写明按哪一个落。桌面版只读：`/Applications/DeepSeek Harness.app/Contents/Resources/app.asar`（单文件，不是目录）。asar 没有稳定行号，下面用类名与函数名指认。
 
@@ -425,11 +429,20 @@ interface ChildModelRun {
 | 错误类别 | 码 | 熔断时长 | 为什么 |
 | --- | --- | --- | --- |
 | 鉴权 | `AUTH` / `INVALID_CREDENTIAL` / `MISSING_CREDENTIAL` | 30 分钟 | 凭据不会自己好，反复去撞是浪费 |
-| 配额 / 限流 | `QUOTA` / `ACCOUNT_QUOTA` / `RATE_LIMIT` / HTTP 429 | 5 分钟 | 等一会儿额度会回来；错误里带 Retry-After 则以它为准（上限 30 分钟） |
+| 配额 / 限流 | `QUOTA` / `ACCOUNT_QUOTA` / `RATE_LIMIT` / HTTP 429 | 默认 5 小时 | 按真实额度窗口等待；5 小时 / 周限额等以明确重置时间为准 |
 | 传输 / 连接 / 超时 | `TRANSPORT` / `TIMEOUT` / `SERVER` / HTTP 5xx | 60 秒 | 抖动很快就好 |
 | 其余 | `UNKNOWN` / `EMPTY_RESPONSE` / `PI_AI_ERROR` / `STREAM_CLOSED` / `MALFORMED_RESPONSE` / `IMAGE_OFFLOAD_REQUIRED` / `CONTEXT_WINDOW_EXCEEDED` / 其它 `HTTP_*` 等 | 2 分钟 | 说不清是什么错，短冷却即可 |
 
-Retry-After 取宿主错误上的 `providerRetryAfterMs`（也认 `retryAfterMs` / `retryAfter`（秒）），只对配额类生效。
+时长来源优先级对**所有错误类别**都适用（提供方给了明确重置时间就以它为准）：
+
+1. 错误自带 `providerRetryAfterMs` / `retryAfterMs`（毫秒）、`retryAfter`（秒）。
+2. 消息里的相对时长：`resets in 5h12m`、裸 `5h12m`、`3d`、`45 minutes`、`2 hours`、`90s` 等；单位 s/m/h/d，可组合。
+3. 消息里的绝对重置时刻：`resets at 2026-11-30T05:00:00Z` 这类带时区的 ISO 时间戳，以及明确标识的 epoch 秒；熔断到那一刻，已过则回落类别默认。
+4. 消息里的窗口词：5-hour / 5 hour / five-hour → 5 小时；weekly / week limit / 7-day → 7 天；daily / day limit / per day → 24 小时。
+5. 都算不出 → 类别默认。
+
+消息解析只在能明确匹配时才采用，单位或数字缺失、时间戳无效时不猜。所有来源统一受
+`BREAKER_MAX_DURATION_MS = 7 天`上限约束。`BreakerState.durationSource` 记 `provider` / `message` / `default`。
 
 ### 状态放哪儿
 
@@ -448,8 +461,8 @@ Retry-After 取宿主错误上的 `providerRetryAfterMs`（也认 `retryAfterMs`
 
 ### 可观测
 
-- 熔断触发时打一行日志：`[dsh-router] 模型熔断：provider/model：code=… 类别=… 熔断 X 分钟，至 <时间>`。
-- 切换成功的报告正文里写一行「熔断：…」（哪个模型、哪类错、熔断到什么时候）。
+- 熔断触发时打一行日志：`[dsh-router] 模型熔断：provider/model：code=… 类别=… 来源=… 时长=…，至 <时间>`。
+- 切换成功的报告正文里写一行「熔断：…」（哪个模型、哪类错、来源、时长与到期时间）；被熔断跳过的候选也写明这三项。
 - 切换与受阻报告里都列出「被熔断跳过的候选（没试过）」。
 - 派发返回值带 `breaker`：`{ skipped, allTripped, note }`（没有候选被跳过时不出现这个键）。
 
@@ -558,7 +571,7 @@ return () => {
 - `renderRoles` / `composeDispatchInstruction` 的输入用解析后的 `description` 时，输出不含 `dsh-router:models` 和 provider id。
 - 派发：序列空时 `startActivation` 参数深比较没有 `agentOptions`，返回键与现在相同。序列非空时 `agentOptions` 含 `provider`、`model` 与 `reasoningEffort: 'medium'`；回退 `select` 同样带 medium。去重（先出现者保留）+ 随机起点旋转的顺序正确；候选数为 1 时不变；不同起点得到不同顺序但仍是同一集合的轮转；带 `provider`/`model` 一律在建任务前拒绝。`continue` 同样拒绝，且不调用 `startActivation`。
 - 状态机（假的 `session/event`、`agent/status`、`agent.model.select`、`sendMessage`、`listModels`）：`agent/request-error` 不触发切换；`llm/retry` 期间不切换；`turn/end` `RATE_LIMIT` 在 idle 之后 `select` 下一个并送出固定中文句；`aborted`、`completed` 不 `select`；鉴权三个码（`AUTH` / `INVALID_CREDENTIAL` / `MISSING_CREDENTIAL`）、`HTTP_*`（任意）、`CONTEXT_WINDOW_EXCEEDED`、`EMPTY_RESPONSE`、`UNKNOWN` 都 `select` 下一个；`INVALID_REQUEST` 且 `listModels` 成功不含该 id（含成功的空列表）会前进；`INVALID_REQUEST` 且 id 在列表中不 `select`；`INVALID_REQUEST` 且 `listModels` 抛错或不存在该 provider 不 `select`、不标受阻；`NO_ADAPTER` 不看清单也会前进；下标不回头；最后一个也失败时任务 `workLabel` 为 `受阻`，报告含试过的候选（逐候选带 code / status / message）和最后错误，且没有 `sendMessage`；`select` 成功但 `sendMessage` 失败时不再试下一个；没有 `agent.model` 时不调用 `selectModel`。
-- 熔断（`circuit-breaker.spec.ts` + 状态机与派发用例）：鉴权三码 → 30 分钟；配额 / 429 → 5 分钟（带 `providerRetryAfterMs` 时以它为准、上限 30 分钟）；传输 / 超时 / 5xx → 60 秒；其余 → 2 分钟；`INVALID_REQUEST` 且模型在目录里 → 不熔断；同通道里只熔断那一个模型；到期自动恢复；派发时熔断中的候选被跳过（返回值带 `breaker.skipped`）；全部候选都在熔断期 → 仍按轮转派出并注明；回退链跳过熔断中的候选，报告里写出被跳过的候选。
+- 熔断（`circuit-breaker.spec.ts` + 状态机与派发用例）：鉴权三码 → 默认 30 分钟；配额 / 429 → 默认 5 小时；`providerRetryAfterMs=5 小时`不被 30 分钟截断；消息 `resets in 5h12m` → 5 小时 12 分；weekly / 7-day → 7 天；ISO / epoch 秒 → 到绝对时刻；5-hour / five-hour → 5 小时；解析不出 → 类别默认；所有来源上限 7 天；明确重置时间对所有类别优先；传输 / 超时 / 5xx → 默认 60 秒；其余 → 默认 2 分钟；状态、日志与报告带来源 / 时长 / 到期时刻；`INVALID_REQUEST` 且模型在目录里 → 不熔断；同通道里只熔断那一个模型；到期自动恢复；派发时熔断中的候选被跳过（返回值带 `breaker.skipped`）；全部候选都在熔断期 → 仍按轮转派出并注明；回退链跳过熔断中的候选，报告里写出被跳过的候选。
 - 游标在 face 上：注销后再 `apply`，旧 childId 的失败不会打到新 face 的表。
 - 模型路由：无 `sessionController`、`modelCatalog()` 抛错或返回无 groups 时 200 且 `unavailable: true`（绝不退回 llm 全量枚举）；有 groups 时只返回 groups 里的模型，failures 不进清单。
 - 重挂测试见上一节。

@@ -43,12 +43,19 @@ npm run build       # tsc -p tsconfig.json && tsdown
 | 错误类别 | 码 | 熔断时长 |
 | --- | --- | --- |
 | 鉴权 | `AUTH` / `INVALID_CREDENTIAL` / `MISSING_CREDENTIAL` | 30 分钟（凭据不会自己好） |
-| 配额 / 限流 | `QUOTA` / `ACCOUNT_QUOTA` / `RATE_LIMIT` / HTTP 429 | 5 分钟（错误带 Retry-After 则以它为准，上限 30 分钟） |
+| 配额 / 限流 | `QUOTA` / `ACCOUNT_QUOTA` / `RATE_LIMIT` / HTTP 429 | 默认 5 小时（按真实额度窗口计算；5 小时 / 周限额等以明确重置时间为准） |
 | 传输 / 连接 / 超时 | `TRANSPORT` / `TIMEOUT` / `SERVER` / HTTP 5xx | 60 秒 |
 | 其余 | `UNKNOWN` / `EMPTY_RESPONSE` / `PI_AI_ERROR` / `STREAM_CLOSED` / `MALFORMED_RESPONSE` / `IMAGE_OFFLOAD_REQUIRED` / `CONTEXT_WINDOW_EXCEEDED` / 其它 `HTTP_*` 等 | 2 分钟 |
 
 `INVALID_REQUEST` 且模型仍在目录里 → **不熔断**（模型是好的，留在原模型重试）。
 时长表落在 `src/collaboration/circuit-breaker.ts` 的 `BREAKER_DURATIONS`。
+
+时长来源优先级对**所有错误类别**都适用：① 错误自带 `providerRetryAfterMs` / `retryAfterMs`（毫秒）、
+`retryAfter`（秒）；② 消息里的相对时长（如 `resets in 5h12m`，单位 s/m/h/d，可组合）；
+③ 消息里的绝对重置时刻（带时区的 ISO 时间戳或 epoch 秒，已过则回落类别默认）；
+④ 消息里的窗口词（5-hour/five-hour → 5 小时，weekly/week limit/7-day → 7 天，daily/day limit/per day → 24 小时）；
+⑤ 都算不出 → 类别默认。只在能明确匹配时才采用消息解析，不猜；所有来源统一受 **7 天**上限约束。
+熔断状态、日志与报告写明「来源（提供方给的 / 消息解析 / 类别默认）+ 时长 + 到期时刻」。
 
 熔断状态在宿主进程内存里（挂在共享 runtime 面上，派发与回退共用同一份），不落盘——
 宿主重启即清空（有意简化）。到期自动恢复（按 now 比较，不做半开探测、不起后台定时器）。

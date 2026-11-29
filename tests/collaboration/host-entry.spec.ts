@@ -206,7 +206,10 @@ describe('entry 预置角色种入（seedPresetRoles 接线）', () => {
 
 describe('routerCollaboration 重挂', () => {
   function rootHost() {
-    const registry = new Map<string, { childModelRuns: Map<string, { index: number }> }>()
+    const registry = new Map<string, {
+      childModelRuns: Map<string, { index: number }>
+      roles: { list(): Promise<Array<{ name: string }>> }
+    }>()
     const listeners = new Map<string, Set<(...args: unknown[]) => void>>()
     const subscribed: string[] = []
     const ctx = {
@@ -216,7 +219,10 @@ describe('routerCollaboration 重挂', () => {
       root: {
         provide(name: string, value: unknown): () => void {
           if (registry.has(name)) throw new Error(`service "${name}" has been registered at <root>`)
-          registry.set(name, value as { childModelRuns: Map<string, { index: number }> })
+          registry.set(name, value as {
+            childModelRuns: Map<string, { index: number }>
+            roles: { list(): Promise<Array<{ name: string }>> }
+          })
           return () => { registry.delete(name) }
         },
       },
@@ -253,6 +259,8 @@ describe('routerCollaboration 重挂', () => {
     expect(second).toBeTruthy()
     expect(second).not.toBe(first)
     expect(second!.childModelRuns.has('child-old')).toBe(false)
+    // entryApply 后台种入角色；等它完成再让 afterAll 删临时目录，避免清理与写文件竞态。
+    await waitUntil(async () => (await second!.roles.list()).length >= PRESET_ROLE_TEMPLATES.length)
     const event = {
       type: 'turn/end',
       turn: 1,

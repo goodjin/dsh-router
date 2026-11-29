@@ -4,31 +4,34 @@
  * 粒度按「提供方 + 模型」逐个记（不是按通道）：同一通道里某个模型坏了，不影响同通道
  * 其他模型。
  *
- * 时长按错误类别分档（凭据不会自己好 vs 限流要等 vs 连接抖动很快就能再试），
- * 表集中在 BREAKER_DURATIONS 一处，便于以后调。
+ * 时长优先采用提供方或错误消息里的明确重置时间；都认不出时按错误类别取默认值。
+ * 时长表集中在 BREAKER_DURATIONS 一处，便于以后调。
  *
  * 状态在宿主进程内存里（挂在共享 runtime 面上，与 childModelRuns 同样接法），不落盘：
  * 宿主重启即清空——有意的简化，熔断只是优化，不该拖累任务。
  * 到期自动恢复：判断按 now 比较，不做半开探测、不起后台定时器。
  */
 
-/** 熔断时长表（毫秒）：错误类别 → 熔断时长。集中一处，便于以后调。 */
+/** 熔断时长表（毫秒）：错误类别 → 默认熔断时长。集中一处，便于以后调。 */
 export const BREAKER_DURATIONS = {
   /** 鉴权类：凭据不会自己好，别反复去撞。 */
   auth: 30 * 60_000,
-  /** 配额 / 限流：等一会儿再试。 */
-  quota: 5 * 60_000,
+  /** 配额 / 限流：常见窗口是 5 小时；有明确重置时间时以重置时间为准。 */
+  quota: 5 * 60 * 60_000,
   /** 传输 / 连接 / 超时 / 服务端抖动：很快就能再试。 */
   transport: 60_000,
   /** 其余（上下文超限、空回复、未知错等）：短熔断。 */
   other: 2 * 60_000,
 } as const
 
-/** 熔断时长上限（毫秒）：错误里带的 Retry-After 超过它就截到它。 */
-export const BREAKER_MAX_DURATION_MS = BREAKER_DURATIONS.auth
+/** 熔断时长上限（毫秒）：周限额级别，所有来源都受这个上限约束。 */
+export const BREAKER_MAX_DURATION_MS = 7 * 24 * 60 * 60_000
 
 /** 熔断类别（= 时长表的键）。 */
 export type BreakerCategory = keyof typeof BREAKER_DURATIONS
+
+/** 熔断时长的来源。 */
+export type BreakerDurationSource = 'provider' | 'message' | 'default'
 
 /** 单个模型的熔断状态。 */
 export interface BreakerState {
@@ -36,16 +39,28 @@ export interface BreakerState {
   until: number
   /** 触发熔断的错误码。 */
   code: string
-  /** 触发熔断的错误类别（决定时长）。 */
+  /** 触发熔断的错误类别（没有明确重置时间时决定默认时长）。 */
   category: BreakerCategory
   /** 熔断时长（毫秒）。 */
   durationMs: number
+  /** 时长来源：提供方给的 / 消息解析 / 类别默认。 */
+  durationSource: BreakerDurationSource
   /** 触发熔断的错误信息（截断存，便于人看）。 */
   message?: string
 }
 
 /** 熔断表：键 = `provider\0model`，值 = 熔断状态。宿主进程内存，不落盘。 */
 export type BreakerTable = Map<string, BreakerState>
+
+/** 熔断计算需要读取的错误字段。 */
+export interface BreakerError {
+  code?: unknown
+  status?: unknown
+  message?: unknown
+  providerRetryAfterMs?: unknown
+  retryAfterMs?: unknown
+  retryAfter?: unknown
+}
 
 const AUTH_CODES = new Set(['AUTH', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL'])
 const QUOTA_CODES = new Set(['QUOTA', 'ACCOUNT_QUOTA', 'RATE_LIMIT'])
@@ -56,22 +71,153 @@ export function breakerKey(provider: string, model: string): string {
   return `${provider}\0${model}`
 }
 
+function positiveDurationMs(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined
+}
+
+function boundedDurationMs(durationMs: number): number {
+  return Math.min(durationMs, BREAKER_MAX_DURATION_MS)
+}
+
 /** 错误里可能带的 Retry-After（毫秒）：宿主给的是 providerRetryAfterMs，也认常见别名。 */
-function retryAfterMsOf(error: {
-  providerRetryAfterMs?: unknown
-  retryAfterMs?: unknown
-  retryAfter?: unknown
-}): number | undefined {
-  const ms = error.providerRetryAfterMs ?? error.retryAfterMs
-  if (typeof ms === 'number' && Number.isFinite(ms) && ms > 0) return ms
+function retryAfterMsOf(error: BreakerError): number | undefined {
+  const ms = positiveDurationMs(error.providerRetryAfterMs) ?? positiveDurationMs(error.retryAfterMs)
+  if (ms !== undefined) return ms
   // retryAfter 常见单位是秒。
-  const seconds = error.retryAfter
-  if (typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0) return seconds * 1000
-  return undefined
+  const seconds = positiveDurationMs(error.retryAfter)
+  if (seconds === undefined) return undefined
+  const retryAfterMs = seconds * 1000
+  return Number.isFinite(retryAfterMs) ? retryAfterMs : undefined
+}
+
+const DURATION_UNIT = String.raw`(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d)`
+const DURATION_PART = String.raw`(\d+(?:\.\d+)?)\s*${DURATION_UNIT}`
+const DURATION_SEQUENCE = String.raw`(?:${DURATION_PART}\s*)+`
+const DURATION_SEQUENCE_RE = new RegExp(
+  String.raw`(?<![\p{L}\p{N}_.+-])(?:${DURATION_PART}\s*)+(?![\p{L}\p{N}_.+-])`,
+  'iu',
+)
+const RESET_RELATIVE_RE = new RegExp(
+  String.raw`\b(?:resets?|retry|try\s+again)\s+(?:in|after)\s+(?<duration>${DURATION_SEQUENCE})(?![\p{L}\p{N}_]|\.\d)`,
+  'iu',
+)
+const DURATION_PART_RE = new RegExp(DURATION_PART, 'giu')
+const DURATION_UNIT_MS: Record<string, number> = {
+  s: 1000,
+  sec: 1000,
+  secs: 1000,
+  second: 1000,
+  seconds: 1000,
+  m: 60_000,
+  min: 60_000,
+  mins: 60_000,
+  minute: 60_000,
+  minutes: 60_000,
+  h: 60 * 60_000,
+  hr: 60 * 60_000,
+  hrs: 60 * 60_000,
+  hour: 60 * 60_000,
+  hours: 60 * 60_000,
+  d: 24 * 60 * 60_000,
+  day: 24 * 60 * 60_000,
+  days: 24 * 60 * 60_000,
+}
+
+function durationMsOfSequence(sequence: string): number | undefined {
+  let total = 0
+  for (const match of sequence.matchAll(DURATION_PART_RE)) {
+    const amount = Number(match[1])
+    const factor = match[2] === undefined ? undefined : DURATION_UNIT_MS[match[2].toLowerCase()]
+    if (!Number.isFinite(amount) || amount <= 0 || factor === undefined) return undefined
+    total += amount * factor
+  }
+  return positiveDurationMs(total)
+}
+
+/** 消息里的相对时长：优先取 resets in / retry after 后面的完整组合，再认独立时长。 */
+function relativeDurationMsOf(message: string): number | undefined {
+  const explicit = RESET_RELATIVE_RE.exec(message)?.groups?.duration
+  if (explicit !== undefined) {
+    const durationMs = durationMsOfSequence(explicit)
+    if (durationMs !== undefined) return durationMs
+  }
+  const sequence = DURATION_SEQUENCE_RE.exec(message)?.[0]
+  return sequence === undefined ? undefined : durationMsOfSequence(sequence)
+}
+
+const ISO_TIMESTAMP_PATTERN = String.raw`\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})`
+const ISO_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(Z|[+-](\d{2}):(\d{2}))$/i
+const ABSOLUTE_RESET_RE = new RegExp(
+  String.raw`\bresets?\s+(?:at|on)\s*[:=]?\s*(?<value>${ISO_TIMESTAMP_PATTERN}|\d{10})(?![\p{L}\p{N}_]|\.\d)`,
+  'iu',
+)
+const BARE_ABSOLUTE_RE = new RegExp(
+  String.raw`^\s*(?<value>${ISO_TIMESTAMP_PATTERN}|\d{10})\s*$`,
+  'iu',
+)
+
+/** 严格解析带时区的 ISO 时间戳，避免 Date.parse 把不存在的日期自动顺延。 */
+function isoTimestampMs(value: string): number | undefined {
+  const match = ISO_TIMESTAMP_RE.exec(value)
+  if (match === null) return undefined
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  const hour = Number(match[4])
+  const minute = Number(match[5])
+  const second = Number(match[6])
+  const offsetHour = match[8] === undefined ? 0 : Number(match[8])
+  const offsetMinute = match[9] === undefined ? 0 : Number(match[9])
+  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59 || offsetHour > 23 || offsetMinute > 59) {
+    return undefined
+  }
+  const monthEnd = new Date(0)
+  monthEnd.setUTCHours(0, 0, 0, 0)
+  monthEnd.setUTCFullYear(year, month + 1, 0)
+  if (day < 1 || day > monthEnd.getUTCDate()) return undefined
+  const timestampMs = Date.parse(value)
+  return Number.isFinite(timestampMs) ? timestampMs : undefined
 }
 
 /**
- * 错误类别 → 熔断时长档。
+ * 消息里的绝对重置时刻。返回 matched 是为了区分「没有绝对时间」与「识别到但已过/无效」：
+ * 后者按需求直接回落类别默认，不再拿别的窗口词猜一个更长时间。
+ */
+function absoluteResetDurationMs(
+  message: string,
+  now: number,
+): { matched: boolean; durationMs?: number } {
+  const match = ABSOLUTE_RESET_RE.exec(message) ?? BARE_ABSOLUTE_RE.exec(message)
+  const value = match?.groups?.value
+  if (value === undefined) return { matched: false }
+  const timestampMs = /^\d{10}$/.test(value) ? Number(value) * 1000 : isoTimestampMs(value)
+  if (timestampMs === undefined || timestampMs <= now) return { matched: true }
+  return { matched: true, durationMs: timestampMs - now }
+}
+
+const FIVE_HOUR_WINDOW_RE = /(?<![\p{L}\p{N}])(?:5|five)[ -]?hours?(?![\p{L}\p{N}])/iu
+const WEEK_WINDOW_RE = /(?<![\p{L}\p{N}])(?:weekly|week\s+limit|7[ -]?days?)(?![\p{L}\p{N}])/iu
+const DAY_WINDOW_RE = /(?<![\p{L}\p{N}])(?:daily|day\s+limit|per\s+day)(?![\p{L}\p{N}])/iu
+
+/** 消息里的额度窗口词。 */
+function windowDurationMsOf(message: string): number | undefined {
+  if (FIVE_HOUR_WINDOW_RE.test(message)) return 5 * 60 * 60_000
+  if (WEEK_WINDOW_RE.test(message)) return BREAKER_MAX_DURATION_MS
+  if (DAY_WINDOW_RE.test(message)) return 24 * 60 * 60_000
+  return undefined
+}
+
+/** 消息时长优先级：相对时长 → 绝对时刻 → 窗口词。 */
+function messageDurationMsOf(message: string, now: number): number | undefined {
+  const relative = relativeDurationMsOf(message)
+  if (relative !== undefined) return relative
+  const absolute = absoluteResetDurationMs(message, now)
+  if (absolute.matched) return absolute.durationMs
+  return windowDurationMsOf(message)
+}
+
+/**
+ * 错误类别 → 默认熔断时长档。
  *
  * - 鉴权类（AUTH / INVALID_CREDENTIAL / MISSING_CREDENTIAL）→ auth：凭据不会自己好。
  * - 配额 / 限流（QUOTA / ACCOUNT_QUOTA / RATE_LIMIT、HTTP 429、status 429）→ quota。
@@ -94,35 +240,50 @@ export function classifyBreakerCategory(error: {
 }
 
 /**
- * 熔断时长（毫秒）：按类别取表；配额类若错误里带 Retry-After 则以它为准（上限 30 分钟）。
+ * 熔断时长（毫秒）：显式 Retry-After 对所有类别都生效；没有显式值时取类别默认。
+ * 完整错误对象与消息解析由 tripBreaker 处理。
  */
 export function breakerDurationMs(
   category: BreakerCategory,
   retryAfterMs?: number,
 ): number {
-  if (category === 'quota' && retryAfterMs !== undefined && retryAfterMs > 0) {
-    return Math.min(retryAfterMs, BREAKER_MAX_DURATION_MS)
+  const explicit = positiveDurationMs(retryAfterMs)
+  return explicit === undefined ? BREAKER_DURATIONS[category] : boundedDurationMs(explicit)
+}
+
+function resolveBreakerDuration(
+  category: BreakerCategory,
+  error: BreakerError,
+  now: number,
+): { durationMs: number; durationSource: BreakerDurationSource } {
+  const providerDurationMs = retryAfterMsOf(error)
+  if (providerDurationMs !== undefined) {
+    return { durationMs: boundedDurationMs(providerDurationMs), durationSource: 'provider' }
   }
-  return BREAKER_DURATIONS[category]
+  const parsedDurationMs = typeof error.message === 'string' ? messageDurationMsOf(error.message, now) : undefined
+  if (parsedDurationMs !== undefined) {
+    return { durationMs: boundedDurationMs(parsedDurationMs), durationSource: 'message' }
+  }
+  return { durationMs: BREAKER_DURATIONS[category], durationSource: 'default' }
 }
 
 /**
  * 记一次熔断：按「提供方 + 模型」写进表，返回写入的状态。
  *
- * 同一个模型再次出错时覆盖（新的 until 更晚就以新的为准——出错就在延长，不缩短）。
+ * 同一个模型再次出错时按新错误重算并覆盖（时长从新的时刻算）。
  */
 export function tripBreaker(
   table: BreakerTable,
   provider: string,
   model: string,
-  error: { code?: unknown; status?: unknown; message?: unknown; providerRetryAfterMs?: unknown; retryAfterMs?: unknown; retryAfter?: unknown },
+  error: BreakerError,
   now: number = Date.now(),
 ): BreakerState {
   const category = classifyBreakerCategory(error)
-  const durationMs = breakerDurationMs(category, retryAfterMsOf(error))
+  const { durationMs, durationSource } = resolveBreakerDuration(category, error, now)
   const code = typeof error.code === 'string' ? error.code : ''
   const message = typeof error.message === 'string' ? error.message : ''
-  const state: BreakerState = { until: now + durationMs, code, category, durationMs }
+  const state: BreakerState = { until: now + durationMs, code, category, durationMs, durationSource }
   if (message !== '') state.message = message.slice(0, 200)
   table.set(breakerKey(provider, model), state)
   return state
@@ -167,21 +328,40 @@ export function formatUntil(until: number): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
 }
 
-/** 熔断时长：人可读（分钟 / 秒）。 */
+/** 熔断时长：人可读（天 / 小时 / 分钟 / 秒）。 */
 export function formatDuration(durationMs: number): string {
-  if (durationMs >= 60_000) {
-    const minutes = durationMs / 60_000
-    return `${Number.isInteger(minutes) ? minutes : minutes.toFixed(1)} 分钟`
-  }
-  return `${Math.round(durationMs / 1000)} 秒`
+  let remainingSeconds = Math.max(0, Math.round(durationMs / 1000))
+  const days = Math.floor(remainingSeconds / 86_400)
+  remainingSeconds %= 86_400
+  const hours = Math.floor(remainingSeconds / 3600)
+  remainingSeconds %= 3600
+  const minutes = Math.floor(remainingSeconds / 60)
+  const seconds = remainingSeconds % 60
+  const parts: string[] = []
+  if (days > 0) parts.push(`${days} 天`)
+  if (hours > 0) parts.push(`${hours} 小时`)
+  if (minutes > 0) parts.push(`${minutes} 分钟`)
+  if (seconds > 0 || parts.length === 0) parts.push(`${seconds} 秒`)
+  return parts.join(' ')
 }
 
-/** 一行熔断说明：哪个模型、哪类错、熔断到什么时候。 */
+const DURATION_SOURCE_LABELS: Record<BreakerDurationSource, string> = {
+  provider: '提供方给的',
+  message: '消息解析',
+  default: '类别默认',
+}
+
+/** 熔断计时说明：来源、时长与到期时刻，日志和报告共用。 */
+export function formatBreakerTiming(state: BreakerState): string {
+  return `来源=${DURATION_SOURCE_LABELS[state.durationSource]} 时长=${formatDuration(state.durationMs)}（${state.durationMs} 毫秒），至 ${formatUntil(state.until)}`
+}
+
+/** 一行熔断说明：哪个模型、哪类错、时长来源、熔断多久、到什么时候。 */
 export function formatBreakerLine(
   provider: string,
   model: string,
   state: BreakerState,
 ): string {
   const code = state.code === '' ? '(无错误码)' : state.code
-  return `${provider}/${model}：code=${code} 类别=${state.category} 熔断 ${formatDuration(state.durationMs)}，至 ${formatUntil(state.until)}`
+  return `${provider}/${model}：code=${code} 类别=${state.category} ${formatBreakerTiming(state)}`
 }

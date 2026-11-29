@@ -25,22 +25,51 @@ var CollaborationError = class extends Error {
 * 粒度按「提供方 + 模型」逐个记（不是按通道）：同一通道里某个模型坏了，不影响同通道
 * 其他模型。
 *
-* 时长按错误类别分档（凭据不会自己好 vs 限流要等 vs 连接抖动很快就能再试），
-* 表集中在 BREAKER_DURATIONS 一处，便于以后调。
+* 时长优先采用提供方或错误消息里的明确重置时间；都认不出时按错误类别取默认值。
+* 时长表集中在 BREAKER_DURATIONS 一处，便于以后调。
 *
 * 状态在宿主进程内存里（挂在共享 runtime 面上，与 childModelRuns 同样接法），不落盘：
 * 宿主重启即清空——有意的简化，熔断只是优化，不该拖累任务。
 * 到期自动恢复：判断按 now 比较，不做半开探测、不起后台定时器。
 */
-/** 熔断时长表（毫秒）：错误类别 → 熔断时长。集中一处，便于以后调。 */
+/** 熔断时长表（毫秒）：错误类别 → 默认熔断时长。集中一处，便于以后调。 */
 const BREAKER_DURATIONS = {
 	auth: 30 * 6e4,
-	quota: 5 * 6e4,
+	quota: 300 * 6e4,
 	transport: 6e4,
 	other: 2 * 6e4
 };
-/** 熔断时长上限（毫秒）：错误里带的 Retry-After 超过它就截到它。 */
-const BREAKER_MAX_DURATION_MS = BREAKER_DURATIONS.auth;
+/** 熔断时长上限（毫秒）：周限额级别，所有来源都受这个上限约束。 */
+const BREAKER_MAX_DURATION_MS = 10080 * 6e4;
+const DURATION_UNIT = String.raw`(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d)`;
+const DURATION_PART = String.raw`(\d+(?:\.\d+)?)\s*${DURATION_UNIT}`;
+const DURATION_SEQUENCE = String.raw`(?:${DURATION_PART}\s*)+`;
+const DURATION_SEQUENCE_RE = new RegExp(String.raw`(?<![\p{L}\p{N}_.+-])(?:${DURATION_PART}\s*)+(?![\p{L}\p{N}_.+-])`, "iu");
+const RESET_RELATIVE_RE = new RegExp(String.raw`\b(?:resets?|retry|try\s+again)\s+(?:in|after)\s+(?<duration>${DURATION_SEQUENCE})(?![\p{L}\p{N}_]|\.\d)`, "iu");
+const DURATION_PART_RE = new RegExp(DURATION_PART, "giu");
+const DURATION_UNIT_MS = {
+	s: 1e3,
+	sec: 1e3,
+	secs: 1e3,
+	second: 1e3,
+	seconds: 1e3,
+	m: 6e4,
+	min: 6e4,
+	mins: 6e4,
+	minute: 6e4,
+	minutes: 6e4,
+	h: 60 * 6e4,
+	hr: 60 * 6e4,
+	hrs: 60 * 6e4,
+	hour: 60 * 6e4,
+	hours: 60 * 6e4,
+	d: 1440 * 6e4,
+	day: 1440 * 6e4,
+	days: 1440 * 6e4
+};
+const ISO_TIMESTAMP_PATTERN = String.raw`\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})`;
+const ABSOLUTE_RESET_RE = new RegExp(String.raw`\bresets?\s+(?:at|on)\s*[:=]?\s*(?<value>${ISO_TIMESTAMP_PATTERN}|\d{10})(?![\p{L}\p{N}_]|\.\d)`, "iu");
+const BARE_ABSOLUTE_RE = new RegExp(String.raw`^\s*(?<value>${ISO_TIMESTAMP_PATTERN}|\d{10})\s*$`, "iu");
 
 //#endregion
 //#region src/collaboration/dispatch.ts
