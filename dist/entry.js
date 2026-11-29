@@ -1572,28 +1572,6 @@ function createRoleDutyService(deps) {
 //#endregion
 //#region src/collaboration/model-switch.ts
 const CHILD_REASONING_EFFORT = "medium";
-const DIRECT_CODES = new Set([
-	"NO_ADAPTER",
-	"QUOTA",
-	"ACCOUNT_QUOTA",
-	"RATE_LIMIT",
-	"TIMEOUT",
-	"TRANSPORT",
-	"SERVER"
-]);
-/** 命中则这一轮不前进，即使 status 是 429 或 5xx。INVALID_REQUEST 不在此表，单独按清单判断。 */
-const EXCLUDED_CODES = new Set([
-	"AUTH",
-	"INVALID_CREDENTIAL",
-	"MISSING_CREDENTIAL",
-	"CONTEXT_WINDOW_EXCEEDED",
-	"EMPTY_RESPONSE",
-	"PI_AI_ERROR",
-	"UNKNOWN",
-	"IMAGE_OFFLOAD_REQUIRED",
-	"STREAM_CLOSED",
-	"MALFORMED_RESPONSE"
-]);
 function warn(error) {
 	console.warn("[dsh-router] model switch failed:", error instanceof Error ? error.message : String(error));
 }
@@ -1607,14 +1585,20 @@ function agentIdOf(agent) {
 	const id = agent.id;
 	return typeof id === "string" ? id : "";
 }
+/**
+* 判定口径：当前模型用不了就换下一个，不让任务停止。
+*
+* 除 `INVALID_REQUEST` 外，任何轮次错误都换下一个候选——包括鉴权失败
+* （`AUTH` / `INVALID_CREDENTIAL` / `MISSING_CREDENTIAL`）、上下文超限
+* （`CONTEXT_WINDOW_EXCEEDED`）、空回复（`EMPTY_RESPONSE`）、`HTTP_*` 等等。
+* 不再有「丢弃错误、任务就此停住」的分支。
+*
+* `INVALID_REQUEST` 单独按目录判断（见 modelListed）：模型还在目录里 → 留在原模型
+* 让它自己重试；不在目录里 → 换下一个。
+*/
 function classifyTurnError(error) {
-	const code = typeof error.code === "string" ? error.code : "";
-	if (DIRECT_CODES.has(code)) return "switch";
-	if (code === "INVALID_REQUEST") return "invalid-request";
-	if (EXCLUDED_CODES.has(code) || code.startsWith("HTTP_")) return "ignore";
-	if (error.status === 429) return "switch";
-	if (typeof error.status === "number" && error.status >= 500 && error.status <= 599) return "switch";
-	return "ignore";
+	if ((typeof error.code === "string" ? error.code : "") === "INVALID_REQUEST") return "invalid-request";
+	return "switch";
 }
 function toFailure(candidate, error) {
 	const failure = {
@@ -1899,7 +1883,6 @@ function createModelSwitch(deps) {
 			const current = run.sequence[run.index];
 			if (current === void 0) return;
 			const kind = classifyTurnError(turnError);
-			if (kind === "ignore") return;
 			const turn = typeof record.turn === "number" ? record.turn : 0;
 			const failure = toFailure(current, turnError);
 			if (kind === "invalid-request") {

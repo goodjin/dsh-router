@@ -135,19 +135,33 @@ async function reports(h: Harness) {
 }
 
 describe('classifyTurnError', () => {
-  it('直接通道码与未排除的 429/5xx 可切换；排除表与未知码不切换', () => {
+  it('模型用不了就换：除 INVALID_REQUEST 外任何轮次错误都切换', () => {
     for (const code of ['NO_ADAPTER', 'QUOTA', 'ACCOUNT_QUOTA', 'RATE_LIMIT', 'TIMEOUT', 'TRANSPORT', 'SERVER']) {
       expect(classifyTurnError({ code })).toBe('switch')
     }
     expect(classifyTurnError({ code: 'WEIRD', status: 429 })).toBe('switch')
     expect(classifyTurnError({ code: 'WEIRD', status: 503 })).toBe('switch')
-    expect(classifyTurnError({ code: 'INVALID_REQUEST', status: 500 })).toBe('invalid-request')
-    for (const code of ['AUTH', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL', 'CONTEXT_WINDOW_EXCEEDED', 'EMPTY_RESPONSE', 'PI_AI_ERROR', 'UNKNOWN', 'IMAGE_OFFLOAD_REQUIRED', 'STREAM_CLOSED', 'MALFORMED_RESPONSE', 'HTTP_404', 'HTTP_500']) {
-      expect(classifyTurnError({ code, status: 500 })).toBe('ignore')
-      expect(classifyTurnError({ code, status: 429 })).toBe('ignore')
+    expect(classifyTurnError({ code: 'WEIRD', status: 400 })).toBe('switch')
+    expect(classifyTurnError({ code: 'CONTENT_REJECTED' })).toBe('switch')
+    expect(classifyTurnError({})).toBe('switch')
+    // 鉴权失败也算模型用不了：换下一个，不让任务停住。
+    for (const code of ['AUTH', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL']) {
+      expect(classifyTurnError({ code, status: 401 })).toBe('switch')
+      expect(classifyTurnError({ code, status: 403 })).toBe('switch')
     }
-    expect(classifyTurnError({ code: 'CONTENT_REJECTED' })).toBe('ignore')
-    expect(classifyTurnError({ code: 'WEIRD', status: 400 })).toBe('ignore')
+    // 任务级错误同样进入换候选的链路。
+    for (const code of ['CONTEXT_WINDOW_EXCEEDED', 'EMPTY_RESPONSE', 'UNKNOWN', 'PI_AI_ERROR', 'STREAM_CLOSED', 'MALFORMED_RESPONSE', 'IMAGE_OFFLOAD_REQUIRED']) {
+      expect(classifyTurnError({ code })).toBe('switch')
+    }
+    // HTTP_* 任意状态都换。
+    for (const code of ['HTTP_400', 'HTTP_404', 'HTTP_429', 'HTTP_500', 'HTTP_503']) {
+      expect(classifyTurnError({ code, status: 500 })).toBe('switch')
+      expect(classifyTurnError({ code, status: 429 })).toBe('switch')
+    }
+    // 唯一不直接切换的是 INVALID_REQUEST：按目录判断（模型还在目录里就留在原模型）。
+    expect(classifyTurnError({ code: 'INVALID_REQUEST' })).toBe('invalid-request')
+    expect(classifyTurnError({ code: 'INVALID_REQUEST', status: 500 })).toBe('invalid-request')
+    expect(classifyTurnError({ code: 'INVALID_REQUEST', status: 400 })).toBe('invalid-request')
   })
 })
 
@@ -229,16 +243,39 @@ describe('model switch state machine', () => {
     expect(await taskLabel(h)).toBe('待处理')
   })
 
-  it('aborted、EMPTY_RESPONSE、HTTP_404 不 select，也不改标签', async () => {
+  it('aborted 与 completed 不 select、不改标签', async () => {
     const h = await harness()
     await h.switcher.onSessionEvent({ id: CHILD }, { type: 'turn/end', turn: 1, reason: { kind: 'aborted' } })
-    await endTurn(h, 'EMPTY_RESPONSE')
-    await endTurn(h, 'HTTP_404', 2, { status: 404 })
-    await h.switcher.onSessionEvent({ id: CHILD }, { type: 'turn/end', turn: 3, reason: { kind: 'completed' } })
+    await h.switcher.onSessionEvent({ id: CHILD }, { type: 'turn/end', turn: 2, reason: { kind: 'completed' } })
     expect(h.select).not.toHaveBeenCalled()
     expect(h.sendMessage).not.toHaveBeenCalled()
     expect(await taskLabel(h)).toBe('待处理')
     expect(await reports(h)).toEqual([])
+  })
+
+  it('鉴权失败（三个码）换下一个候选，不让任务停住', async () => {
+    for (const code of ['AUTH', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL']) {
+      const h = await harness()
+      await endTurn(h, code, 1, { status: 401, message: '凭证无效' })
+      expect(h.select).toHaveBeenCalledWith({ provider: 'openai', model: 'gpt-4.1', reasoningEffort: 'medium' })
+      expect(h.sendMessage).toHaveBeenCalled()
+      expect(await taskLabel(h)).toBe('待处理')
+      const written = await reports(h)
+      expect(written).toHaveLength(1)
+      expect(written[0]!.body).toContain(`错误码：${code}`)
+    }
+  })
+
+  it('HTTP_*、上下文超限、空回复、未知码都换下一个候选', async () => {
+    for (const code of ['HTTP_404', 'HTTP_500', 'CONTEXT_WINDOW_EXCEEDED', 'EMPTY_RESPONSE', 'UNKNOWN']) {
+      const h = await harness()
+      await endTurn(h, code, 1, { message: '这一轮用不了这个模型' })
+      expect(h.select).toHaveBeenCalledWith({ provider: 'openai', model: 'gpt-4.1', reasoningEffort: 'medium' })
+      expect(h.sendMessage).toHaveBeenCalled()
+      const written = await reports(h)
+      expect(written).toHaveLength(1)
+      expect(written[0]!.body).toContain(`错误码：${code}`)
+    }
   })
 
   it('INVALID_REQUEST 且清单成功不含该 id（含空列表）才前进', async () => {
@@ -373,6 +410,10 @@ describe('model switch state machine', () => {
     expect(blocked!.body).toContain('p/m1')
     expect(blocked!.body).toContain('p/m2')
     expect(blocked!.body).toContain('p/m3')
+    // 逐候选的错误码与信息都留着：诊断不丢。
+    expect(blocked!.body).toContain('p/m1：code=QUOTA message=第一次')
+    expect(blocked!.body).toContain('p/m2：code=SERVER status=502 message=第二次')
+    expect(blocked!.body).toContain('p/m3：code=TRANSPORT message=最后一次断了')
     expect(blocked!.body).toContain('最后一次断了')
     expect(blocked!.body).toContain('未退回主会话模型')
     expect(blocked!.body).toContain('未再投递继续')

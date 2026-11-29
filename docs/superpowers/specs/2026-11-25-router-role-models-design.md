@@ -2,6 +2,12 @@
 
 日期：2026-11-25。状态：设计，D11 已由用户定下，可直接拆实现。本文只约束 `dsh-router`。不写生产代码的说明：实现时才改 `src/` 与测试；本文件不授权改 `dsh-model-fallback` 或其他插件。
 
+**2026-11-29 修订（用户定，勿改口径）**：切换判定放宽为「当前模型用不了就换下一个，不让任务停止」。
+用户原话：「这个判断不对，鉴权不通过应该切换下一个，我们的需求是当前模型用不了就要切下一个，不要让任务停止。」
+本稿的 D7、排除表与「不可切换的终态错误」按此改写：取消排除码表，除 `INVALID_REQUEST` 外的任何轮次错误
+（鉴权失败、上下文超限、空回复、`HTTP_*`、未知码等）都进换候选的链路；只有 `INVALID_REQUEST` 且该模型
+仍在目录里时，才留在原模型让它自己重试。逐候选的错误码与信息照旧写进「候选已用完」的受阻报告。
+
 宿主契约以离线镜像 `dsh-plugins/docs/official/`（`dsh-v0.2.2-rc.1`）为准。与桌面版不一致处两处都写，并写明按哪一个落。桌面版只读：`/Applications/DeepSeek Harness.app/Contents/Resources/app.asar`（单文件，不是目录）。asar 没有稳定行号，下面用类名与函数名指认。
 
 ## 范围与非范围
@@ -14,7 +20,7 @@
 | D4 | 只给派出去的子会话传模型、只对那些子会话切换 | 不改 Router 主会话自己的模型；不调用会写部署默认模型的 `session.selectModel` |
 | D5 | 分类与切换都在本插件内用稳定字段自己写 | 不改、不装、不 import `dsh-model-fallback` |
 | D6 | 没配候选：派发对象不出现 `agentOptions`，不登记游标，不做自动切换 | 不拒绝这种派发，不替它填主会话模型 |
-| D7 | 通道故障（额度、限流、超时断网、服务端）等宿主重试放弃、轮次结束后再切；适配器未注册（`NO_ADAPTER`）在第一次 `turn/end` 后切。`INVALID_REQUEST` 只按 D11 切 | 内容被拒、参数错误、用户中断不切。不得把整个 `INVALID_REQUEST` 无条件当成切换条件 |
+| D7 | **当前模型用不了就换下一个，不让任务停止**（2026-11-29 用户定）：除 `INVALID_REQUEST` 外的任何轮次错误（额度、限流、超时断网、服务端、鉴权失败、上下文超限、空回复、`HTTP_*`、未知码等）都在宿主重试放弃、轮次结束后切到下一个候选 | 不再有「丢弃错误、任务就此停住」的分支；用户中断（`kind !== 'error'`）不切。不得把整个 `INVALID_REQUEST` 无条件当成切换条件（走 D11） |
 | D8 | 同一次子会话的游标只前进。用通的候选一直用到它自己再失败。已经失败的候选这次不再试。下一次新派发重新随机取一个起点，按轮转顺序走（起点随机 + 到头绕回） | 不在同一次子会话里回头试首选；不做跨角色冷却 |
 | D9 | 可切换失败把序列走完：停下。任务 `workLabel` 改为 `受阻`。报告写试过谁、最后一次错误，并写明没有退回主会话模型 | 不空转、不再投递继续、不用主会话模型再试一次 |
 | D10 | `routerCollaboration` 仍 `provide` 在根作用域；`apply` 返回的注销函数调用 `provide` 交回的释放函数，把这条登记卸掉 | 不把服务挪出根作用域；不重做隔离实验（现码仍是根发布 + 空注销器，上次结论成立） |
@@ -35,7 +41,7 @@ D11 的判定细节（用户 2026-11-25 原话：「只在这个 id 当时不在
 - `listModels` 成功且返回的列表里没有这个 id（包括成功但列表为空）：切换。
 - `listModels` 成功且有这个 id：不切换。
 - 读不到清单：不切换。读不到包括没有注入 `llm`、`listProviders` / `listModels` 抛错、已注册列表里没有这个 provider。不要把空列表和抛错混成一类。
-- 这条只适用于 `INVALID_REQUEST`。`NO_ADAPTER`、额度、限流、超时断网、服务端仍按 D7，不看清单。`HTTP_*`、`AUTH`、`EMPTY_RESPONSE` 等排除码仍不切。
+- 这条只适用于 `INVALID_REQUEST`。`NO_ADAPTER`、额度、限流、超时断网、服务端、鉴权失败、上下文超限、空回复、`HTTP_*` 等一律按 D7 换下一个，不看清单。
 - 保存时仍然放行「形状合法但清单里没有」的 id。D11 不是保存校验。
 - 已知后果：内容被拒如果也被收成 `INVALID_REQUEST`，且这个 id 当时不在清单里，会换下一个。id 在清单里则不换。用户接受这个区分，不再单开观测门禁。
 
@@ -335,25 +341,20 @@ interface ChildModelRun {
 
 只在 `phase === 'armed'` 且事件是该子会话的 `turn/end` 时评估。`reason.kind !== 'error'`：不切换，下标不动，phase 保持 `armed`（这一轮的中断或完成不永久拆掉机器；之后另一轮若是可切换失败，仍可前进）。
 
-`kind === 'error'` 时读 `error.code` 与 `error.status`：
+`kind === 'error'` 时读 `error.code`：
 
-可切换（前进）：
+判定只有两支（2026-11-29 用户定的口径：**当前模型用不了就换下一个，不让任务停止**）：
 
-- `code === 'NO_ADAPTER'`：适配器未注册。宿主默认不重试，第一次 `turn/end` 就到。这是本方案落地的「第一步就换」。
-- `code` 为 `QUOTA` 或 `ACCOUNT_QUOTA`：额度。
-- `code === 'RATE_LIMIT'`：限流。
-- `code` 为 `TIMEOUT` 或 `TRANSPORT`：超时断网。
-- `code === 'SERVER'`：服务端。
-- 以上都不中，但 `status === 429`，且 `code` 不在下面的排除表：按限流。
-- 以上都不中，但 `status` 是 500–599，且 `code` 不在排除表：按服务端。
+- `code === 'INVALID_REQUEST'` → 走 D11 查目录。
+- 其余一切（`code` 是 `NO_ADAPTER`、`QUOTA`、`ACCOUNT_QUOTA`、`RATE_LIMIT`、`TIMEOUT`、`TRANSPORT`、`SERVER`、鉴权类 `AUTH` / `INVALID_CREDENTIAL` / `MISSING_CREDENTIAL`、`CONTEXT_WINDOW_EXCEEDED`、`EMPTY_RESPONSE`、`PI_AI_ERROR`、`UNKNOWN`、`IMAGE_OFFLOAD_REQUIRED`、`STREAM_CLOSED`、`MALFORMED_RESPONSE`、以 `HTTP_` 开头的任意码、以及任何未识别的码与空码）→ **换下一个候选**。
 
-排除表（命中则这一轮不前进，即使 status 是 429 或 5xx）：`AUTH`、`INVALID_CREDENTIAL`、`MISSING_CREDENTIAL`、`CONTEXT_WINDOW_EXCEEDED`、`EMPTY_RESPONSE`、`PI_AI_ERROR`、`UNKNOWN`、`IMAGE_OFFLOAD_REQUIRED`、`STREAM_CLOSED`、`MALFORMED_RESPONSE`，以及以 `HTTP_` 开头的码。`INVALID_REQUEST` 不进这张表，单独按 D11。
+没有排除表，也没有「丢弃错误」这一支：轮次错误一律进换候选的链路。`status` 不参与判定，只作为诊断信息写进报告。
 
-`INVALID_REQUEST`（D11）：当场 `listModels(失败候选.provider)`。读成功且 id 不在列表中则前进；读成功且 id 在列表中，或清单读不到，则不前进、不标受阻、不写切换报告。比较只用模型 `id`。
+`INVALID_REQUEST`（D11）：当场 `listModels(失败候选.provider)`。读成功且 id 不在列表中则前进；读成功且 id 在列表中，或清单读不到，则不前进、不标受阻、不写切换报告（留在原模型让它自己重试）。比较只用模型 `id`。
 
-其余未识别的 `code`：不切换。内容被拒若以 `turn/end` `completed` 出现，自然不切。内容被拒若被收成 `INVALID_REQUEST`，跟 D11 走：id 不在当时清单里才切。
+用户中断与正常结束（`kind` 不是 `error`）不切：它们不是「模型用不了」，只是这一轮没有可切换的失败。
 
-`EMPTY_RESPONSE` 在桌面版默认重试码里，但 D7 的通道故障不含「空回复」，所以重试放弃后也不切。`CONTEXT_WINDOW_EXCEEDED` 交给宿主压缩，不切。`AUTH` 不是额度。
+已知代价（用户取舍）：任务级错误（例如上下文超限）也会消耗候选——每个候选一次会话内只试一次，所以可能在真正需要换模型之前先走完候选。走完候选即停：任务标 `受阻` + 写穷尽报告，交用户决定。
 
 自定义 `retryableCodes` 若包含 `QUOTA` 或 `NO_ADAPTER`，宿主会多试几次；我们仍只看最终 `turn/end`，不自己数次数。`mode: 'always'` 时这一轮可能永远不结束，我们也不去打断。这是宿主策略，不是本插件的超时。
 
@@ -398,7 +399,7 @@ interface ChildModelRun {
 
 选择或投递失败的报告写明卡在哪一个候选、`select` 是否已经改了模型、投递是否发生、最后一次错误。同样把任务标 `受阻`。这是「不能安全地再自动走下一步」，对应 D9 的停下，避免空转。
 
-不可切换的终态错误：不 `select`，不投递，不改任务标签，不新写报告。宿主原有的结束通知照常到父会话。
+不切换的终态只有两类：用户中断或正常结束（`reason.kind !== 'error'`），以及 `INVALID_REQUEST` 且模型仍在目录里（留在原模型让它自己重试）。这两类都不 `select`，不投递，不改任务标签，不新写报告。宿主原有的结束通知照常到父会话。
 
 写报告或改标签失败：记下 warn，不向宿主抛。不重试循环。
 
@@ -501,7 +502,7 @@ return () => {
 - 有围栏的预置角色名：`seedPresetRoles` 不升级、不删除。无围栏且等于历史文本：仍升级，写出的文件没有围栏。用户改过的职责仍不覆盖。
 - `renderRoles` / `composeDispatchInstruction` 的输入用解析后的 `description` 时，输出不含 `dsh-router:models` 和 provider id。
 - 派发：序列空时 `startActivation` 参数深比较没有 `agentOptions`，返回键与现在相同。序列非空时 `agentOptions` 含 `provider`、`model` 与 `reasoningEffort: 'medium'`；回退 `select` 同样带 medium。去重（先出现者保留）+ 随机起点旋转的顺序正确；候选数为 1 时不变；不同起点得到不同顺序但仍是同一集合的轮转；带 `provider`/`model` 一律在建任务前拒绝。`continue` 同样拒绝，且不调用 `startActivation`。
-- 状态机（假的 `session/event`、`agent/status`、`agent.model.select`、`sendMessage`、`listModels`）：`agent/request-error` 不触发切换；`llm/retry` 期间不切换；`turn/end` `RATE_LIMIT` 在 idle 之后 `select` 下一个并送出固定中文句；`aborted`、`EMPTY_RESPONSE`、`HTTP_404` 不 `select`；`INVALID_REQUEST` 且 `listModels` 成功不含该 id（含成功的空列表）会前进；`INVALID_REQUEST` 且 id 在列表中不 `select`；`INVALID_REQUEST` 且 `listModels` 抛错或不存在该 provider 不 `select`、不标受阻；`NO_ADAPTER` 不看清单也会前进；下标不回头；最后一个也失败时任务 `workLabel` 为 `受阻`，报告含试过的候选和最后错误，且没有 `sendMessage`；`select` 成功但 `sendMessage` 失败时不再试下一个；没有 `agent.model` 时不调用 `selectModel`。
+- 状态机（假的 `session/event`、`agent/status`、`agent.model.select`、`sendMessage`、`listModels`）：`agent/request-error` 不触发切换；`llm/retry` 期间不切换；`turn/end` `RATE_LIMIT` 在 idle 之后 `select` 下一个并送出固定中文句；`aborted`、`completed` 不 `select`；鉴权三个码（`AUTH` / `INVALID_CREDENTIAL` / `MISSING_CREDENTIAL`）、`HTTP_*`（任意）、`CONTEXT_WINDOW_EXCEEDED`、`EMPTY_RESPONSE`、`UNKNOWN` 都 `select` 下一个；`INVALID_REQUEST` 且 `listModels` 成功不含该 id（含成功的空列表）会前进；`INVALID_REQUEST` 且 id 在列表中不 `select`；`INVALID_REQUEST` 且 `listModels` 抛错或不存在该 provider 不 `select`、不标受阻；`NO_ADAPTER` 不看清单也会前进；下标不回头；最后一个也失败时任务 `workLabel` 为 `受阻`，报告含试过的候选（逐候选带 code / status / message）和最后错误，且没有 `sendMessage`；`select` 成功但 `sendMessage` 失败时不再试下一个；没有 `agent.model` 时不调用 `selectModel`。
 - 游标在 face 上：注销后再 `apply`，旧 childId 的失败不会打到新 face 的表。
 - 模型路由：无 `sessionController`、`modelCatalog()` 抛错或返回无 groups 时 200 且 `unavailable: true`（绝不退回 llm 全量枚举）；有 groups 时只返回 groups 里的模型，failures 不进清单。
 - 重挂测试见上一节。
@@ -540,8 +541,8 @@ return () => {
 
 ## 未知项
 
-1. 内容被拒没有单独的 `LlmFailure.code`。在观测到之前，凡不是通道码、不是 `NO_ADAPTER`、也不是 `aborted` 的错误都不切换。观测：让一个子会话因为内容被拒结束一轮，记下 `turn/end` 的 `reason.kind` 与 `error.code` / `status` / `message`。不要先发明码名。
-2. 已注册适配器遇上不存在的 model id 时，`turn/end` 的 `code` 仍可能不是 `INVALID_REQUEST`。D11 只覆盖确认为 `INVALID_REQUEST` 的那一支；其他码按 D7 的表，不因为「猜它是模型不存在」而切。桌面验收可以记下真实 code，但不阻塞实现。
+1. 内容被拒没有单独的 `LlmFailure.code`。2026-11-29 起判定已放宽：只要是轮次错误就换下一个候选（除非是 `INVALID_REQUEST` 且模型仍在目录里），所以内容被拒若以 `turn/end` `error` 出现也会消耗候选。观测：让一个子会话因为内容被拒结束一轮，记下 `turn/end` 的 `reason.kind` 与 `error.code` / `status` / `message`。不要先发明码名。
+2. 已注册适配器遇上不存在的 model id 时，`turn/end` 的 `code` 仍可能不是 `INVALID_REQUEST`。D11 只覆盖确认为 `INVALID_REQUEST` 的那一支；其他码一律按 D7 换下一个（不再有排除表），不因为「猜它是模型不存在」而特别对待。桌面验收可以记下真实 code，但不阻塞实现。
 3. 官方 `Agent` 类型没有 `.model`，桌面版循环有。若运行中的子会话上 `agent.model.select` 不是函数，按「受阻、不用 `selectModel`」处理。桌面验收时确认它是函数。
 4. （已反转，见「协作页清单从哪读」）`sessionController.modelCatalog()` 的实现体已按 groups/failures 形状接入 /router/collaboration/models，页面已依赖它；不要按旧稿再写「页面不依赖它」。
 5. `startActivation` 对未注册 provider 是立刻抛 `NO_ADAPTER`，还是仍返回 `childId`、等第一轮 `turn/end`。观测：临时指定一个未注册 provider 派发一次。在此之前，`startActivation` 抛错就原样上抛，不在派发函数里循环候选。

@@ -1,7 +1,12 @@
 /**
- * 子会话候选切换：只在 turn/end 的可切换错误、并且已经 idle 之后，
+ * 子会话候选切换：turn/end 报「这个模型用不了」时、并且已经 idle 之后，
  * 用 agent.model.select 换下一个再投递固定继续句。不订阅 agent/request-error，
  * 不返回 retry，不调用 session.selectModel。
+ *
+ * 判定口径（用户要求）：当前模型用不了就换下一个，不让任务停止。
+ * 除 `INVALID_REQUEST` 外，任何轮次错误都进换候选的链路（鉴权失败、上下文超限、
+ * 空回复、HTTP_* 等一律换）；只有 `INVALID_REQUEST` 且该模型仍在目录里时，
+ * 才留在原模型让它自己重试（不换、不停）。
  *
  * 强度不动：回退 select 显式带 CHILD_REASONING_EFFORT（medium），换模型不换强度。
  */
@@ -17,22 +22,6 @@ import type { RecordStore, RoleModelCandidate } from './types.ts'
 export type ChildReasoningEffort = 'low' | 'medium' | 'high'
 
 export const CHILD_REASONING_EFFORT: ChildReasoningEffort = 'medium'
-
-const DIRECT_CODES = new Set(['NO_ADAPTER', 'QUOTA', 'ACCOUNT_QUOTA', 'RATE_LIMIT', 'TIMEOUT', 'TRANSPORT', 'SERVER'])
-
-/** 命中则这一轮不前进，即使 status 是 429 或 5xx。INVALID_REQUEST 不在此表，单独按清单判断。 */
-const EXCLUDED_CODES = new Set([
-  'AUTH',
-  'INVALID_CREDENTIAL',
-  'MISSING_CREDENTIAL',
-  'CONTEXT_WINDOW_EXCEEDED',
-  'EMPTY_RESPONSE',
-  'PI_AI_ERROR',
-  'UNKNOWN',
-  'IMAGE_OFFLOAD_REQUIRED',
-  'STREAM_CLOSED',
-  'MALFORMED_RESPONSE',
-])
 
 export interface ChildModelFailure {
   provider: string
@@ -122,16 +111,23 @@ function agentIdOf(agent: unknown): string {
   return typeof id === 'string' ? id : ''
 }
 
-type SwitchClass = 'switch' | 'invalid-request' | 'ignore'
+type SwitchClass = 'switch' | 'invalid-request'
 
+/**
+ * 判定口径：当前模型用不了就换下一个，不让任务停止。
+ *
+ * 除 `INVALID_REQUEST` 外，任何轮次错误都换下一个候选——包括鉴权失败
+ * （`AUTH` / `INVALID_CREDENTIAL` / `MISSING_CREDENTIAL`）、上下文超限
+ * （`CONTEXT_WINDOW_EXCEEDED`）、空回复（`EMPTY_RESPONSE`）、`HTTP_*` 等等。
+ * 不再有「丢弃错误、任务就此停住」的分支。
+ *
+ * `INVALID_REQUEST` 单独按目录判断（见 modelListed）：模型还在目录里 → 留在原模型
+ * 让它自己重试；不在目录里 → 换下一个。
+ */
 export function classifyTurnError(error: TurnError): SwitchClass {
   const code = typeof error.code === 'string' ? error.code : ''
-  if (DIRECT_CODES.has(code)) return 'switch'
   if (code === 'INVALID_REQUEST') return 'invalid-request'
-  if (EXCLUDED_CODES.has(code) || code.startsWith('HTTP_')) return 'ignore'
-  if (error.status === 429) return 'switch'
-  if (typeof error.status === 'number' && error.status >= 500 && error.status <= 599) return 'switch'
-  return 'ignore'
+  return 'switch'
 }
 
 function toFailure(candidate: RoleModelCandidate, error: TurnError): ChildModelFailure {
@@ -440,7 +436,6 @@ export function createModelSwitch(deps: ModelSwitchDeps): ModelSwitchController 
       const current = run.sequence[run.index]
       if (current === undefined) return
       const kind = classifyTurnError(turnError)
-      if (kind === 'ignore') return
       const turn = typeof record.turn === 'number' ? record.turn : 0
       const failure = toFailure(current, turnError)
       if (kind === 'invalid-request') {

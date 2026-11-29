@@ -26,6 +26,15 @@ npm run build       # tsc -p tsconfig.json && tsdown
 
 构建要可复现：同一份源码必须得到同一份字节（tsdown 的 banner/footer/intro 固定、minify 确定序）。
 
+## 模型切换口径（子会话失败回退）
+
+子会话某一轮报「这个模型用不了」就换下一个候选，**不让任务停止**：鉴权失败
+（`AUTH` / `INVALID_CREDENTIAL` / `MISSING_CREDENTIAL`）、上下文超限、空回复、`HTTP_*`
+等等一律进换候选的链路，不再有「丢弃错误、任务就此停住」的分支。唯一例外是
+`INVALID_REQUEST`：当场读该 provider 的模型清单，**模型还在目录里**就留在原模型让它自己
+重试（不换、不停），**不在目录里**才换下一个。候选全部走完 → 任务标 `受阻` + 写报告
+（逐候选记下错误码与信息），交用户决定；不退回主会话模型。
+
 ## 装载接线（改 cordis.patch.yml / package.json 的 dsh 段前必读）
 
 浏览器半边三条件，少一条就是「装上了却不生效、宿主日志一个字都没有」：
