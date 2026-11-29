@@ -173,7 +173,7 @@ describe('model switch state machine', () => {
     expect(h.select).not.toHaveBeenCalled()
     await h.switcher.onAgentStatus({ agent: { id: CHILD }, status: 'idle' })
     expect(h.select).toHaveBeenCalledTimes(1)
-    expect(h.select).toHaveBeenCalledWith({ provider: 'openai', model: 'gpt-4.1' })
+    expect(h.select).toHaveBeenCalledWith({ provider: 'openai', model: 'gpt-4.1', reasoningEffort: 'medium' })
     expect(h.sendMessage).toHaveBeenCalledWith(
       h.parent,
       CHILD,
@@ -194,6 +194,26 @@ describe('model switch state machine', () => {
     expect(written[0]!.body).toContain('已经放弃的前缀')
     expect(written[0]!.body).toContain('未退回主会话模型')
     expect(written[0]!.sessions).toEqual([{ sessionId: CHILD, label: '执行者' }])
+  })
+
+  it('回退只换模型、不改强度：select 显式带 medium，不让宿主按新模型重置成适配器默认', async () => {
+    const h = await harness({
+      sequence: [
+        { provider: 'p', model: 'm1' },
+        { provider: 'p', model: 'm2' },
+        { provider: 'p', model: 'm3' },
+      ],
+    })
+    await endTurn(h, 'RATE_LIMIT', 1, { status: 429, message: '限流' })
+    expect(h.select).toHaveBeenLastCalledWith({ provider: 'p', model: 'm2', reasoningEffort: 'medium' })
+    await endTurn(h, 'SERVER', 2, { status: 502, message: '第二次' })
+    expect(h.select).toHaveBeenLastCalledWith({ provider: 'p', model: 'm3', reasoningEffort: 'medium' })
+    // 连续回退每次都带强度：强度不随换模型丢失。
+    for (const call of h.select.mock.calls) {
+      expect((call[0] as { reasoningEffort?: string }).reasoningEffort).toBe('medium')
+    }
+    expect(h.runs.get(CHILD)?.index).toBe(2)
+    expect(h.runs.get(CHILD)?.phase).toBe('armed')
   })
 
   it('更新的 turn/start 放弃这次切换，下标不动', async () => {
@@ -225,7 +245,7 @@ describe('model switch state machine', () => {
     const missing = await harness({ listModels: async () => [{ id: 'other-model' }] })
     await endTurn(missing, 'INVALID_REQUEST', 1, { status: 400, message: 'no such model' })
     expect(missing.listModels).toHaveBeenCalledWith('deepseek')
-    expect(missing.select).toHaveBeenCalledWith({ provider: 'openai', model: 'gpt-4.1' })
+    expect(missing.select).toHaveBeenCalledWith({ provider: 'openai', model: 'gpt-4.1', reasoningEffort: 'medium' })
 
     const empty = await harness({ listModels: async () => [] })
     await endTurn(empty, 'INVALID_REQUEST')
@@ -282,7 +302,7 @@ describe('model switch state machine', () => {
     expect(h.select).not.toHaveBeenCalled()
     release([])
     await pending
-    expect(h.select).toHaveBeenCalledWith({ provider: 'openai', model: 'gpt-4.1' })
+    expect(h.select).toHaveBeenCalledWith({ provider: 'openai', model: 'gpt-4.1', reasoningEffort: 'medium' })
   })
 
   it('清单读取期间到达的 idle 在 id 仍在清单里时不切换', async () => {
@@ -319,7 +339,7 @@ describe('model switch state machine', () => {
     const h = await harness()
     await endTurn(h, 'NO_ADAPTER', 1, { message: '未注册' })
     expect(h.listModels).not.toHaveBeenCalled()
-    expect(h.select).toHaveBeenCalledWith({ provider: 'openai', model: 'gpt-4.1' })
+    expect(h.select).toHaveBeenCalledWith({ provider: 'openai', model: 'gpt-4.1', reasoningEffort: 'medium' })
     expect(h.sendMessage).toHaveBeenCalled()
   })
 
@@ -333,12 +353,12 @@ describe('model switch state machine', () => {
     })
     await endTurn(h, 'QUOTA', 1, { message: '第一次' })
     expect(h.select).toHaveBeenCalledTimes(1)
-    expect(h.select).toHaveBeenLastCalledWith({ provider: 'p', model: 'm2' })
+    expect(h.select).toHaveBeenLastCalledWith({ provider: 'p', model: 'm2', reasoningEffort: 'medium' })
     await endTurn(h, 'SERVER', 2, { status: 502, message: '第二次' })
     expect(h.select).toHaveBeenCalledTimes(2)
     expect(h.select.mock.calls.map((call) => call[0])).toEqual([
-      { provider: 'p', model: 'm2' },
-      { provider: 'p', model: 'm3' },
+      { provider: 'p', model: 'm2', reasoningEffort: 'medium' },
+      { provider: 'p', model: 'm3', reasoningEffort: 'medium' },
     ])
     expect(h.runs.get(CHILD)?.index).toBe(2)
     await endTurn(h, 'TRANSPORT', 3, { message: '最后一次断了' })
@@ -398,7 +418,7 @@ describe('model switch state machine', () => {
     delivery.sendMessage.mockRejectedValue(new Error('投递失败'))
     await endTurn(delivery, 'RATE_LIMIT', 1, { message: '通道失败' })
     expect(delivery.select).toHaveBeenCalledTimes(1)
-    expect(delivery.select).toHaveBeenCalledWith({ provider: 'p', model: 'm2' })
+    expect(delivery.select).toHaveBeenCalledWith({ provider: 'p', model: 'm2', reasoningEffort: 'medium' })
     expect(delivery.runs.get(CHILD)?.index).toBe(1)
     expect(delivery.runs.get(CHILD)?.phase).toBe('stopped')
     expect(await taskLabel(delivery)).toBe('受阻')
@@ -475,12 +495,12 @@ describe('回退沿旋转后的序列走（随机起点已在派发时排好）'
       ],
     })
     await endTurn(h, 'QUOTA', 1, { message: '第一次' })
-    expect(h.select).toHaveBeenLastCalledWith({ provider: 'p', model: 'm1' })
+    expect(h.select).toHaveBeenLastCalledWith({ provider: 'p', model: 'm1', reasoningEffort: 'medium' })
     await endTurn(h, 'SERVER', 2, { status: 502, message: '第二次' })
-    expect(h.select).toHaveBeenLastCalledWith({ provider: 'p', model: 'm2' })
+    expect(h.select).toHaveBeenLastCalledWith({ provider: 'p', model: 'm2', reasoningEffort: 'medium' })
     expect(h.select.mock.calls.map((call) => call[0])).toEqual([
-      { provider: 'p', model: 'm1' },
-      { provider: 'p', model: 'm2' },
+      { provider: 'p', model: 'm1', reasoningEffort: 'medium' },
+      { provider: 'p', model: 'm2', reasoningEffort: 'medium' },
     ])
     // 走完整条序列（含绕回的两项）后停：每个候选只试一次。
     await endTurn(h, 'TRANSPORT', 3, { message: '最后一次断了' })

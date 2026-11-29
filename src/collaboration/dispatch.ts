@@ -22,11 +22,13 @@
  * 模型选取：角色 md 候选围栏里的候选先去重（先出现者保留），再按随机起点旋转成轮转顺序；
  * 子会话初始模型 = 旋转后的第一项，失败回退沿这条序列往后走，到头即回到开头。
  * 随机源可注入（deps.random，缺席用 Math.random），只为让测试能钉死起点。
+ * 推理强度：派发的子会话一律中等（CHILD_REASONING_EFFORT = 'medium'，用户要求）——所有角色、
+ * 所有候选同一档；没配候选时不出现 agentOptions，也不单独补强度。
  */
 
 import { CollaborationError, type RecordStore, type RoleStore } from './types.ts'
 import type { ToolDefinition } from './tools.ts'
-import type { ChildModelRun } from './model-switch.ts'
+import { CHILD_REASONING_EFFORT, type ChildModelRun, type ChildReasoningEffort } from './model-switch.ts'
 import { resolveDispatchSequence } from './role-models.ts'
 
 /** 宿主 subagents 服务的最小面（真实服务由 dsh-subagent 提供，base 全局挂载）。 */
@@ -39,7 +41,7 @@ export interface SubagentsFace {
       prompt: Array<{ type: 'text'; text: string }>
       parent: unknown
       maxDepth?: number
-      agentOptions?: { provider: string; model: string }
+      agentOptions?: { provider: string; model: string; reasoningEffort?: ChildReasoningEffort }
     }
     signal?: unknown
     delivery: 'parent'
@@ -122,7 +124,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       'continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述）。' +
       '子会话用哪个模型由角色自己决定：取该角色模板的候选模型（角色 md 候选围栏），随机挑一个起点排成轮转顺序' +
       '（从这一位开始逐个试，到头回到开头，第一个真正跑通的就是它），没配候选则按宿主默认；' +
-      '派发时不能指定模型（本工具不接受 provider/model）。' +
+      '派发时不能指定模型（本工具不接受 provider/model）；派发的子会话一律中等推理强度（reasoningEffort: medium，用户要求）。' +
       'rootSessionId 必须显式传入。',
     parameters: {
       type: 'object',
@@ -276,10 +278,18 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         prompt: Array<{ type: 'text'; text: string }>
         parent: unknown
         maxDepth: number
-        agentOptions?: { provider: string; model: string }
+        agentOptions?: { provider: string; model: string; reasoningEffort?: ChildReasoningEffort }
       } = { prompt: [{ type: 'text', text: instruction }], parent, maxDepth: 2 }
       const first = sequence[0]
-      if (first !== undefined) request.agentOptions = { provider: first.provider, model: first.model }
+      // 一律中等推理强度（用户要求）：所有角色、所有候选同一档，不按角色区分。
+      // 没配候选时不补强度（不出现 agentOptions，按宿主默认）。
+      if (first !== undefined) {
+        request.agentOptions = {
+          provider: first.provider,
+          model: first.model,
+          reasoningEffort: CHILD_REASONING_EFFORT,
+        }
+      }
       const { childId } = await deps.subagents.startActivation({
         provider: mode,
         label: `${role.name}·${taskId}`,

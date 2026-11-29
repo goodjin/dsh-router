@@ -1571,6 +1571,7 @@ function createRoleDutyService(deps) {
 
 //#endregion
 //#region src/collaboration/model-switch.ts
+const CHILD_REASONING_EFFORT = "medium";
 const DIRECT_CODES = new Set([
 	"NO_ADAPTER",
 	"QUOTA",
@@ -1783,7 +1784,8 @@ function createModelSwitch(deps) {
 				try {
 					await modelApi.select({
 						provider: candidate.provider,
-						model: candidate.model
+						model: candidate.model,
+						reasoningEffort: CHILD_REASONING_EFFORT
 					});
 					chosen = index;
 					break;

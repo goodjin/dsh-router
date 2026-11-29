@@ -17,6 +17,10 @@ var CollaborationError = class extends Error {
 };
 
 //#endregion
+//#region src/collaboration/model-switch.ts
+const CHILD_REASONING_EFFORT = "medium";
+
+//#endregion
 //#region src/collaboration/role-models.ts
 /**
 * 随机起点：返回 [0, length-1] 的下标。
@@ -99,7 +103,7 @@ function composeDispatchInstruction(input) {
 function buildDispatchTool(deps) {
 	return {
 		name: "router_dispatch",
-		description: "按角色派发子会话（职责由代码注入子会话的系统提示词，不在初始指令里）。传入角色名（须已存在于角色库）、任务内容与派发方式；创建成功自动登记一条分工记录（关联子会话、待处理标签）。归属任务两种给法：给 taskId → 在该任务下派发；省略 taskId → 自动新建一条任务（taskTitle 必填；parentTaskId 可选，新任务作为它的子任务，通常传主任务）。spawn=轻装新建（默认，材料自足）；fork=带父级已完成轮次（子会话能看到你的对话历史，令牌成本更高）；continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述）。子会话用哪个模型由角色自己决定：取该角色模板的候选模型（角色 md 候选围栏），随机挑一个起点排成轮转顺序（从这一位开始逐个试，到头回到开头，第一个真正跑通的就是它），没配候选则按宿主默认；派发时不能指定模型（本工具不接受 provider/model）。rootSessionId 必须显式传入。",
+		description: "按角色派发子会话（职责由代码注入子会话的系统提示词，不在初始指令里）。传入角色名（须已存在于角色库）、任务内容与派发方式；创建成功自动登记一条分工记录（关联子会话、待处理标签）。归属任务两种给法：给 taskId → 在该任务下派发；省略 taskId → 自动新建一条任务（taskTitle 必填；parentTaskId 可选，新任务作为它的子任务，通常传主任务）。spawn=轻装新建（默认，材料自足）；fork=带父级已完成轮次（子会话能看到你的对话历史，令牌成本更高）；continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述）。子会话用哪个模型由角色自己决定：取该角色模板的候选模型（角色 md 候选围栏），随机挑一个起点排成轮转顺序（从这一位开始逐个试，到头回到开头，第一个真正跑通的就是它），没配候选则按宿主默认；派发时不能指定模型（本工具不接受 provider/model）；派发的子会话一律中等推理强度（reasoningEffort: medium，用户要求）。rootSessionId 必须显式传入。",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
@@ -279,7 +283,8 @@ function buildDispatchTool(deps) {
 			const first = sequence[0];
 			if (first !== void 0) request.agentOptions = {
 				provider: first.provider,
-				model: first.model
+				model: first.model,
+				reasoningEffort: CHILD_REASONING_EFFORT
 			};
 			const { childId } = await deps.subagents.startActivation({
 				provider: mode,

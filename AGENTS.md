@@ -53,7 +53,8 @@ patch 现含：裸包名根服务行（`@goodjin2/dsh-router`）+ 独立工作�
 （/router/collaboration/{records,record,roles,models}），与工具行共享同一 RecordStore/RoleStore 单实例，
 工作台行捕获宿主 sessionController（可选能力），/router/collaboration/models 取 sessionController.modelCatalog() 的可路由分组（与界面模型选择器同源），failures 不进清单；拿不到目录时 models 路由返回 unavailable:true，绝不退回全量枚举）+ 一条静态「Router」预设行（`dsh-router`/`Router`，
 persona `complete:true`，提示词来自 `collaborationPrompt` 单一来源）+ 九条协作工具行（含派发工具
-`router_dispatch`：职责注入由代码完成（注入被派发子会话的**系统提示词**，初始指令里不再带角色名与职责正文），内部经 subagents 服务选 spawn/fork/continue，自动登记分工记录；
+`router_dispatch`：职责注入由代码完成（注入被派发子会话的**系统提示词**，初始指令里不再带角色名与职责正文），内部经 subagents 服务选 spawn/fork/continue，自动登记分工记录；**派发的子会话一律中等推理强度
+（`reasoningEffort: 'medium'`，所有角色、所有候选同一档，用户要求；没配候选时不传 `agentOptions`、不单独补强度）；
 `taskId` 可选，省略即自动建任务；含压缩工具 `router_compact`：只压上次检查点以来的已闭合回合、原位取代成
 任务列表检查点，走 `session.append(surfaceOp:replace)` 公开 API，**不自动压**）+ 协作上下文行（角色清单 + **活跃任务完整描述**注入）+ DSH 原生
 执行/用户提问/项目指令/默认压缩/子代理控制（仅 `tool-subagent-control`；原生 spawn 工具行已删，

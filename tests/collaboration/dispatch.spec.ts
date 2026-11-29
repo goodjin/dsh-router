@@ -30,6 +30,9 @@ afterAll(async () => {
   await Promise.all(roots.map((r) => rm(r, { recursive: true, force: true })))
 })
 
+/** 派发请求里的 agentOptions 窄形状：一律带中等推理强度。 */
+type AgentOptions = { provider: string; model: string; reasoningEffort?: string }
+
 interface Started {
   provider: string
   label: string | undefined
@@ -363,7 +366,43 @@ describe('dispatch role models', () => {
     expect(result).not.toHaveProperty('model')
   })
 
-  it('随机起点为 0 时角色候选的第一项作为子会话初始模型；序列非空时 agentOptions 只有 provider 与 model，成功和 recordError 都带 model', async () => {
+  it('派发的子会话一律中等推理强度：所有角色、所有候选起点都是 medium（不按角色区分）', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({
+      name: '执行者',
+      description: '职责',
+      models: [{ provider: 'p1', model: 'm1' }, { provider: 'p2', model: 'm2' }],
+    })
+    await roles.save({
+      name: '调研员',
+      description: '只读调查',
+      models: [{ provider: 'p3', model: 'm3' }, { provider: 'p4', model: 'm4' }],
+    })
+    const taskId = await makeTask(records)
+    const seen: Array<Record<string, unknown>> = []
+    const subagents = {
+      async startActivation(input: { request: { agentOptions?: Record<string, unknown> } }) {
+        if (input.request.agentOptions !== undefined) seen.push(input.request.agentOptions)
+        return { childId: `child-${seen.length}` }
+      },
+    }
+    // 两个角色 × 两个不同随机起点，覆盖不同候选：强度都一样。
+    for (const role of ['执行者', '调研员']) {
+      for (const random of [0, 0.7]) {
+        const tool = buildDispatchTool({ records, roles, subagents, random: () => random })
+        await run(tool, { ...BASE_ARGS, role, taskId })
+      }
+    }
+    expect(seen).toHaveLength(4)
+    for (const options of seen) {
+      expect(options.reasoningEffort).toBe('medium')
+      expect(Object.keys(options).sort()).toEqual(['model', 'provider', 'reasoningEffort'])
+    }
+    // 不同角色拿到的是各自角色的候选（强度不是把模型统一掉的副作用）。
+    expect(seen.map((item) => item.provider)).toEqual(['p1', 'p2', 'p3', 'p4'])
+  })
+
+  it('随机起点为 0 时角色候选的第一项作为子会话初始模型；序列非空时 agentOptions 是 provider/model + 中等强度，成功和 recordError 都带 model', async () => {
     const { records, roles } = await makeDeps()
     await roles.save({
       name: '执行者',
@@ -386,8 +425,9 @@ describe('dispatch role models', () => {
     const result = await run(tool, { ...BASE_ARGS, taskId }, { agent: { id: 'parent-9', session: 'other' } }) as { model?: { provider: string; model: string } }
     expect(Object.keys(request ?? {}).sort()).toEqual(['agentOptions', 'maxDepth', 'parent', 'prompt'])
     // 起点 0 → 候选第一项 = 子会话初始模型；后面的候选留给失败回退。
-    expect(request?.agentOptions).toEqual({ provider: 'deepseek', model: 'deepseek-chat' })
-    expect(Object.keys(request!.agentOptions!)).toEqual(['provider', 'model'])
+    // 强度不按角色与候选区分：一律 medium（用户要求）。
+    expect(request?.agentOptions).toEqual({ provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'medium' })
+    expect(Object.keys(request!.agentOptions!)).toEqual(['provider', 'model', 'reasoningEffort'])
     expect(request?.prompt[0]!.text).not.toContain('dsh-router:models')
     expect(request?.prompt[0]!.text).not.toContain('deepseek')
     // 职责不在初始指令里（它进的是子会话的系统提示词）。
@@ -427,9 +467,9 @@ describe('dispatch role models', () => {
     })
     const taskId = await makeTask(records)
     const runs = new Map<string, { sequence: Array<{ provider: string; model: string }> }>()
-    let agentOptions: { provider: string; model: string } | undefined
+    let agentOptions: AgentOptions | undefined
     const subagents = {
-      async startActivation(input: { request: { agentOptions?: { provider: string; model: string } } }) {
+      async startActivation(input: { request: { agentOptions?: AgentOptions } }) {
         agentOptions = input.request.agentOptions
         return { childId: 'child-rotated' }
       },
@@ -437,7 +477,7 @@ describe('dispatch role models', () => {
     // k = floor(0.4 * 5) = 2 → 第三项起步。
     const tool = buildDispatchTool({ records, roles, subagents, childModelRuns: runs as never, random: () => 0.4 })
     const result = await run(tool, { ...BASE_ARGS, taskId }) as { model?: { provider: string; model: string } }
-    expect(agentOptions).toEqual({ provider: 'p3', model: 'm3' })
+    expect(agentOptions).toEqual({ provider: 'p3', model: 'm3', reasoningEffort: 'medium' })
     expect(result.model).toEqual({ provider: 'p3', model: 'm3' })
     // 游标里的序列就是旋转后的实际顺序：失败回退沿它往后走，最后绕回起点之前的那几项。
     expect(runs.get('child-rotated')?.sequence).toEqual([
@@ -464,14 +504,14 @@ describe('dispatch role models', () => {
     const orders = new Set<string>()
     for (const [k, value] of [0.1, 0.4, 0.8].entries()) {
       const runs = new Map<string, { sequence: Array<{ provider: string; model: string }> }>()
-      let agentOptions: { provider: string; model: string } | undefined
+      let agentOptions: AgentOptions | undefined
       const tool = buildDispatchTool({
         records,
         roles,
         childModelRuns: runs as never,
         random: () => value,
         subagents: {
-          async startActivation(input: { request: { agentOptions?: { provider: string; model: string } } }) {
+          async startActivation(input: { request: { agentOptions?: AgentOptions } }) {
             agentOptions = input.request.agentOptions
             return { childId: `child-k${k}` }
         },
@@ -482,7 +522,7 @@ describe('dispatch role models', () => {
       expect(sequence).toHaveLength(3)
       expect([...sequence].map((item) => item.model).sort()).toEqual(['m1', 'm2', 'm3'])
       // 初始模型 = 旋转后的第一项。
-      expect(agentOptions).toEqual({ provider: sequence[0]!.provider, model: sequence[0]!.model })
+      expect(agentOptions).toEqual({ provider: sequence[0]!.provider, model: sequence[0]!.model, reasoningEffort: 'medium' })
       orders.add(sequence.map((item) => item.model).join(','))
     }
     expect(orders.size).toBe(3)
@@ -501,13 +541,13 @@ describe('dispatch role models', () => {
     })
     const taskId = await makeTask(records)
     const runs = new Map<string, { sequence: Array<{ provider: string; model: string }> }>()
-    let agentOptions: { provider: string; model: string } | undefined
+    let agentOptions: AgentOptions | undefined
     const tool = buildDispatchTool({
       records,
       roles,
       childModelRuns: runs as never,
       subagents: {
-        async startActivation(input: { request: { agentOptions?: { provider: string; model: string } } }) {
+        async startActivation(input: { request: { agentOptions?: AgentOptions } }) {
           agentOptions = input.request.agentOptions
           return { childId: 'child-default-random' }
         },
@@ -539,7 +579,7 @@ describe('dispatch role models', () => {
       },
     }
     const runs = new Map<string, { sequence: Array<{ provider: string; model: string }> }>()
-    let agentOptions: { provider: string; model: string } | undefined
+    let agentOptions: AgentOptions | undefined
     const tool = buildDispatchTool({
       records,
       roles: wrapped,
@@ -547,7 +587,7 @@ describe('dispatch role models', () => {
       random: () => 0,
       subagents: {
         async startActivation(input) {
-          agentOptions = (input.request as { agentOptions?: { provider: string; model: string } }).agentOptions
+          agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
           return { childId: 'child-override' }
         },
       },
@@ -562,7 +602,7 @@ describe('dispatch role models', () => {
 
     // 不带模型参数正常派发：随机起点为 0 时初始模型就是角色候选的第一项。
     await run(tool, { ...BASE_ARGS })
-    expect(agentOptions).toEqual({ provider: 'openai', model: 'gpt-4.1' })
+    expect(agentOptions).toEqual({ provider: 'openai', model: 'gpt-4.1', reasoningEffort: 'medium' })
     expect(runs.get('child-override')?.sequence).toEqual([
       { provider: 'openai', model: 'gpt-4.1' },
       { provider: 'deepseek', model: 'deepseek-chat' },

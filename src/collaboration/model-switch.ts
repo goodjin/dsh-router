@@ -2,9 +2,21 @@
  * 子会话候选切换：只在 turn/end 的可切换错误、并且已经 idle 之后，
  * 用 agent.model.select 换下一个再投递固定继续句。不订阅 agent/request-error，
  * 不返回 retry，不调用 session.selectModel。
+ *
+ * 强度不动：回退 select 显式带 CHILD_REASONING_EFFORT（medium），换模型不换强度。
  */
 
 import type { RecordStore, RoleModelCandidate } from './types.ts'
+
+/**
+ * 派发的子会话一律中等推理强度（用户要求：推理强度都设置为中等即可）。
+ * 窄字面量联合，不引宿主类型；宿主只认自己那套 id 时忽略多余取值。
+ * 派发（startActivation 的 agentOptions）与失败回退（agent.model.select）共用这一个值：
+ * 换模型不改强度，回退后仍是 medium。
+ */
+export type ChildReasoningEffort = 'low' | 'medium' | 'high'
+
+export const CHILD_REASONING_EFFORT: ChildReasoningEffort = 'medium'
 
 const DIRECT_CODES = new Set(['NO_ADAPTER', 'QUOTA', 'ACCOUNT_QUOTA', 'RATE_LIMIT', 'TIMEOUT', 'TRANSPORT', 'SERVER'])
 
@@ -49,7 +61,9 @@ export interface ChildModelRun {
 export interface ModelSwitchAgent {
   id?: string
   status?: string
-  model?: { select?: (selection: { provider: string; model: string }) => unknown }
+  model?: {
+    select?: (selection: { provider: string; model: string; reasoningEffort?: ChildReasoningEffort }) => unknown
+  }
 }
 
 export interface ModelSwitchAgents {
@@ -302,7 +316,12 @@ export function createModelSwitch(deps: ModelSwitchDeps): ModelSwitchController 
         if (signal.aborted || run.phase !== 'switching') return
         const candidate = run.sequence[index]!
         try {
-          await modelApi.select({ provider: candidate.provider, model: candidate.model })
+          // 回退只换模型、不改强度：显式带上 medium，避免宿主按选中项重置成适配器默认。
+          await modelApi.select({
+            provider: candidate.provider,
+            model: candidate.model,
+            reasoningEffort: CHILD_REASONING_EFFORT,
+          })
           chosen = index
           break
         } catch (error) {
