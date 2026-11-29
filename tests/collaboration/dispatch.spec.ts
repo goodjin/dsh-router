@@ -24,6 +24,7 @@ import { buildDispatchTool, composeDispatchInstruction, type SubagentsFace } fro
 import type { ToolDefinition } from '../../src/collaboration/tools.ts'
 import { createRecordStore } from '../../src/collaboration/records.ts'
 import { createRoleStore } from '../../src/collaboration/roles.ts'
+import { tripBreaker, type BreakerTable } from '../../src/collaboration/circuit-breaker.ts'
 
 const roots: string[] = []
 afterAll(async () => {
@@ -679,5 +680,71 @@ describe('dispatch role models', () => {
     })
     await run(tool, { ...BASE_ARGS, taskId })
     expect(runs.get('child-noid')?.parentSessionId).toBe('')
+  })
+})
+
+describe('dispatch circuit breaker — 熔断中的候选被跳过，全熔断仍照常派', () => {
+  async function setup(models: Array<{ provider: string; model: string }>) {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '职责', models })
+    const taskId = await makeTask(records)
+    const breakers: BreakerTable = new Map()
+    let request: { agentOptions?: Record<string, unknown> } | undefined
+    const subagents = {
+      async startActivation(input: { request: { agentOptions?: Record<string, unknown> } }) {
+        request = input.request
+        return { childId: 'child-breaker' }
+      },
+    }
+    const tool = buildDispatchTool({ records, roles, subagents, breakers, random: () => 0 })
+    return { records, taskId, breakers, tool, subagents, getRequest: () => request }
+  }
+
+  it('熔断期内的候选被跳过：起点模型在熔断时改用下一个候选', async () => {
+    const h = await setup([
+      { provider: 'p1', model: 'm1' },
+      { provider: 'p2', model: 'm2' },
+    ])
+    tripBreaker(h.breakers, 'p1', 'm1', { code: 'AUTH' })
+    const result = await run(h.tool, { ...BASE_ARGS, taskId: h.taskId }) as Record<string, unknown>
+    expect(h.getRequest()?.agentOptions).toMatchObject({ provider: 'p2', model: 'm2' })
+    const breaker = result.breaker as { skipped: Array<{ provider: string; model: string }>; allTripped: boolean; note: string }
+    expect(breaker.skipped).toEqual([{ provider: 'p1', model: 'm1' }])
+    expect(breaker.allTripped).toBe(false)
+    expect(breaker.note).toContain('跳过')
+  })
+
+  it('全部候选都在熔断期：仍按轮转派出，并注明全部熔断', async () => {
+    const h = await setup([
+      { provider: 'p1', model: 'm1' },
+      { provider: 'p2', model: 'm2' },
+    ])
+    tripBreaker(h.breakers, 'p1', 'm1', { code: 'AUTH' })
+    tripBreaker(h.breakers, 'p2', 'm2', { code: 'AUTH' })
+    const result = await run(h.tool, { ...BASE_ARGS, taskId: h.taskId }) as Record<string, unknown>
+    // 熔断只是优化，不堵死任务：照样派出去。
+    expect(h.getRequest()?.agentOptions).toMatchObject({ provider: 'p1', model: 'm1' })
+    const breaker = result.breaker as { skipped: Array<{ provider: string; model: string }>; allTripped: boolean; note: string }
+    expect(breaker.allTripped).toBe(true)
+    expect(breaker.skipped).toHaveLength(2)
+    expect(breaker.note).toContain('全部候选处于熔断中，仍按轮转派出')
+  })
+
+  it('熔断到期后自动恢复：不再跳过该候选', async () => {
+    const h = await setup([
+      { provider: 'p1', model: 'm1' },
+      { provider: 'p2', model: 'm2' },
+    ])
+    // 熔断已经过期（写入时刻在过去）：到期即恢复。
+    tripBreaker(h.breakers, 'p1', 'm1', { code: 'AUTH' }, Date.now() - 60 * 60_000)
+    const result = await run(h.tool, { ...BASE_ARGS, taskId: h.taskId }) as Record<string, unknown>
+    expect(h.getRequest()?.agentOptions).toMatchObject({ provider: 'p1', model: 'm1' })
+    expect(result).not.toHaveProperty('breaker')
+  })
+
+  it('没有候选被跳过时，返回值不带 breaker 字段', async () => {
+    const h = await setup([{ provider: 'p1', model: 'm1' }])
+    const result = await run(h.tool, { ...BASE_ARGS, taskId: h.taskId }) as Record<string, unknown>
+    expect(result).not.toHaveProperty('breaker')
   })
 })

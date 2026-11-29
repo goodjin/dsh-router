@@ -13,6 +13,7 @@
 import { CollaborationError, type RecordDraft, type RecordPatch, type RecordQuery, type RecordStore, type RoleStore } from './types.ts'
 import { buildDispatchTool, type RoleDutyBinder, type SubagentsFace } from './dispatch.ts'
 import type { ChildModelRun } from './model-switch.ts'
+import type { BreakerTable } from './circuit-breaker.ts'
 import { buildCompactTool } from './compact.ts'
 
 /** 面向模型的一个内容块（与宿主工具输出内容块同形）。 */
@@ -185,6 +186,8 @@ export function buildCollaborationTools(deps: {
   roleDuties?: RoleDutyBinder
   /** 候选模型的随机源（缺席用 Math.random）：决定这次派发从候选序列的哪一项起步。 */
   random?: () => number
+  /** 模型熔断表（共享单实例）：派发时跳过熔断中的候选。 */
+  modelBreakers?: BreakerTable
 }): ToolDefinition[] {
   const { records, roles } = deps
   // 写后刷新：失败只告警，绝不把一次成功的写入变成失败（缓存下一拍会自愈）。
@@ -205,6 +208,7 @@ export function buildCollaborationTools(deps: {
       childModelRuns: deps.childModelRuns,
       roleDuties: deps.roleDuties,
       random: deps.random,
+      breakers: deps.modelBreakers,
     }),
     {
       name: 'router_record_create',

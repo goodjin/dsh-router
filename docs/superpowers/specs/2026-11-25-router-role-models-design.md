@@ -8,6 +8,11 @@
 （鉴权失败、上下文超限、空回复、`HTTP_*`、未知码等）都进换候选的链路；只有 `INVALID_REQUEST` 且该模型
 仍在目录里时，才留在原模型让它自己重试。逐候选的错误码与信息照旧写进「候选已用完」的受阻报告。
 
+**2026-11-29 修订二（用户定，勿改口径）**：加**熔断**。用户原话：「再对模型进行熔断设计，当连接错误后
+设计一个熔断时间，不同的错误应该有不同的熔断时间。」见「模型熔断」一节：按「提供方 + 模型」逐个记，
+不同错误类别给不同的熔断时长（鉴权 30 分钟 / 配额 5 分钟 / 传输 60 秒 / 其余 2 分钟），
+熔断中的候选在派发与回退链里被跳过；全部候选都在熔断期时仍按轮转派出，不堵死任务。
+
 宿主契约以离线镜像 `dsh-plugins/docs/official/`（`dsh-v0.2.2-rc.1`）为准。与桌面版不一致处两处都写，并写明按哪一个落。桌面版只读：`/Applications/DeepSeek Harness.app/Contents/Resources/app.asar`（单文件，不是目录）。asar 没有稳定行号，下面用类名与函数名指认。
 
 ## 范围与非范围
@@ -403,6 +408,56 @@ interface ChildModelRun {
 
 写报告或改标签失败：记下 warn，不向宿主抛。不重试循环。
 
+## 模型熔断
+
+某个模型出错后，在一段熔断期内把它从候选轮转与回退链里剔掉——刚撞过的墙不用立刻再撞一次。
+用户 2026-11-29 原话：「再对模型进行熔断设计，当连接错误后设计一个熔断时间，不同的错误应该有不同的熔断时间。」
+
+### 粒度与触发
+
+- 粒度按 `provider\0model` 逐个模型记（**不是按通道**）：同一通道里某个模型坏了，不影响同通道其它模型。
+- 触发：子会话某一轮报错时，除「`INVALID_REQUEST` 且模型仍在目录里」（那是请求本身的问题、模型是好的）之外，
+  都记一次熔断——鉴权失败、上下文超限、空回复、限流、传输错误等都记。
+- `INVALID_REQUEST` 且模型确认仍在目录里 → **不熔断**；确认在目录里时顺手清掉可能存在的旧熔断记录。
+
+### 时长表（集中一处：`src/collaboration/circuit-breaker.ts` 的 `BREAKER_DURATIONS`）
+
+| 错误类别 | 码 | 熔断时长 | 为什么 |
+| --- | --- | --- | --- |
+| 鉴权 | `AUTH` / `INVALID_CREDENTIAL` / `MISSING_CREDENTIAL` | 30 分钟 | 凭据不会自己好，反复去撞是浪费 |
+| 配额 / 限流 | `QUOTA` / `ACCOUNT_QUOTA` / `RATE_LIMIT` / HTTP 429 | 5 分钟 | 等一会儿额度会回来；错误里带 Retry-After 则以它为准（上限 30 分钟） |
+| 传输 / 连接 / 超时 | `TRANSPORT` / `TIMEOUT` / `SERVER` / HTTP 5xx | 60 秒 | 抖动很快就好 |
+| 其余 | `UNKNOWN` / `EMPTY_RESPONSE` / `PI_AI_ERROR` / `STREAM_CLOSED` / `MALFORMED_RESPONSE` / `IMAGE_OFFLOAD_REQUIRED` / `CONTEXT_WINDOW_EXCEEDED` / 其它 `HTTP_*` 等 | 2 分钟 | 说不清是什么错，短冷却即可 |
+
+Retry-After 取宿主错误上的 `providerRetryAfterMs`（也认 `retryAfterMs` / `retryAfter`（秒）），只对配额类生效。
+
+### 状态放哪儿
+
+宿主进程内的内存表（`RouterCollaborationFace` 上的 `modelBreakers`，`Map<string, BreakerState>`），与
+`childModelRuns` 同样接法：派发（工具行）与回退（入口监听）共用同一份实例。
+**不落盘**：宿主重启即清空——有意的简化，熔断只是优化，不该拖累任务。
+到期自动恢复：判断按 `now` 比较，不做半开探测、不起后台定时器。
+
+### 生效范围
+
+- 派发选候选时：仍在熔断期的模型跳过（不作为本次起点，也不进本次的回退链）。
+- 回退切换时：同样跳过熔断中的候选；被跳过的候选写进报告（别让人以为没试过）。
+- **全部候选都在熔断期时仍照常派发**（按轮转选一个），并在派发返回值里注明「全部候选处于熔断中，仍按轮转派出」——
+  熔断只是优化，不能把任务堵死（与「模型用不了就换下一个、不要让任务停止」一致）。
+- 派发工具描述里写明这条口径。
+
+### 可观测
+
+- 熔断触发时打一行日志：`[dsh-router] 模型熔断：provider/model：code=… 类别=… 熔断 X 分钟，至 <时间>`。
+- 切换成功的报告正文里写一行「熔断：…」（哪个模型、哪类错、熔断到什么时候）。
+- 切换与受阻报告里都列出「被熔断跳过的候选（没试过）」。
+- 派发返回值带 `breaker`：`{ skipped, allTripped, note }`（没有候选被跳过时不出现这个键）。
+
+### 已知代价
+
+判定放宽后任务级错误（例如上下文超限）也会消耗候选并触发熔断：每个候选一次会话内只试一次，
+熔断只是让后面的派发更少撞同一堵墙，不改变「候选走完即停」的行为。这是用户「不要让任务停止」的取舍。
+
 ## 游标放哪
 
 只放进程内存：`RouterCollaborationFace` 上的 `Map<childSessionId, ChildModelRun>`，在 `apply` 里 `new Map()`。工具行和监听器拿的是同一个 face（根服务），所以共用这一张表。不要模块级 `Map`。不要新文件、新表、新数据库。不要定时器。
@@ -503,6 +558,7 @@ return () => {
 - `renderRoles` / `composeDispatchInstruction` 的输入用解析后的 `description` 时，输出不含 `dsh-router:models` 和 provider id。
 - 派发：序列空时 `startActivation` 参数深比较没有 `agentOptions`，返回键与现在相同。序列非空时 `agentOptions` 含 `provider`、`model` 与 `reasoningEffort: 'medium'`；回退 `select` 同样带 medium。去重（先出现者保留）+ 随机起点旋转的顺序正确；候选数为 1 时不变；不同起点得到不同顺序但仍是同一集合的轮转；带 `provider`/`model` 一律在建任务前拒绝。`continue` 同样拒绝，且不调用 `startActivation`。
 - 状态机（假的 `session/event`、`agent/status`、`agent.model.select`、`sendMessage`、`listModels`）：`agent/request-error` 不触发切换；`llm/retry` 期间不切换；`turn/end` `RATE_LIMIT` 在 idle 之后 `select` 下一个并送出固定中文句；`aborted`、`completed` 不 `select`；鉴权三个码（`AUTH` / `INVALID_CREDENTIAL` / `MISSING_CREDENTIAL`）、`HTTP_*`（任意）、`CONTEXT_WINDOW_EXCEEDED`、`EMPTY_RESPONSE`、`UNKNOWN` 都 `select` 下一个；`INVALID_REQUEST` 且 `listModels` 成功不含该 id（含成功的空列表）会前进；`INVALID_REQUEST` 且 id 在列表中不 `select`；`INVALID_REQUEST` 且 `listModels` 抛错或不存在该 provider 不 `select`、不标受阻；`NO_ADAPTER` 不看清单也会前进；下标不回头；最后一个也失败时任务 `workLabel` 为 `受阻`，报告含试过的候选（逐候选带 code / status / message）和最后错误，且没有 `sendMessage`；`select` 成功但 `sendMessage` 失败时不再试下一个；没有 `agent.model` 时不调用 `selectModel`。
+- 熔断（`circuit-breaker.spec.ts` + 状态机与派发用例）：鉴权三码 → 30 分钟；配额 / 429 → 5 分钟（带 `providerRetryAfterMs` 时以它为准、上限 30 分钟）；传输 / 超时 / 5xx → 60 秒；其余 → 2 分钟；`INVALID_REQUEST` 且模型在目录里 → 不熔断；同通道里只熔断那一个模型；到期自动恢复；派发时熔断中的候选被跳过（返回值带 `breaker.skipped`）；全部候选都在熔断期 → 仍按轮转派出并注明；回退链跳过熔断中的候选，报告里写出被跳过的候选。
 - 游标在 face 上：注销后再 `apply`，旧 childId 的失败不会打到新 face 的表。
 - 模型路由：无 `sessionController`、`modelCatalog()` 抛错或返回无 groups 时 200 且 `unavailable: true`（绝不退回 llm 全量枚举）；有 groups 时只返回 groups 里的模型，failures 不进清单。
 - 重挂测试见上一节。
@@ -569,5 +625,6 @@ return () => {
 | 有围栏的角色文件不参与预置升级 | 现有「用户改过不覆盖」+ D3，避免候选被种入抹掉 |
 | `apply` 调用 `provide` 的释放函数，并 abort 监听 | D10 |
 | `GET /router/collaboration/models` 与角色区手工填写 | D3 |
+| 熔断表 `modelBreakers`（进程内，按 `provider\0model`）与 `BREAKER_DURATIONS` 时长表 | 2026-11-29 修订二的「模型熔断」节（熔断只是优化，不新增持久化） |
 
-没有映射不到 D1–D11 的新状态、新持久化或新后台生命周期。没有共享冷却、没有推理强度、没有同一步重试、没有主会话模型切换。
+没有映射不到 D1–D11 的新状态、新持久化或新后台生命周期。熔断只新增进程内冷却（按模型粒度，不是跨团队共享冷却），不落盘、不做同一步重试、不切主会话模型。

@@ -15,6 +15,7 @@ import {
   type ModelSwitchController,
   type ModelSwitchLlm,
 } from '../../src/collaboration/model-switch.ts'
+import { breakerKey, tripBreaker, type BreakerTable } from '../../src/collaboration/circuit-breaker.ts'
 import { createRecordStore } from '../../src/collaboration/records.ts'
 import type { RecordStore } from '../../src/collaboration/types.ts'
 
@@ -30,6 +31,7 @@ const PARENT = 'parent-1'
 interface Harness {
   records: RecordStore
   runs: Map<string, ChildModelRun>
+  breakers: BreakerTable
   switcher: ModelSwitchController
   signal: AbortSignal
   select: ReturnType<typeof vi.fn>
@@ -77,6 +79,7 @@ async function harness(options?: {
     listProviders: async () => options?.providers ?? [{ id: 'deepseek' }, { id: 'openai' }],
     listModels,
   }
+  const breakers: BreakerTable = new Map()
   const switcher = createModelSwitch({
     runs,
     records,
@@ -85,6 +88,7 @@ async function harness(options?: {
     getAgents: () => agents,
     getSubagents: () => ({ sendMessage }),
     getLlm: () => llm,
+    breakers,
   })
   runs.set(CHILD, {
     sequence,
@@ -99,6 +103,7 @@ async function harness(options?: {
   return {
     records,
     runs,
+    breakers,
     switcher,
     signal: controller.signal,
     select,
@@ -113,15 +118,23 @@ async function harness(options?: {
   }
 }
 
-function errorEvent(code: string, turn = 1, extra?: { status?: number; message?: string }): unknown {
+function errorEvent(code: string, turn = 1, extra?: { status?: number; message?: string; providerRetryAfterMs?: number }): unknown {
   return {
     type: 'turn/end',
     turn,
-    reason: { kind: 'error', error: { code, message: extra?.message ?? `${code} 失败`, status: extra?.status } },
+    reason: {
+      kind: 'error',
+      error: {
+        code,
+        message: extra?.message ?? `${code} 失败`,
+        status: extra?.status,
+        providerRetryAfterMs: extra?.providerRetryAfterMs,
+      },
+    },
   }
 }
 
-async function endTurn(h: Harness, code: string, turn = 1, extra?: { status?: number; message?: string }): Promise<void> {
+async function endTurn(h: Harness, code: string, turn = 1, extra?: { status?: number; message?: string; providerRetryAfterMs?: number }): Promise<void> {
   await h.switcher.onSessionEvent({ id: CHILD }, errorEvent(code, turn, extra))
 }
 
@@ -570,5 +583,117 @@ describe('回退沿旋转后的序列走（随机起点已在派发时排好）'
     expect(switched).toBeTruthy()
     expect(switched!.body).toContain('本次序列')
     expect(switched!.body).toContain('p/m3、p/m1、p/m2')
+  })
+})
+
+describe('模型熔断：出错记熔断，回退链跳过熔断中的候选', () => {
+  it('鉴权类出错 → 30 分钟熔断', async () => {
+    for (const code of ['AUTH', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL']) {
+      const h = await harness()
+      await endTurn(h, code, 1, { status: 401, message: '凭证无效' })
+      const state = h.breakers.get(breakerKey('deepseek', 'deepseek-chat'))
+      expect(state?.category).toBe('auth')
+      expect(state?.durationMs).toBe(30 * 60_000)
+      expect(state?.code).toBe(code)
+    }
+  })
+
+  it('配额 / 限流 → 5 分钟；带 Retry-After 时以它为准', async () => {
+    const h = await harness()
+    await endTurn(h, 'RATE_LIMIT', 1, { status: 429 })
+    expect(h.breakers.get(breakerKey('deepseek', 'deepseek-chat'))?.durationMs).toBe(5 * 60_000)
+
+    const withRetry = await harness()
+    await endTurn(withRetry, 'RATE_LIMIT', 1, { status: 429, providerRetryAfterMs: 120_000 })
+    expect(withRetry.breakers.get(breakerKey('deepseek', 'deepseek-chat'))?.durationMs).toBe(120_000)
+  })
+
+  it('传输 / 超时 / 5xx → 60 秒', async () => {
+    for (const code of ['TRANSPORT', 'TIMEOUT', 'SERVER']) {
+      const h = await harness()
+      await endTurn(h, code, 1, { status: 503 })
+      expect(h.breakers.get(breakerKey('deepseek', 'deepseek-chat'))?.durationMs).toBe(60_000)
+    }
+  })
+
+  it('其余错误 → 2 分钟', async () => {
+    for (const code of ['UNKNOWN', 'EMPTY_RESPONSE', 'CONTEXT_WINDOW_EXCEEDED', 'HTTP_404']) {
+      const h = await harness()
+      await endTurn(h, code, 1)
+      expect(h.breakers.get(breakerKey('deepseek', 'deepseek-chat'))?.durationMs).toBe(2 * 60_000)
+    }
+  })
+
+  it('INVALID_REQUEST 且模型仍在目录里 → 不熔断（模型是好的）', async () => {
+    const h = await harness({ listModels: async () => [{ id: 'deepseek-chat' }] })
+    await endTurn(h, 'INVALID_REQUEST', 1, { status: 400, message: '参数错' })
+    expect(h.breakers.size).toBe(0)
+    expect(h.select).not.toHaveBeenCalled()
+  })
+
+  it('INVALID_REQUEST 且模型不在目录里 → 熔断（2 分钟）并换下一个', async () => {
+    const h = await harness({ listModels: async () => [{ id: 'other-model' }] })
+    await endTurn(h, 'INVALID_REQUEST', 1, { status: 400 })
+    expect(h.breakers.get(breakerKey('deepseek', 'deepseek-chat'))?.durationMs).toBe(2 * 60_000)
+    expect(h.select).toHaveBeenCalledWith({ provider: 'openai', model: 'gpt-4.1', reasoningEffort: 'medium' })
+  })
+
+  it('INVALID_REQUEST 且目录读不到 → 不切换，但记一次短熔断（2 分钟）', async () => {
+    const h = await harness({ listModels: async () => { throw new Error('catalog down') } })
+    await endTurn(h, 'INVALID_REQUEST', 1, { status: 400 })
+    expect(h.select).not.toHaveBeenCalled()
+    expect(h.breakers.get(breakerKey('deepseek', 'deepseek-chat'))?.durationMs).toBe(2 * 60_000)
+    expect(await taskLabel(h)).toBe('待处理')
+  })
+
+  it('切换报告写明熔断：哪个模型、哪类错、熔断到什么时候', async () => {
+    const h = await harness()
+    await endTurn(h, 'AUTH', 1, { status: 401, message: '凭证无效' })
+    const written = await reports(h)
+    expect(written).toHaveLength(1)
+    expect(written[0]!.body).toContain('熔断：deepseek/deepseek-chat')
+    expect(written[0]!.body).toContain('code=AUTH')
+    expect(written[0]!.body).toContain('类别=auth')
+    expect(written[0]!.body).toContain('30 分钟')
+  })
+
+  it('回退链跳过熔断中的候选，被跳过的候选写进报告', async () => {
+    const h = await harness({
+      sequence: [
+        { provider: 'p', model: 'm1' },
+        { provider: 'p', model: 'm2' },
+        { provider: 'p', model: 'm3' },
+      ],
+    })
+    // m2 正在熔断：回退时直接跳过它。
+    tripBreaker(h.breakers, 'p', 'm2', { code: 'AUTH' })
+    await endTurn(h, 'QUOTA', 1, { message: '第一次' })
+    expect(h.select).toHaveBeenCalledTimes(1)
+    expect(h.select).toHaveBeenLastCalledWith({ provider: 'p', model: 'm3', reasoningEffort: 'medium' })
+    const written = await reports(h)
+    const switched = written.find((report) => report.body.includes('已从 p/m1 换到 p/m3'))
+    expect(switched).toBeTruthy()
+    // 被熔断跳过的候选要写进报告，别让人以为没试过。
+    expect(switched!.body).toContain('被熔断跳过的候选')
+    expect(switched!.body).toContain('p/m2：熔断中已跳过')
+  })
+
+  it('剩下的候选都在熔断中 → 受阻并写明跳过了谁', async () => {
+    const h = await harness({
+      sequence: [
+        { provider: 'p', model: 'm1' },
+        { provider: 'p', model: 'm2' },
+      ],
+    })
+    tripBreaker(h.breakers, 'p', 'm2', { code: 'AUTH' })
+    await endTurn(h, 'QUOTA', 1, { message: '第一次' })
+    expect(h.select).not.toHaveBeenCalled()
+    expect(h.sendMessage).not.toHaveBeenCalled()
+    expect(await taskLabel(h)).toBe('受阻')
+    const written = await reports(h)
+    const blocked = written.find((report) => report.body.includes('熔断'))
+    expect(blocked).toBeTruthy()
+    expect(blocked!.body).toContain('p/m2')
+    expect(blocked!.body).toContain('熔断中已跳过')
   })
 })

@@ -1570,6 +1570,133 @@ function createRoleDutyService(deps) {
 }
 
 //#endregion
+//#region src/collaboration/circuit-breaker.ts
+/**
+* 模型熔断：某个模型出错后，在一段熔断期内把它从候选轮转与回退链里剔掉。
+*
+* 粒度按「提供方 + 模型」逐个记（不是按通道）：同一通道里某个模型坏了，不影响同通道
+* 其他模型。
+*
+* 时长按错误类别分档（凭据不会自己好 vs 限流要等 vs 连接抖动很快就能再试），
+* 表集中在 BREAKER_DURATIONS 一处，便于以后调。
+*
+* 状态在宿主进程内存里（挂在共享 runtime 面上，与 childModelRuns 同样接法），不落盘：
+* 宿主重启即清空——有意的简化，熔断只是优化，不该拖累任务。
+* 到期自动恢复：判断按 now 比较，不做半开探测、不起后台定时器。
+*/
+/** 熔断时长表（毫秒）：错误类别 → 熔断时长。集中一处，便于以后调。 */
+const BREAKER_DURATIONS = {
+	auth: 30 * 6e4,
+	quota: 5 * 6e4,
+	transport: 6e4,
+	other: 2 * 6e4
+};
+/** 熔断时长上限（毫秒）：错误里带的 Retry-After 超过它就截到它。 */
+const BREAKER_MAX_DURATION_MS = BREAKER_DURATIONS.auth;
+const AUTH_CODES = new Set([
+	"AUTH",
+	"INVALID_CREDENTIAL",
+	"MISSING_CREDENTIAL"
+]);
+const QUOTA_CODES = new Set([
+	"QUOTA",
+	"ACCOUNT_QUOTA",
+	"RATE_LIMIT"
+]);
+const TRANSPORT_CODES = new Set([
+	"TRANSPORT",
+	"TIMEOUT",
+	"SERVER"
+]);
+/** 熔断表键：提供方 + 模型（用 \0 分隔，避免拼接歧义）。 */
+function breakerKey(provider, model) {
+	return `${provider}\0${model}`;
+}
+/** 错误里可能带的 Retry-After（毫秒）：宿主给的是 providerRetryAfterMs，也认常见别名。 */
+function retryAfterMsOf(error) {
+	const ms = error.providerRetryAfterMs ?? error.retryAfterMs;
+	if (typeof ms === "number" && Number.isFinite(ms) && ms > 0) return ms;
+	const seconds = error.retryAfter;
+	if (typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0) return seconds * 1e3;
+}
+/**
+* 错误类别 → 熔断时长档。
+*
+* - 鉴权类（AUTH / INVALID_CREDENTIAL / MISSING_CREDENTIAL）→ auth：凭据不会自己好。
+* - 配额 / 限流（QUOTA / ACCOUNT_QUOTA / RATE_LIMIT、HTTP 429、status 429）→ quota。
+* - 传输 / 连接 / 超时 / 服务端（TRANSPORT / TIMEOUT / SERVER、HTTP 5xx、status 5xx）→ transport。
+* - 其余（上下文超限、空回复、未知错、其它 HTTP_* 等）→ other。
+*/
+function classifyBreakerCategory(error) {
+	const code = typeof error.code === "string" ? error.code : "";
+	if (AUTH_CODES.has(code)) return "auth";
+	if (QUOTA_CODES.has(code)) return "quota";
+	if (TRANSPORT_CODES.has(code)) return "transport";
+	const status = typeof error.status === "number" ? error.status : void 0;
+	if (code === "HTTP_429" || status === 429) return "quota";
+	if (/^HTTP_5\d\d$/.test(code)) return "transport";
+	if (status !== void 0 && status >= 500 && status <= 599) return "transport";
+	return "other";
+}
+/**
+* 熔断时长（毫秒）：按类别取表；配额类若错误里带 Retry-After 则以它为准（上限 30 分钟）。
+*/
+function breakerDurationMs(category, retryAfterMs) {
+	if (category === "quota" && retryAfterMs !== void 0 && retryAfterMs > 0) return Math.min(retryAfterMs, BREAKER_MAX_DURATION_MS);
+	return BREAKER_DURATIONS[category];
+}
+/**
+* 记一次熔断：按「提供方 + 模型」写进表，返回写入的状态。
+*
+* 同一个模型再次出错时覆盖（新的 until 更晚就以新的为准——出错就在延长，不缩短）。
+*/
+function tripBreaker(table, provider, model, error, now = Date.now()) {
+	const category = classifyBreakerCategory(error);
+	const durationMs = breakerDurationMs(category, retryAfterMsOf(error));
+	const code = typeof error.code === "string" ? error.code : "";
+	const message = typeof error.message === "string" ? error.message : "";
+	const state = {
+		until: now + durationMs,
+		code,
+		category,
+		durationMs
+	};
+	if (message !== "") state.message = message.slice(0, 200);
+	table.set(breakerKey(provider, model), state);
+	return state;
+}
+/** 清掉某个模型的熔断记录（确认模型是好的之后用）。 */
+function clearBreaker(table, provider, model) {
+	if (table === void 0) return;
+	table.delete(breakerKey(provider, model));
+}
+/** 这个模型此刻是否仍在熔断期（到期即自动恢复）。 */
+function isTripped(table, provider, model, now = Date.now()) {
+	if (table === void 0) return false;
+	const state = table.get(breakerKey(provider, model));
+	if (state === void 0) return false;
+	return state.until > now;
+}
+/** 熔断到什么时候：人可读（本地时区）。 */
+function formatUntil(until) {
+	const date = new Date(until);
+	const pad = (n) => String(n).padStart(2, "0");
+	return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+/** 熔断时长：人可读（分钟 / 秒）。 */
+function formatDuration(durationMs) {
+	if (durationMs >= 6e4) {
+		const minutes = durationMs / 6e4;
+		return `${Number.isInteger(minutes) ? minutes : minutes.toFixed(1)} 分钟`;
+	}
+	return `${Math.round(durationMs / 1e3)} 秒`;
+}
+/** 一行熔断说明：哪个模型、哪类错、熔断到什么时候。 */
+function formatBreakerLine(provider, model, state) {
+	return `${provider}/${model}：code=${state.code === "" ? "(无错误码)" : state.code} 类别=${state.category} 熔断 ${formatDuration(state.durationMs)}，至 ${formatUntil(state.until)}`;
+}
+
+//#endregion
 //#region src/collaboration/model-switch.ts
 const CHILD_REASONING_EFFORT = "medium";
 function warn(error) {
@@ -1646,6 +1773,32 @@ function createModelSwitch(deps) {
 		run.failures.push(run.pending);
 		run.pending = void 0;
 	};
+	/**
+	* 记一次熔断：这一轮的模型用不了（除 INVALID_REQUEST 且模型仍在目录里——那是请求本身的问题）。
+	* 按错误类别给时长（鉴权 30 分钟 / 配额 5 分钟 / 传输 60 秒 / 其余 2 分钟）。
+	*/
+	const trip = (candidate, error) => {
+		if (deps.breakers === void 0) return;
+		const state = tripBreaker(deps.breakers, candidate.provider, candidate.model, error);
+		console.log(`[dsh-router] 模型熔断：${formatBreakerLine(candidate.provider, candidate.model, state)}`);
+	};
+	/** 记下被熔断跳过的候选（去重）：报告里要写明，别让人以为没试过。 */
+	const rememberSkipped = (run, skipped) => {
+		if (skipped.length === 0) return;
+		const list = run.skipped ?? [];
+		for (const candidate of skipped) if (!list.some((row) => row.provider === candidate.provider && row.model === candidate.model)) list.push(candidate);
+		run.skipped = list;
+	};
+	/** 被熔断跳过的候选的报告行。 */
+	const formatSkipped = (run) => {
+		const list = run.skipped ?? [];
+		if (list.length === 0) return [];
+		return list.map((candidate) => {
+			const state = deps.breakers?.get(breakerKey(candidate.provider, candidate.model));
+			const until = state === void 0 ? "熔断状态未知" : `熔断至 ${formatUntil(state.until)}`;
+			return `- ${formatPair(candidate)}：熔断中已跳过（${until}）`;
+		});
+	};
 	const markBlocked = async (run) => {
 		try {
 			await records.update(run.rootSessionId, run.taskId, run.taskId, { workLabel: "受阻" });
@@ -1688,6 +1841,11 @@ function createModelSwitch(deps) {
 			"任务已标为受阻。"
 		];
 		if (detail.extra !== void 0 && detail.extra !== "") lines.push(detail.extra);
+		const skipped = formatSkipped(run);
+		if (skipped.length > 0) {
+			lines.push("被熔断跳过的候选（没试过）：");
+			lines.push(...skipped);
+		}
 		await markBlocked(run);
 		await writeReport(run, childId, "模型切换受阻", lines.join("\n"));
 	};
@@ -1698,12 +1856,14 @@ function createModelSwitch(deps) {
 		const lines = [
 			"候选已用完，已停止。",
 			"试过：",
-			...run.failures.map(formatFailure),
-			`最后一次错误：${last ? `${last.code} ${last.message}` : ""}`,
-			"未退回主会话模型。",
-			"未再投递继续。",
-			"任务已标为受阻，等待用户决定。"
+			...run.failures.map(formatFailure)
 		];
+		const skipped = formatSkipped(run);
+		if (skipped.length > 0) {
+			lines.push("被熔断跳过的候选（没试过）：");
+			lines.push(...skipped);
+		}
+		lines.push(`最后一次错误：${last ? `${last.code} ${last.message}` : ""}`, "未退回主会话模型。", "未再投递继续。", "任务已标为受阻，等待用户决定。");
 		await markBlocked(run);
 		await writeReport(run, childId, "模型切换受阻", lines.join("\n"));
 	};
@@ -1762,9 +1922,14 @@ function createModelSwitch(deps) {
 			const failure = run.pending;
 			let chosen = -1;
 			let selectError;
+			const skipped = [];
 			for (let index = run.index + 1; index < run.sequence.length; index++) {
 				if (signal.aborted || run.phase !== "switching") return;
 				const candidate = run.sequence[index];
+				if (isTripped(deps.breakers, candidate.provider, candidate.model)) {
+					skipped.push(candidate);
+					continue;
+				}
 				try {
 					await modelApi.select({
 						provider: candidate.provider,
@@ -1780,14 +1945,18 @@ function createModelSwitch(deps) {
 			if (signal.aborted || run.phase !== "switching") return;
 			if (chosen < 0) {
 				commitPending(run);
+				rememberSkipped(run, skipped);
+				const allSkipped = skipped.length > 0 && selectError === void 0;
 				await stopUnsafe(run, childId, {
 					stuck: run.sequence[run.index + 1] ?? from,
 					selectChanged: false,
 					delivered: false,
-					errorText: selectError instanceof Error ? selectError.message : String(selectError)
+					errorText: allSkipped ? `剩下的候选都在熔断中：${skipped.map(formatPair).join("、")}` : selectError instanceof Error ? selectError.message : String(selectError),
+					extra: allSkipped ? "剩余候选全部处于熔断中，未能切换。" : void 0
 				});
 				return;
 			}
+			rememberSkipped(run, skipped);
 			const to = run.sequence[chosen];
 			const parent = agents.get(run.parentSessionId);
 			if (parent === void 0) {
@@ -1837,12 +2006,17 @@ function createModelSwitch(deps) {
 			run.failedTurn = void 0;
 			const reported = failure ?? run.failures[run.failures.length - 1];
 			const statusLine = reported?.status !== void 0 ? `状态：${reported.status}\n` : "";
+			const breakerState = deps.breakers?.get(breakerKey(from.provider, from.model));
+			const breakerLine = breakerState === void 0 ? void 0 : `熔断：${formatBreakerLine(from.provider, from.model, breakerState)}`;
+			const skippedLines = formatSkipped(run);
 			successReport = {
 				title: "模型切换",
 				body: [
 					`已从 ${from.provider}/${from.model} 换到 ${to.provider}/${to.model}。`,
 					`错误码：${reported?.code ?? ""}`,
 					`${statusLine}错误信息：${reported?.message ?? ""}`,
+					...breakerLine === void 0 ? [] : [breakerLine],
+					...skippedLines.length === 0 ? [] : ["被熔断跳过的候选（没试过）：", ...skippedLines],
 					`本次序列（本次随机起点轮转后的实际顺序）：${formatSequence(run.sequence)}`,
 					`已经放弃的前缀：${formatSequence(run.sequence.slice(0, chosen))}`,
 					"未退回主会话模型。"
@@ -1892,16 +2066,26 @@ function createModelSwitch(deps) {
 				const verdict = await modelListed(deps.getLlm(), current.provider, current.model);
 				const latest = runs.get(childId);
 				if (latest === void 0 || latest.phase !== "checking" || latest.failedTurn !== turn || signal.aborted) return;
-				if (verdict !== "missing") {
+				if (verdict === "present") {
+					clearBreaker(deps.breakers, current.provider, current.model);
 					latest.phase = "armed";
 					latest.pending = void 0;
 					latest.failedTurn = void 0;
 					return;
 				}
-				latest.phase = "switching";
-				await proceed(childId);
+				if (verdict === "missing") {
+					trip(current, turnError);
+					latest.phase = "switching";
+					await proceed(childId);
+					return;
+				}
+				trip(current, turnError);
+				latest.phase = "armed";
+				latest.pending = void 0;
+				latest.failedTurn = void 0;
 				return;
 			}
+			trip(current, turnError);
 			arm(run, turn, failure);
 			await proceed(childId);
 		},
@@ -1942,6 +2126,7 @@ function apply(ctx, rawConfig) {
 	const config = rawConfig ?? {};
 	const runtime = createCollaborationRuntime({ dataDir: typeof config.dataDir === "string" ? config.dataDir : void 0 });
 	const childModelRuns = /* @__PURE__ */ new Map();
+	const modelBreakers = /* @__PURE__ */ new Map();
 	const face = {
 		records: runtime.records,
 		roles: runtime.roles,
@@ -1952,7 +2137,8 @@ function apply(ctx, rawConfig) {
 			records: runtime.records,
 			roles: runtime.roles
 		}),
-		childModelRuns
+		childModelRuns,
+		modelBreakers
 	};
 	const released = (!!ctx.root?.provide ? ctx.root.provide.bind(ctx.root) : ctx.provide.bind(ctx))("routerCollaboration", face);
 	const disposeService = typeof released === "function" ? released : () => {};
@@ -1972,7 +2158,8 @@ function apply(ctx, rawConfig) {
 		signal: watcher.signal,
 		getAgents: () => agentsFace,
 		getSubagents: () => subagentsFace,
-		getLlm: () => llmFace
+		getLlm: () => llmFace,
+		breakers: modelBreakers
 	});
 	const fibers = [];
 	const track = (fiber) => {

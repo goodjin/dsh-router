@@ -35,6 +35,26 @@ npm run build       # tsc -p tsconfig.json && tsdown
 重试（不换、不停），**不在目录里**才换下一个。候选全部走完 → 任务标 `受阻` + 写报告
 （逐候选记下错误码与信息），交用户决定；不退回主会话模型。
 
+## 模型熔断（候选模型的冷却）
+
+某个模型出错后在熔断期内从候选轮转与回退链里剔掉，按「提供方 + 模型」逐个记
+（同一通道里某个模型坏了不影响同通道其它模型）。时长表集中一处，便于以后调：
+
+| 错误类别 | 码 | 熔断时长 |
+| --- | --- | --- |
+| 鉴权 | `AUTH` / `INVALID_CREDENTIAL` / `MISSING_CREDENTIAL` | 30 分钟（凭据不会自己好） |
+| 配额 / 限流 | `QUOTA` / `ACCOUNT_QUOTA` / `RATE_LIMIT` / HTTP 429 | 5 分钟（错误带 Retry-After 则以它为准，上限 30 分钟） |
+| 传输 / 连接 / 超时 | `TRANSPORT` / `TIMEOUT` / `SERVER` / HTTP 5xx | 60 秒 |
+| 其余 | `UNKNOWN` / `EMPTY_RESPONSE` / `PI_AI_ERROR` / `STREAM_CLOSED` / `MALFORMED_RESPONSE` / `IMAGE_OFFLOAD_REQUIRED` / `CONTEXT_WINDOW_EXCEEDED` / 其它 `HTTP_*` 等 | 2 分钟 |
+
+`INVALID_REQUEST` 且模型仍在目录里 → **不熔断**（模型是好的，留在原模型重试）。
+时长表落在 `src/collaboration/circuit-breaker.ts` 的 `BREAKER_DURATIONS`。
+
+熔断状态在宿主进程内存里（挂在共享 runtime 面上，派发与回退共用同一份），不落盘——
+宿主重启即清空（有意简化）。到期自动恢复（按 now 比较，不做半开探测、不起后台定时器）。
+**熔断只是优化，不堵死任务**：全部候选都在熔断期时仍照常按轮转派出，并在返回值里注明
+「全部候选处于熔断中，仍按轮转派出」。被熔断跳过的候选要写进报告，别让人以为没试过。
+
 ## 装载接线（改 cordis.patch.yml / package.json 的 dsh 段前必读）
 
 浏览器半边三条件，少一条就是「装上了却不生效、宿主日志一个字都没有」：

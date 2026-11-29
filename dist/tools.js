@@ -17,6 +17,42 @@ var CollaborationError = class extends Error {
 };
 
 //#endregion
+//#region src/collaboration/circuit-breaker.ts
+/**
+* 模型熔断：某个模型出错后，在一段熔断期内把它从候选轮转与回退链里剔掉。
+*
+* 粒度按「提供方 + 模型」逐个记（不是按通道）：同一通道里某个模型坏了，不影响同通道
+* 其他模型。
+*
+* 时长按错误类别分档（凭据不会自己好 vs 限流要等 vs 连接抖动很快就能再试），
+* 表集中在 BREAKER_DURATIONS 一处，便于以后调。
+*
+* 状态在宿主进程内存里（挂在共享 runtime 面上，与 childModelRuns 同样接法），不落盘：
+* 宿主重启即清空——有意的简化，熔断只是优化，不该拖累任务。
+* 到期自动恢复：判断按 now 比较，不做半开探测、不起后台定时器。
+*/
+/** 熔断时长表（毫秒）：错误类别 → 熔断时长。集中一处，便于以后调。 */
+const BREAKER_DURATIONS = {
+	auth: 30 * 6e4,
+	quota: 5 * 6e4,
+	transport: 6e4,
+	other: 2 * 6e4
+};
+/** 熔断时长上限（毫秒）：错误里带的 Retry-After 超过它就截到它。 */
+const BREAKER_MAX_DURATION_MS = BREAKER_DURATIONS.auth;
+/** 熔断表键：提供方 + 模型（用 \0 分隔，避免拼接歧义）。 */
+function breakerKey(provider, model) {
+	return `${provider}\0${model}`;
+}
+/** 这个模型此刻是否仍在熔断期（到期即自动恢复）。 */
+function isTripped(table, provider, model, now = Date.now()) {
+	if (table === void 0) return false;
+	const state = table.get(breakerKey(provider, model));
+	if (state === void 0) return false;
+	return state.until > now;
+}
+
+//#endregion
 //#region src/collaboration/model-switch.ts
 const CHILD_REASONING_EFFORT = "medium";
 
@@ -103,7 +139,7 @@ function composeDispatchInstruction(input) {
 function buildDispatchTool(deps) {
 	return {
 		name: "router_dispatch",
-		description: "按角色派发子会话（职责由代码注入子会话的系统提示词，不在初始指令里）。传入角色名（须已存在于角色库）、任务内容与派发方式；创建成功自动登记一条分工记录（关联子会话、待处理标签）。归属任务两种给法：给 taskId → 在该任务下派发；省略 taskId → 自动新建一条任务（taskTitle 必填；parentTaskId 可选，新任务作为它的子任务，通常传主任务）。spawn=轻装新建（默认，材料自足）；fork=带父级已完成轮次（子会话能看到你的对话历史，令牌成本更高）；continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述）。子会话用哪个模型由角色自己决定：取该角色模板的候选模型（角色 md 候选围栏），随机挑一个起点排成轮转顺序（从这一位开始逐个试，到头回到开头，第一个真正跑通的就是它），没配候选则按宿主默认；派发时不能指定模型（本工具不接受 provider/model）；派发的子会话一律中等推理强度（reasoningEffort: medium，用户要求）。rootSessionId 必须显式传入。",
+		description: "按角色派发子会话（职责由代码注入子会话的系统提示词，不在初始指令里）。传入角色名（须已存在于角色库）、任务内容与派发方式；创建成功自动登记一条分工记录（关联子会话、待处理标签）。归属任务两种给法：给 taskId → 在该任务下派发；省略 taskId → 自动新建一条任务（taskTitle 必填；parentTaskId 可选，新任务作为它的子任务，通常传主任务）。spawn=轻装新建（默认，材料自足）；fork=带父级已完成轮次（子会话能看到你的对话历史，令牌成本更高）；continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述）。子会话用哪个模型由角色自己决定：取该角色模板的候选模型（角色 md 候选围栏），随机挑一个起点排成轮转顺序（从这一位开始逐个试，到头回到开头，第一个真正跑通的就是它），没配候选则按宿主默认；熔断中的模型会被跳过（按提供方+模型逐个记，出错后一段时间内不参与轮转与回退）；全部候选都在熔断中时仍按轮转派出，不堵死任务；派发时不能指定模型（本工具不接受 provider/model）；派发的子会话一律中等推理强度（reasoningEffort: medium，用户要求）。rootSessionId 必须显式传入。",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
@@ -186,6 +222,34 @@ function buildDispatchTool(deps) {
 							model: { type: "string" }
 						},
 						required: ["provider", "model"]
+					},
+					breaker: {
+						type: "object",
+						additionalProperties: false,
+						description: "本次派发的熔断情况（没有候选被跳过时不出现）：被跳过的候选、是否全部候选都在熔断中",
+						properties: {
+							skipped: {
+								type: "array",
+								description: "因熔断被跳过的候选",
+								items: {
+									type: "object",
+									additionalProperties: false,
+									properties: {
+										provider: { type: "string" },
+										model: { type: "string" }
+									},
+									required: ["provider", "model"]
+								}
+							},
+							allTripped: {
+								type: "boolean",
+								description: "全部候选都在熔断中（仍按轮转派出）"
+							},
+							note: {
+								type: "string",
+								description: "人可读的一句话说明"
+							}
+						}
 					}
 				},
 				required: ["childId"]
@@ -249,7 +313,8 @@ function buildDispatchTool(deps) {
 				}
 			}
 			const role = await deps.roles.read(roleName);
-			const sequence = resolveDispatchSequence(role.models, deps.random);
+			const breakerView = filterTripped(resolveDispatchSequence(role.models, deps.random), deps.breakers);
+			const sequence = breakerView.sequence;
 			let taskId;
 			let createdTask = false;
 			if (a.taskId !== void 0) {
@@ -314,6 +379,14 @@ function buildDispatchTool(deps) {
 				provider: first.provider,
 				model: first.model
 			} };
+			const breakerInfo = breakerView.skipped.length === 0 ? {} : { breaker: {
+				skipped: breakerView.skipped.map((row) => ({
+					provider: row.provider,
+					model: row.model
+				})),
+				allTripped: breakerView.allTripped,
+				note: breakerView.allTripped ? "全部候选处于熔断中，仍按轮转派出" : `跳过了 ${breakerView.skipped.length} 个熔断中的候选`
+			} };
 			try {
 				const saved = await deps.records.create(rootSessionId, {
 					kind: "assignment",
@@ -337,7 +410,8 @@ function buildDispatchTool(deps) {
 						recordId: saved.record.id,
 						path: saved.path
 					},
-					...sentModel
+					...sentModel,
+					...breakerInfo
 				};
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
@@ -346,7 +420,8 @@ function buildDispatchTool(deps) {
 					taskId,
 					createdTask,
 					recordError: `子会话已创建（${childId}），但分工记录登记失败：${message}——请用 router_record_create 补记并关联该子会话`,
-					...sentModel
+					...sentModel,
+					...breakerInfo
 				};
 			}
 		}
@@ -355,6 +430,46 @@ function buildDispatchTool(deps) {
 function nonEmpty(value, what) {
 	if (typeof value !== "string" || value.trim() === "") throw new CollaborationError("INVALID_INPUT", `${what} 必须是非空字符串`);
 	return value;
+}
+/**
+* 熔断过滤：仍在熔断期的候选从本次序列里剔掉（不作为起点，也不进本次回退链）。
+*
+* 全部候选都在熔断期时**不过滤**：照常按轮转派出一个，并在返回值里注明
+* 「全部候选处于熔断中，仍按轮转派出」——熔断只是优化，不能把任务堵死。
+*/
+function filterTripped(sequence, breakers) {
+	if (breakers === void 0 || breakers.size === 0) return {
+		sequence,
+		skipped: [],
+		allTripped: false
+	};
+	const kept = [];
+	const skipped = [];
+	for (const candidate of sequence) {
+		if (isTripped(breakers, candidate.provider, candidate.model)) {
+			skipped.push({
+				provider: candidate.provider,
+				model: candidate.model
+			});
+			continue;
+		}
+		kept.push(candidate);
+	}
+	if (skipped.length === 0) return {
+		sequence,
+		skipped,
+		allTripped: false
+	};
+	if (kept.length === 0) return {
+		sequence,
+		skipped,
+		allTripped: true
+	};
+	return {
+		sequence: kept,
+		skipped,
+		allTripped: false
+	};
 }
 function agentId(agent) {
 	if (typeof agent === "object" && agent !== null && typeof agent.id === "string") return agent.id;
@@ -870,7 +985,8 @@ function buildCollaborationTools(deps) {
 			afterWrite,
 			childModelRuns: deps.childModelRuns,
 			roleDuties: deps.roleDuties,
-			random: deps.random
+			random: deps.random,
+			breakers: deps.modelBreakers
 		}),
 		{
 			name: "router_record_create",
@@ -1233,7 +1349,8 @@ function apply(ctx) {
 			await ctx.routerCollaboration.activeTasks.refresh(rootSessionId);
 		},
 		childModelRuns: ctx.routerCollaboration.childModelRuns,
-		roleDuties: ctx.routerCollaboration.roleDuties
+		roleDuties: ctx.routerCollaboration.roleDuties,
+		modelBreakers: ctx.routerCollaboration.modelBreakers
 	}).map((definition) => ctx.tools.register(definition));
 	return () => {
 		for (const dispose of disposers) dispose?.();

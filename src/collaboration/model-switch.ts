@@ -12,6 +12,15 @@
  */
 
 import type { RecordStore, RoleModelCandidate } from './types.ts'
+import {
+  breakerKey,
+  clearBreaker,
+  formatBreakerLine,
+  formatUntil,
+  isTripped,
+  tripBreaker,
+  type BreakerTable,
+} from './circuit-breaker.ts'
 
 /**
  * 派发的子会话一律中等推理强度（用户要求：推理强度都设置为中等即可）。
@@ -45,6 +54,8 @@ export interface ChildModelRun {
   failures: ChildModelFailure[]
   pending?: ChildModelFailure
   delivering?: boolean
+  /** 因熔断被跳过的候选（回退链里没走到的那些，报告里要写明，别让人以为没试过）。 */
+  skipped?: RoleModelCandidate[]
 }
 
 export interface ModelSwitchAgent {
@@ -81,6 +92,8 @@ export interface ModelSwitchDeps {
   getAgents(): ModelSwitchAgents | undefined
   getSubagents(): ModelSwitchSubagents | undefined
   getLlm(): ModelSwitchLlm | undefined
+  /** 模型熔断表（共享单实例，宿主进程内存）：出错记熔断，回退链跳过熔断中的候选。 */
+  breakers?: BreakerTable
 }
 
 export interface ModelSwitchController {
@@ -187,6 +200,39 @@ export function createModelSwitch(deps: ModelSwitchDeps): ModelSwitchController 
     run.pending = undefined
   }
 
+  /**
+   * 记一次熔断：这一轮的模型用不了（除 INVALID_REQUEST 且模型仍在目录里——那是请求本身的问题）。
+   * 按错误类别给时长（鉴权 30 分钟 / 配额 5 分钟 / 传输 60 秒 / 其余 2 分钟）。
+   */
+  const trip = (candidate: RoleModelCandidate, error: TurnError): void => {
+    if (deps.breakers === undefined) return
+    const state = tripBreaker(deps.breakers, candidate.provider, candidate.model, error)
+    console.log(`[dsh-router] 模型熔断：${formatBreakerLine(candidate.provider, candidate.model, state)}`)
+  }
+
+  /** 记下被熔断跳过的候选（去重）：报告里要写明，别让人以为没试过。 */
+  const rememberSkipped = (run: ChildModelRun, skipped: readonly RoleModelCandidate[]): void => {
+    if (skipped.length === 0) return
+    const list = run.skipped ?? []
+    for (const candidate of skipped) {
+      if (!list.some((row) => row.provider === candidate.provider && row.model === candidate.model)) {
+        list.push(candidate)
+      }
+    }
+    run.skipped = list
+  }
+
+  /** 被熔断跳过的候选的报告行。 */
+  const formatSkipped = (run: ChildModelRun): string[] => {
+    const list = run.skipped ?? []
+    if (list.length === 0) return []
+    return list.map((candidate) => {
+      const state = deps.breakers?.get(breakerKey(candidate.provider, candidate.model))
+      const until = state === undefined ? '熔断状态未知' : `熔断至 ${formatUntil(state.until)}`
+      return `- ${formatPair(candidate)}：熔断中已跳过（${until}）`
+    })
+  }
+
   const markBlocked = async (run: ChildModelRun): Promise<void> => {
     try {
       await records.update(run.rootSessionId, run.taskId, run.taskId, { workLabel: '受阻' })
@@ -232,6 +278,11 @@ export function createModelSwitch(deps: ModelSwitchDeps): ModelSwitchController 
       '任务已标为受阻。',
     ]
     if (detail.extra !== undefined && detail.extra !== '') lines.push(detail.extra)
+    const skipped = formatSkipped(run)
+    if (skipped.length > 0) {
+      lines.push('被熔断跳过的候选（没试过）：')
+      lines.push(...skipped)
+    }
     await markBlocked(run)
     await writeReport(run, childId, '模型切换受阻', lines.join('\n'))
   }
@@ -244,11 +295,18 @@ export function createModelSwitch(deps: ModelSwitchDeps): ModelSwitchController 
       '候选已用完，已停止。',
       '试过：',
       ...run.failures.map(formatFailure),
+    ]
+    const skipped = formatSkipped(run)
+    if (skipped.length > 0) {
+      lines.push('被熔断跳过的候选（没试过）：')
+      lines.push(...skipped)
+    }
+    lines.push(
       `最后一次错误：${last ? `${last.code} ${last.message}` : ''}`,
       '未退回主会话模型。',
       '未再投递继续。',
       '任务已标为受阻，等待用户决定。',
-    ]
+    )
     await markBlocked(run)
     await writeReport(run, childId, '模型切换受阻', lines.join('\n'))
   }
@@ -308,9 +366,15 @@ export function createModelSwitch(deps: ModelSwitchDeps): ModelSwitchController 
       const failure = run.pending
       let chosen = -1
       let selectError: unknown
+      const skipped: RoleModelCandidate[] = []
       for (let index = run.index + 1; index < run.sequence.length; index++) {
         if (signal.aborted || run.phase !== 'switching') return
         const candidate = run.sequence[index]!
+        // 熔断中的候选跳过：刚坏过的模型别立刻再撞一次。跳过的记下来，报告里写明。
+        if (isTripped(deps.breakers, candidate.provider, candidate.model)) {
+          skipped.push(candidate)
+          continue
+        }
         try {
           // 回退只换模型、不改强度：显式带上 medium，避免宿主按选中项重置成适配器默认。
           await modelApi.select({
@@ -327,14 +391,20 @@ export function createModelSwitch(deps: ModelSwitchDeps): ModelSwitchController 
       if (signal.aborted || run.phase !== 'switching') return
       if (chosen < 0) {
         commitPending(run)
+        rememberSkipped(run, skipped)
+        const allSkipped = skipped.length > 0 && selectError === undefined
         await stopUnsafe(run, childId, {
           stuck: run.sequence[run.index + 1] ?? from,
           selectChanged: false,
           delivered: false,
-          errorText: selectError instanceof Error ? selectError.message : String(selectError),
+          errorText: allSkipped
+            ? `剩下的候选都在熔断中：${skipped.map(formatPair).join('、')}`
+            : selectError instanceof Error ? selectError.message : String(selectError),
+          extra: allSkipped ? '剩余候选全部处于熔断中，未能切换。' : undefined,
         })
         return
       }
+      rememberSkipped(run, skipped)
       const to = run.sequence[chosen]!
       const parent = agents.get(run.parentSessionId)
       if (parent === undefined) {
@@ -381,12 +451,19 @@ export function createModelSwitch(deps: ModelSwitchDeps): ModelSwitchController 
       run.failedTurn = undefined
       const reported = failure ?? run.failures[run.failures.length - 1]
       const statusLine = reported?.status !== undefined ? `状态：${reported.status}\n` : ''
+      const breakerState = deps.breakers?.get(breakerKey(from.provider, from.model))
+      const breakerLine = breakerState === undefined
+        ? undefined
+        : `熔断：${formatBreakerLine(from.provider, from.model, breakerState)}`
+      const skippedLines = formatSkipped(run)
       successReport = {
         title: '模型切换',
         body: [
           `已从 ${from.provider}/${from.model} 换到 ${to.provider}/${to.model}。`,
           `错误码：${reported?.code ?? ''}`,
           `${statusLine}错误信息：${reported?.message ?? ''}`,
+          ...(breakerLine === undefined ? [] : [breakerLine]),
+          ...(skippedLines.length === 0 ? [] : ['被熔断跳过的候选（没试过）：', ...skippedLines]),
           `本次序列（本次随机起点轮转后的实际顺序）：${formatSequence(run.sequence)}`,
           `已经放弃的前缀：${formatSequence(run.sequence.slice(0, chosen))}`,
           '未退回主会话模型。',
@@ -446,16 +523,31 @@ export function createModelSwitch(deps: ModelSwitchDeps): ModelSwitchController 
         const verdict = await modelListed(deps.getLlm(), current.provider, current.model)
         const latest = runs.get(childId)
         if (latest === undefined || latest.phase !== 'checking' || latest.failedTurn !== turn || signal.aborted) return
-        if (verdict !== 'missing') {
+        if (verdict === 'present') {
+          // 模型确认还在目录里：它是好的，不熔断（顺手清掉可能存在的旧熔断记录）。
+          clearBreaker(deps.breakers, current.provider, current.model)
           latest.phase = 'armed'
           latest.pending = undefined
           latest.failedTurn = undefined
           return
         }
-        latest.phase = 'switching'
-        await proceed(childId)
+        if (verdict === 'missing') {
+          // 模型不在目录里：它用不了，记一次熔断再换下一个。
+          trip(current, turnError)
+          latest.phase = 'switching'
+          await proceed(childId)
+          return
+        }
+        // 目录读不到：无法确认模型是否还在目录里（不算「模型仍在目录里」），记一次短熔断，
+        // 但仍不切换——留在原模型让它自己重试。
+        trip(current, turnError)
+        latest.phase = 'armed'
+        latest.pending = undefined
+        latest.failedTurn = undefined
         return
       }
+      // 这一轮模型用不了：记一次熔断（按错误类别给时长）再换下一个。
+      trip(current, turnError)
       arm(run, turn, failure)
       await proceed(childId)
     },

@@ -18,6 +18,31 @@ var CollaborationError = class extends Error {
 };
 
 //#endregion
+//#region src/collaboration/circuit-breaker.ts
+/**
+* 模型熔断：某个模型出错后，在一段熔断期内把它从候选轮转与回退链里剔掉。
+*
+* 粒度按「提供方 + 模型」逐个记（不是按通道）：同一通道里某个模型坏了，不影响同通道
+* 其他模型。
+*
+* 时长按错误类别分档（凭据不会自己好 vs 限流要等 vs 连接抖动很快就能再试），
+* 表集中在 BREAKER_DURATIONS 一处，便于以后调。
+*
+* 状态在宿主进程内存里（挂在共享 runtime 面上，与 childModelRuns 同样接法），不落盘：
+* 宿主重启即清空——有意的简化，熔断只是优化，不该拖累任务。
+* 到期自动恢复：判断按 now 比较，不做半开探测、不起后台定时器。
+*/
+/** 熔断时长表（毫秒）：错误类别 → 熔断时长。集中一处，便于以后调。 */
+const BREAKER_DURATIONS = {
+	auth: 30 * 6e4,
+	quota: 5 * 6e4,
+	transport: 6e4,
+	other: 2 * 6e4
+};
+/** 熔断时长上限（毫秒）：错误里带的 Retry-After 超过它就截到它。 */
+const BREAKER_MAX_DURATION_MS = BREAKER_DURATIONS.auth;
+
+//#endregion
 //#region src/collaboration/dispatch.ts
 /** 宿主 dsh-subagent.startActivation 内部第一行就 spec.signal.throwIfAborted()（非可选，
 *  0.2.1 与 0.2.2 皆然），缺 signal 直接 TypeError。优先用调用方 turn 的 exec.signal；

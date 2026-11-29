@@ -26,10 +26,11 @@
  * 所有候选同一档；没配候选时不出现 agentOptions，也不单独补强度。
  */
 
-import { CollaborationError, type RecordStore, type RoleStore } from './types.ts'
+import { CollaborationError, type RecordStore, type RoleModelCandidate, type RoleStore } from './types.ts'
 import type { ToolDefinition } from './tools.ts'
 import { CHILD_REASONING_EFFORT, type ChildModelRun, type ChildReasoningEffort } from './model-switch.ts'
 import { resolveDispatchSequence } from './role-models.ts'
+import { isTripped, type BreakerTable } from './circuit-breaker.ts'
 
 /** 宿主 subagents 服务的最小面（真实服务由 dsh-subagent 提供，base 全局挂载）。 */
 export interface SubagentsFace {
@@ -64,6 +65,11 @@ export interface DispatchDeps {
    * 注入是为了让测试能钉死起点，不是为了让模型选择变成可配置项。
    */
   random?: () => number
+  /**
+   * 模型熔断表（共享单实例，宿主进程内存）：仍在熔断期的候选在派发时跳过。
+   * 全都在熔断期时不过滤（熔断只是优化，不能堵死任务），照常按轮转派出并注明。
+   */
+  breakers?: BreakerTable
 }
 
 /** 派发侧用到的职责服务面（窄接口：预热 + 绑定）。 */
@@ -124,6 +130,8 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       'continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述）。' +
       '子会话用哪个模型由角色自己决定：取该角色模板的候选模型（角色 md 候选围栏），随机挑一个起点排成轮转顺序' +
       '（从这一位开始逐个试，到头回到开头，第一个真正跑通的就是它），没配候选则按宿主默认；' +
+      '熔断中的模型会被跳过（按提供方+模型逐个记，出错后一段时间内不参与轮转与回退）；' +
+      '全部候选都在熔断中时仍按轮转派出，不堵死任务；' +
       '派发时不能指定模型（本工具不接受 provider/model）；派发的子会话一律中等推理强度（reasoningEffort: medium，用户要求）。' +
       'rootSessionId 必须显式传入。',
     parameters: {
@@ -169,6 +177,25 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
               model: { type: 'string' },
             },
             required: ['provider', 'model'],
+          },
+          breaker: {
+            type: 'object',
+            additionalProperties: false,
+            description: '本次派发的熔断情况（没有候选被跳过时不出现）：被跳过的候选、是否全部候选都在熔断中',
+            properties: {
+              skipped: {
+                type: 'array',
+                description: '因熔断被跳过的候选',
+                items: {
+                  type: 'object',
+                  additionalProperties: false,
+                  properties: { provider: { type: 'string' }, model: { type: 'string' } },
+                  required: ['provider', 'model'],
+                },
+              },
+              allTripped: { type: 'boolean', description: '全部候选都在熔断中（仍按轮转派出）' },
+              note: { type: 'string', description: '人可读的一句话说明' },
+            },
           },
         },
         required: ['childId'],
@@ -250,7 +277,10 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       // 先读角色（无副作用）：角色不存在就什么都不写，不会留下自动建的孤儿任务。
       const role = await deps.roles.read(roleName)
       // 候选序列：去重（先出现者保留）后按随机起点旋转。起点随机，往后走自然形成环绕。
-      const sequence = resolveDispatchSequence(role.models, deps.random)
+      // 熔断：仍在熔断期的候选跳过（不作为本次起点，也不进本次回退链）；
+      // 全都在熔断期则不过滤——熔断只是优化，不能把任务堵死。
+      const breakerView = filterTripped(resolveDispatchSequence(role.models, deps.random), deps.breakers)
+      const sequence = breakerView.sequence
       // 解析归属任务：给了 taskId 用它；省略则自动新建（taskTitle 必填，parentTaskId 可选）。
       let taskId: string
       let createdTask = false
@@ -314,6 +344,16 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       // 再在分工记录登记成功后落盘「子会话 → 根会话/任务」映射（跨重启仍能反查角色）。
       deps.roleDuties?.prime(childId, { roleName: role.name, description: role.description.trim() })
       const sentModel = first === undefined ? {} : { model: { provider: first.provider, model: first.model } }
+      // 熔断情况随返回值带出去：跳过了哪些、是不是全部熔断（全部熔断也照常派，别让人以为没派）。
+      const breakerInfo = breakerView.skipped.length === 0 ? {} : {
+        breaker: {
+          skipped: breakerView.skipped.map((row) => ({ provider: row.provider, model: row.model })),
+          allTripped: breakerView.allTripped,
+          note: breakerView.allTripped
+            ? '全部候选处于熔断中，仍按轮转派出'
+            : `跳过了 ${breakerView.skipped.length} 个熔断中的候选`,
+        },
+      }
       // 登记分工记录；失败不丢 childId（返回 recordError，让模型补记）。
       try {
         const saved = await deps.records.create(rootSessionId, {
@@ -326,7 +366,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         })
         await afterWrite()
         await bindRoleDuty(deps, childId, rootSessionId, taskId)
-        return { childId, taskId, createdTask, record: { taskId: saved.record.taskId, recordId: saved.record.id, path: saved.path }, ...sentModel }
+        return { childId, taskId, createdTask, record: { taskId: saved.record.taskId, recordId: saved.record.id, path: saved.path }, ...sentModel, ...breakerInfo }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         return {
@@ -335,6 +375,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           createdTask,
           recordError: `子会话已创建（${childId}），但分工记录登记失败：${message}——请用 router_record_create 补记并关联该子会话`,
           ...sentModel,
+          ...breakerInfo,
         }
       }
     },
@@ -346,6 +387,38 @@ function nonEmpty(value: unknown, what: string): string {
     throw new CollaborationError('INVALID_INPUT', `${what} 必须是非空字符串`)
   }
   return value
+}
+
+/** 熔断过滤的结果：本次实际用的序列 + 被跳过的候选 + 是否全部候选都在熔断期。 */
+interface BreakerFilter {
+  sequence: readonly RoleModelCandidate[]
+  skipped: Array<{ provider: string; model: string }>
+  allTripped: boolean
+}
+
+/**
+ * 熔断过滤：仍在熔断期的候选从本次序列里剔掉（不作为起点，也不进本次回退链）。
+ *
+ * 全部候选都在熔断期时**不过滤**：照常按轮转派出一个，并在返回值里注明
+ * 「全部候选处于熔断中，仍按轮转派出」——熔断只是优化，不能把任务堵死。
+ */
+function filterTripped(
+  sequence: readonly RoleModelCandidate[],
+  breakers: BreakerTable | undefined,
+): BreakerFilter {
+  if (breakers === undefined || breakers.size === 0) return { sequence, skipped: [], allTripped: false }
+  const kept: RoleModelCandidate[] = []
+  const skipped: Array<{ provider: string; model: string }> = []
+  for (const candidate of sequence) {
+    if (isTripped(breakers, candidate.provider, candidate.model)) {
+      skipped.push({ provider: candidate.provider, model: candidate.model })
+      continue
+    }
+    kept.push(candidate)
+  }
+  if (skipped.length === 0) return { sequence, skipped, allTripped: false }
+  if (kept.length === 0) return { sequence, skipped, allTripped: true }
+  return { sequence: kept, skipped, allTripped: false }
 }
 
 function agentId(agent: unknown): string {

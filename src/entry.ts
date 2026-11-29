@@ -29,6 +29,7 @@ import {
   type ModelSwitchAgents,
   type ModelSwitchSubagents,
 } from './collaboration/model-switch.ts'
+import type { BreakerTable } from './collaboration/circuit-breaker.ts'
 
 /** Loader 行与诊断里看到的插件名（裸包名，与 cordis.patch.yml 的行一致）。 */
 export const name = '@goodjin2/dsh-router'
@@ -60,6 +61,11 @@ export interface RouterCollaborationFace {
   roleDuties: RoleDutyService
   /** 本次 apply 的子会话候选游标。不落盘，卸载后不重建。 */
   childModelRuns: Map<string, ChildModelRun>
+  /**
+   * 模型熔断表（共享单实例）：按提供方+模型逐个记出错后的熔断期。
+   * 宿主进程内存，不落盘（重启即清空）；派发与回退共用这一份。
+   */
+  modelBreakers: BreakerTable
 }
 
 /** apply 收到的 ctx 最小面：provide 必需；root 用于全局服务发布；inject 机会式。 */
@@ -78,6 +84,7 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
   const config = (rawConfig ?? {}) as { dataDir?: unknown }
   const runtime = createCollaborationRuntime({ dataDir: typeof config.dataDir === 'string' ? config.dataDir : undefined })
   const childModelRuns = new Map<string, ChildModelRun>()
+  const modelBreakers: BreakerTable = new Map()
   const face: RouterCollaborationFace = {
     records: runtime.records,
     roles: runtime.roles,
@@ -89,6 +96,7 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
       roles: runtime.roles,
     }),
     childModelRuns,
+    modelBreakers,
   }
   // 服务必须发布到根作用域：预设内部插件（tools/context 行）经 isolate 符号解析服务，
   // 只有根级 provide 才能让所有子上下文（含预设 realm）看见。ctx.provide 只发布到
@@ -130,6 +138,7 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
     getAgents: () => agentsFace,
     getSubagents: () => subagentsFace,
     getLlm: () => llmFace,
+    breakers: modelBreakers,
   })
   const fibers: Array<{ dispose?: () => void | Promise<void> }> = []
   const track = (fiber: unknown): void => {
