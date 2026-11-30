@@ -123,6 +123,34 @@ describe('routerPrompt — Router 视角的手册文本', () => {
   })
 })
 
+describe('routerPrompt — 业界协作纪律（2026-11-30 用户并入，一个字不许丢）', () => {
+  it('「吸收业界协作纪律（Claude Code / Cursor）」整节在 Router 手册里', () => {
+    expect(routerPrompt).toContain('## 吸收业界协作纪律（Claude Code / Cursor）')
+  })
+
+  it('七条纪律逐条在（来自 main 的 bb82231 / 4d37411）', () => {
+    const lines = [
+      '多步任务先用记录建清单；完成一条立即标完成，不攒批；同一时刻尽量只保留一条进行中。',
+      '能并行的独立分工一次派发多个子会话，不串行等待；无关查询拆开并行。',
+      '任务与角色对口时就派专门角色，不自己代做；拿不准代码结构或符号时，先读文件与调用链，不凭名字猜。',
+      '用户已给出明确指令时立即执行，不等二次确认；只有存在多个可选方案或缺少必要信息时才交用户决定。',
+      '子会话失败时记录原因并换下一个候选，不让任务停住；全部候选失败才受阻上报。',
+      '只有需要用户拍板或工具拿不到的信息时才停下来问；能自己查到的不问用户。',
+      '做完显著代码改动后，主动派「代码评审员」复核。',
+    ]
+    for (const line of lines) expect(routerPrompt).toContain(line)
+  })
+
+  it('纪律落在拷问式对齐之后、「对齐之后：判断、记录与组队」之前（与原公共底稿同位置）', () => {
+    const discipline = routerPrompt.indexOf('## 吸收业界协作纪律（Claude Code / Cursor）')
+    const grilling = routerPrompt.indexOf('## 拷问式对齐')
+    const align = routerPrompt.indexOf('## 对齐之后：判断、记录与组队')
+    expect(grilling).toBeGreaterThan(-1)
+    expect(discipline).toBeGreaterThan(grilling)
+    expect(discipline).toBeLessThan(align)
+  })
+})
+
 describe('personaPrompt — 预设级中性兜底身份', () => {
   it('是一句短文本，不承载协作规则', () => {
     expect(typeof personaPrompt).toBe('string')

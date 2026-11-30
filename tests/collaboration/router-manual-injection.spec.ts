@@ -71,9 +71,15 @@ async function dispatchChild(input: {
   return input.childId
 }
 
-/** 等在途的后台刷新落定（文件系统 I/O，需要真的一拍时间，不能只 flush 微任务）。 */
-async function settle(): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, 30))
+/** 轮询等职责缓存落定（比固定等待稳：机器忙时也不误判）。 */
+async function waitFor<T>(probe: () => T | undefined, timeoutMs = 2000): Promise<T | undefined> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const value = probe()
+    if (value !== undefined) return value
+    if (Date.now() > deadline) return undefined
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
 }
 
 /** 手册段存在与否（用稳定标记判断，避免拿整本手册做断言）。 */
@@ -116,7 +122,8 @@ describe('Router 手册的注入判据＝会话绑定，不是职责缓存', () 
     expect(first, '重启后第一拍不能漏手册').not.toContain(MANUAL_MARK)
     expect(first).not.toContain('你是 Router 主会话')
 
-    await settle() // 第一拍 kick 的后台刷新落定
+    // 第一拍 kick 的后台刷新落定（轮询等，不吃固定等待的抖动）
+    await waitFor(() => cold.get(childId))
     await cold.refresh(childId)
     const after = row.entry.text({ agent: { id: childId } })
     expect(after).toContain(DUTY_MARK)
