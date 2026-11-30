@@ -344,6 +344,9 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       // 职责进系统提示词：先同步预热共享缓存（子会话首轮组装系统提示词时就能命中），
       // 再在分工记录登记成功后落盘「子会话 → 根会话/任务」映射（跨重启仍能反查角色）。
       deps.roleDuties?.prime(childId, { roleName: role.name, description: role.description.trim() })
+      // 绑定（会话 → 根会话/任务）**尽早落盘**：它同时是「这个会话是子会话」的判据
+      // （见 role-duty.ts 的 kind()）。写晚了，子会话在绑定落盘前会被当成根会话。
+      await bindRoleDuty(deps, childId, rootSessionId, taskId)
       const sentModel = first === undefined ? {} : { model: { provider: first.provider, model: first.model } }
       // 熔断情况随返回值带出去：跳过了哪些、是不是全部熔断（全部熔断也照常派，别让人以为没派）。
       const breakerInfo = breakerView.skipped.length === 0 ? {} : {
@@ -366,7 +369,6 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           sessions: [{ sessionId: childId, label: role.name }],
         })
         await afterWrite()
-        await bindRoleDuty(deps, childId, rootSessionId, taskId)
         return { childId, taskId, createdTask, record: { taskId: saved.record.taskId, recordId: saved.record.id, path: saved.path }, ...sentModel, ...breakerInfo }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
@@ -429,7 +431,7 @@ function agentId(agent: unknown): string {
   return ''
 }
 
-/** 落盘会话绑定（跨重启仍能反查角色）。失败只告警：派发已经成功，不能因绑定失败翻脸。 */
+/** 落盘会话绑定（跨重启仍能反查角色，也是「是不是子会话」的判据）。失败只告警：派发已经成功，不能因绑定失败翻脸。 */
 async function bindRoleDuty(deps: DispatchDeps, childId: string, rootSessionId: string, taskId: string): Promise<void> {
   if (deps.roleDuties === undefined) return
   try {

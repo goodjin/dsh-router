@@ -13,7 +13,7 @@ import { join } from 'node:path'
 import { CollaborationError } from './types.ts'
 import { COLLABORATION_TOOL_NAMES } from './tools.ts'
 import type { ActiveTaskView } from './active-tasks.ts'
-import type { RoleDuty } from './role-duty.ts'
+import type { RoleDuty, SessionKind } from './role-duty.ts'
 
 /** 协作目录名（与 RecordStore/RoleStore 的命名空间一致；只拼一次）。 */
 const COLLABORATION_DIR = 'collaboration'
@@ -40,13 +40,21 @@ export interface CollaborationContextInput {
   duty?: RoleDuty
   /**
    * Router 手册文本（来自固定名文件 collaboration/prompts/router.md；渲染期读失败时
-   * 由调用方给内置默认）。**只在本会话没有职责段时注入**——有职责段的会话（被派发的
-   * 子会话）拿自己的角色职责，不拿 Router 手册。纯函数不取数，由调用方喂入
-   * （见 router-prompt.ts）。
+   * 由调用方给内置默认）。**只在会话种类是 'root' 时注入**。纯函数不取数，由调用方
+   * 喂入（见 router-prompt.ts）。
    */
   routerPrompt?: string
   /** Router 手册文件路径（注入时告知用户这个文件可改；纯展示）。 */
   routerPromptPath?: string
+  /**
+   * 会话种类（判据＝盘上的会话绑定文件，见 role-duty.ts）：
+   * 'root' ＝确认不是被派发子会话（根会话 / Router 会话）；
+   * 'child' ＝被派发的子会话（手册一个字不进）；
+   * 'unknown' ＝还没查到（宁缺勿错，两段都不渲染）。
+   * **不要用「职责缓存有没有命中」当判据**——缓存未命中既可能是根会话，也可能是
+   * 子会话的缓存过期；用错判据会把根会话专属内容注进子会话。
+   */
+  sessionKind?: SessionKind
 }
 
 /** 非空字符串校验（坏入参直接拒绝，不产出误导文本）。 */
@@ -90,16 +98,18 @@ export function buildCollaborationContext(input: CollaborationContextInput): str
 }
 
 /**
- * 角色段：按会话二选一。
+ * 角色段：按**会话种类**分三种情况。
  *
- * - 有职责段（被派发的子会话）→ 注入「你的角色与职责」（角色名 + 职责正文），**不**注入
- *   Router 手册：子会话照自己的职责做事。
- * - 无职责段（根会话 / Router 会话）→ 注入 **Router 手册**（内容来自固定名文件
- *   collaboration/prompts/router.md，用户可改）。手册缺席（没读到、也没给默认）时
- *   宁缺勿错，不渲染空段。
+ * - 'child'（被派发的子会话）→ 职责已解析就注入「你的角色与职责」；没解析（缓存过期、
+ *   角色模板缺失、解析失败）→ **两段都不渲染**（宁缺勿错，与引入手册之前一致）。
+ *   手册一个字都不进子会话。
+ * - 'root'（确认不是子会话：根会话 / Router 会话）→ 注入 **Router 手册**（内容来自固定名
+ *   文件 collaboration/prompts/router.md，用户可改）。手册缺席时宁缺勿错，不渲染空段。
+ * - 'unknown'（还没查到）→ 两段都不渲染，后台继续查。
  */
 function renderRoleSection(input: CollaborationContextInput): string[] {
   if (input.duty !== undefined) return renderDuty(input.duty)
+  if (input.sessionKind !== 'root') return []
   const manual = input.routerPrompt
   if (manual === undefined || manual.trim() === '') return []
   const lines = [

@@ -243,16 +243,18 @@ function buildCollaborationContext(input) {
 	].join("\n");
 }
 /**
-* 角色段：按会话二选一。
+* 角色段：按**会话种类**分三种情况。
 *
-* - 有职责段（被派发的子会话）→ 注入「你的角色与职责」（角色名 + 职责正文），**不**注入
-*   Router 手册：子会话照自己的职责做事。
-* - 无职责段（根会话 / Router 会话）→ 注入 **Router 手册**（内容来自固定名文件
-*   collaboration/prompts/router.md，用户可改）。手册缺席（没读到、也没给默认）时
-*   宁缺勿错，不渲染空段。
+* - 'child'（被派发的子会话）→ 职责已解析就注入「你的角色与职责」；没解析（缓存过期、
+*   角色模板缺失、解析失败）→ **两段都不渲染**（宁缺勿错，与引入手册之前一致）。
+*   手册一个字都不进子会话。
+* - 'root'（确认不是子会话：根会话 / Router 会话）→ 注入 **Router 手册**（内容来自固定名
+*   文件 collaboration/prompts/router.md，用户可改）。手册缺席时宁缺勿错，不渲染空段。
+* - 'unknown'（还没查到）→ 两段都不渲染，后台继续查。
 */
 function renderRoleSection(input) {
 	if (input.duty !== void 0) return renderDuty(input.duty);
+	if (input.sessionKind !== "root") return [];
 	const manual = input.routerPrompt;
 	if (manual === void 0 || manual.trim() === "") return [];
 	const lines = ["## Router 手册", "你是 Router 主会话——没有派发角色职责的会话按 Router 工作。下面是 Router 手册（你的行事规则）："];
@@ -333,8 +335,9 @@ function dutySummary(description) {
 * 提示词分家：Router 的行事规则不再塞进预设级 persona，而是**独立文件化**——
 * 插件启动时把本文件的 routerPrompt 种到固定名文件
 * `<DSH_HOME>/router/collaboration/prompts/router.md`（缺失才写、已存在永不覆盖），
-* 由协作上下文行按会话注入：无职责段的会话（根会话 / Router 会话）拿 Router 手册，
-* 有职责段的会话（被派发的子会话）照旧只拿自己的「你的角色与职责」段，不注入手册。
+* 由协作上下文行按会话注入：判据是**会话绑定**（有没有被派发过）而不是职责缓存——
+* 确认不是子会话的根会话拿 Router 手册；被派发的子会话照旧只拿自己的「你的角色与职责」
+* 段，职责没解析出来时宁可两段都不渲染，**手册一个字都不进子会话**。
 *
 * 本文件是 routerPrompt 的**唯一内置来源**（种文件时的默认内容、读文件失败时的渲染兜底
 * 都用它）；盘上的文件是用户可改的那一份，改完不需要重建插件（TTL 内或重启后生效）。
@@ -553,16 +556,7 @@ function createRouterPromptService(deps) {
 		get: () => cache.text,
 		source: () => cache.source,
 		isStale: () => Date.now() - cache.at >= ttlMs,
-		refresh: async () => {
-			try {
-				return await refresh();
-			} catch {
-				cache.text = defaultText;
-				cache.source = "default";
-				cache.at = Date.now();
-				return cache.text;
-			}
-		},
+		refresh,
 		seed: () => ensureRouterPromptFile(deps.dataDir, defaultText)
 	};
 	service.refresh().catch(() => {});
@@ -586,7 +580,12 @@ function currentSessionId(assembly) {
 	const id = agent.id;
 	return typeof id === "string" && id !== "" ? id : void 0;
 }
-/** 缺 agent 面时的诊断文本：不臆造会话身份，仍给出工具与协作目录。 */
+/**
+* 缺 agent 面时的诊断文本：不臆造会话身份，仍给出工具与协作目录。
+*
+* **不注入手册**：判据是「这个会话有没有绑定文件」，缺 agent 面就不知道当前会话是谁，
+* 无法确认它是根会话——按宁缺勿错不注入（宁可少一段，也别把 Router 手册注进子会话）。
+*/
 function diagnosticText(dataDir) {
 	return buildCollaborationContext({
 		sessionId: "unknown",
@@ -650,14 +649,26 @@ function apply(ctx, config) {
 			} catch {
 				duty = void 0;
 			}
+			let kind = "unknown";
+			try {
+				kind = ctx.routerCollaboration.roleDuties?.kind(sessionId) ?? "unknown";
+				if (kind === "unknown" && ctx.routerCollaboration.roleDuties !== void 0) {
+					const refreshKind = ctx.routerCollaboration.roleDuties.refreshKind;
+					if (typeof refreshKind === "function") refreshKind.call(ctx.routerCollaboration.roleDuties, sessionId).catch(() => {});
+				}
+			} catch {
+				kind = "unknown";
+			}
+			const isRoot = kind === "root";
 			return buildCollaborationContext({
 				sessionId,
 				dataDir,
 				roles: cache.value,
 				tasks,
 				duty,
-				routerPrompt: routerPrompt$1.get(),
-				routerPromptPath: routerPrompt$1.path
+				sessionKind: kind,
+				routerPrompt: isRoot ? routerPrompt$1.get() : void 0,
+				routerPromptPath: isRoot ? routerPrompt$1.path : void 0
 			});
 		}
 	});

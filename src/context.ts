@@ -25,7 +25,7 @@ import Schema from '@deepseek-ai/schemastery'
 
 import { buildCollaborationContext } from './collaboration/context.ts'
 import type { ActiveTaskCache, ActiveTaskView } from './collaboration/active-tasks.ts'
-import type { RoleDuty } from './collaboration/role-duty.ts'
+import type { RoleDuty, SessionKind } from './collaboration/role-duty.ts'
 import { createRouterPromptService, type RouterPromptService } from './collaboration/router-prompt.ts'
 
 /** 本入口的插件名（诊断显示用）。 */
@@ -84,6 +84,9 @@ interface RouterCollaborationFace {
   roleDuties?: {
     get(sessionId: string): RoleDuty | undefined
     refresh(sessionId: string): Promise<RoleDuty | undefined>
+    /** 会话种类（判据＝盘上的会话绑定文件）：child / root / unknown。 */
+    kind(sessionId: string): SessionKind
+    refreshKind?(sessionId: string): Promise<SessionKind>
   }
   /**
    * Router 手册服务（共享单实例）：固定名文件 collaboration/prompts/router.md 的内容
@@ -101,7 +104,12 @@ function currentSessionId(assembly: unknown): string | undefined {
   return typeof id === 'string' && id !== '' ? id : undefined
 }
 
-/** 缺 agent 面时的诊断文本：不臆造会话身份，仍给出工具与协作目录。 */
+/**
+ * 缺 agent 面时的诊断文本：不臆造会话身份，仍给出工具与协作目录。
+ *
+ * **不注入手册**：判据是「这个会话有没有绑定文件」，缺 agent 面就不知道当前会话是谁，
+ * 无法确认它是根会话——按宁缺勿错不注入（宁可少一段，也别把 Router 手册注进子会话）。
+ */
 function diagnosticText(dataDir: string): string {
   // 复用纯构建器的目录/工具段：以占位 sessionId 调用，再把「当前会话 ID」改写成不可用。
   const base = buildCollaborationContext({ sessionId: 'unknown', dataDir })
@@ -188,16 +196,32 @@ export function apply(ctx: ContextHost, config: RouterContextConfig): () => void
       } catch {
         duty = undefined
       }
+      // 会话种类（判据＝盘上的会话绑定文件，不是职责缓存）：'root' 才注入手册，
+      // 'child'/'unknown' 一律不注入手册——子会话一个字都不许看到 Router 手册。
+      let kind: SessionKind = 'unknown'
+      try {
+        kind = ctx.routerCollaboration.roleDuties?.kind(sessionId) ?? 'unknown'
+        if (kind === 'unknown' && ctx.routerCollaboration.roleDuties !== undefined) {
+          const refreshKind = ctx.routerCollaboration.roleDuties.refreshKind
+          if (typeof refreshKind === 'function') {
+            void refreshKind.call(ctx.routerCollaboration.roleDuties, sessionId).catch(() => {})
+          }
+        }
+      } catch {
+        kind = 'unknown'
+      }
+      const isRoot = kind === 'root'
       return buildCollaborationContext({
         sessionId,
         dataDir,
         roles: cache.value,
         tasks,
         duty,
-        // Router 手册：只在没有职责段的会话（根会话 / Router 会话）被渲染——
-        // 有职责段的子会话照旧只拿自己的职责段。
-        routerPrompt: routerPrompt.get(),
-        routerPromptPath: routerPrompt.path,
+        sessionKind: kind,
+        // Router 手册：**只有确认是根会话（kind === 'root'）才注入**。
+        // 子会话（'child'）与还没查清的（'unknown'）一律不注入。
+        routerPrompt: isRoot ? routerPrompt.get() : undefined,
+        routerPromptPath: isRoot ? routerPrompt.path : undefined,
       })
     },
   })

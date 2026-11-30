@@ -11,9 +11,15 @@
  *
  * text() 是同步回调，不能 await：命中缓存即渲染；没有就后台解析一次（fire-and-forget），
  * 这一拍宁缺勿错（不渲染职责段），绝不抛、绝不出声。
+ *
+ * **会话种类**（2026-11-30 增补）：除职责外，本服务还回答「这个会话是不是被派发的子会话」——
+ * 判据是盘上的会话绑定文件（collaboration/sessions/<sha256(sessionId)>.json）：文件在＝子会话，
+ * 确认不在＝根会话，查不出来＝unknown。职责缓存未命中**不能**当判据（未命中既可能是根会话，
+ * 也可能是子会话的缓存过期），否则会把根会话专属的内容注进子会话。
  */
 
 import { createHash } from 'node:crypto'
+import { lstatSync } from 'node:fs'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
@@ -23,6 +29,14 @@ import type { RecordStore, RoleStore } from './types.ts'
 const NAMESPACE = 'collaboration'
 /** 会话绑定目录名（collaboration/sessions/）。 */
 const SESSIONS_DIR = 'sessions'
+
+/**
+ * 会话种类（判据＝盘上的会话绑定文件）：
+ * - 'child'：被派发的子会话（绑定文件在，或本进程派发过它）；
+ * - 'root'：确认不是子会话（绑定文件确认不在）——根会话 / Router 会话；
+ * - 'unknown'：还没查到 / 查不到（既不注入手册也不注职责，宁缺勿错）。
+ */
+export type SessionKind = 'child' | 'root' | 'unknown'
 
 /** 一个会话的角色职责：角色名 + 角色模板里的职责正文。 */
 export interface RoleDuty {
@@ -49,6 +63,13 @@ export interface RoleDutyService {
   prime(sessionId: string, duty: RoleDuty): void
   /** 落盘「子会话 → 根会话/任务」映射（跨重启仍能反查角色）。 */
   bind(input: { sessionId: string; rootSessionId: string; taskId: string }): Promise<void>
+  /**
+   * 会话种类（同步，渲染期可用）：child / root / unknown。
+   * 判据是绑定文件，不是职责缓存——职责缓存未命中既可能是根会话、也可能是子会话缓存过期。
+   */
+  kind(sessionId: string): SessionKind
+  /** 后台确认会话种类（读盘；失败返回 unknown）。同时刷新职责缓存。 */
+  refreshKind(sessionId: string): Promise<SessionKind>
 }
 
 /** RoleDutyService 的依赖（records/roles 是存储的窄面，便于测试注入）。 */
@@ -79,15 +100,8 @@ function isEnoent(error: unknown): boolean {
   return typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'ENOENT'
 }
 
-/** 读绑定文件：没有/坏了/形状不对都当「没有绑定」（不抛）。 */
-async function readBinding(dataDir: string, sessionId: string): Promise<SessionBinding | undefined> {
-  let text: string
-  try {
-    text = await readFile(bindingPath(dataDir, sessionId), 'utf8')
-  } catch (error) {
-    if (isEnoent(error)) return undefined
-    return undefined
-  }
+/** 解析绑定文件正文：形状不对返回 undefined（文件在 ≠ 绑定可用，但**仍是子会话**）。 */
+function parseBinding(text: string): SessionBinding | undefined {
   let raw: unknown
   try {
     raw = JSON.parse(text)
@@ -100,6 +114,38 @@ async function readBinding(dataDir: string, sessionId: string): Promise<SessionB
   if (!isNonEmptyString(record.rootSessionId)) return undefined
   if (!isNonEmptyString(record.taskId)) return undefined
   return { sessionId: record.sessionId, rootSessionId: record.rootSessionId, taskId: record.taskId }
+}
+
+/**
+ * 异步读绑定文件：**文件在就是子会话**（哪怕内容坏了），确认不在才是根会话，
+ * 读不出来（权限/盘坏）一律 unknown——宁缺勿错，绝不把「读不到」当成「不是子会话」。
+ */
+async function readBindingState(
+  dataDir: string,
+  sessionId: string,
+): Promise<{ kind: SessionKind; binding?: SessionBinding }> {
+  let text: string
+  try {
+    text = await readFile(bindingPath(dataDir, sessionId), 'utf8')
+  } catch (error) {
+    if (isEnoent(error)) return { kind: 'root' }
+    return { kind: 'unknown' }
+  }
+  return { kind: 'child', binding: parseBinding(text) }
+}
+
+/**
+ * 同步判绑定文件在不在（渲染期用：text() 是同步回调，不能 await）。
+ * 在＝子会话；确认不在＝根会话；读不了＝unknown。
+ */
+function syncBindingKind(dataDir: string, sessionId: string): SessionKind {
+  try {
+    lstatSync(bindingPath(dataDir, sessionId))
+    return 'child'
+  } catch (error) {
+    if (isEnoent(error)) return 'root'
+    return 'unknown'
+  }
 }
 
 /** 写绑定文件：临时文件 + rename 原子替换（半截文件不算绑定）。 */
@@ -132,10 +178,29 @@ export function createRoleDutyService(deps: RoleDutyDeps): RoleDutyService {
   const missTtlMs = typeof deps.missTtlMs === 'number' && Number.isFinite(deps.missTtlMs) && deps.missTtlMs >= 0 ? deps.missTtlMs : 5_000
   const cache = new Map<string, { duty: RoleDuty | undefined; at: number }>()
   const loading = new Set<string>()
+  /** 后台确认过的会话种类（'child' / 'root'）。 */
+  const kinds = new Map<string, SessionKind>()
+  /**
+   * 本进程派发过的子会话（绑定文件写盘前的窗口用）。子会话一旦派发就永远是子会话，
+   * 所以这里只增不减；上限 512 条，超了丢最旧的（只影响内存里的兜底，不影响盘上事实）。
+   */
+  const children = new Map<string, true>()
+
+  const rememberChild = (sessionId: string): void => {
+    if (!children.has(sessionId)) {
+      children.set(sessionId, true)
+      if (children.size > 512) {
+        const oldest = children.keys().next()
+        if (!oldest.done) children.delete(oldest.value)
+      }
+    }
+  }
 
   /** 反查职责：绑定 → 分工记录（sessions[].label = 角色名）→ 角色模板正文。 */
-  const resolveDuty = async (sessionId: string): Promise<RoleDuty | undefined> => {
-    const binding = await readBinding(deps.dataDir, sessionId)
+  const resolveDutyFrom = async (
+    sessionId: string,
+    binding: SessionBinding | undefined,
+  ): Promise<RoleDuty | undefined> => {
     if (binding === undefined) return undefined
     const assignments = await deps.records.list(binding.rootSessionId, { taskId: binding.taskId, kind: 'assignment' })
     let roleName: string | undefined
@@ -153,6 +218,14 @@ export function createRoleDutyService(deps: RoleDutyDeps): RoleDutyService {
     return { roleName, description: role.description.trim() }
   }
 
+  /** 一次读盘同时定「种类」与「职责」。 */
+  const resolve = async (sessionId: string): Promise<{ kind: SessionKind; duty: RoleDuty | undefined }> => {
+    const state = await readBindingState(deps.dataDir, sessionId)
+    if (state.kind === 'child') rememberChild(sessionId)
+    const duty = await resolveDutyFrom(sessionId, state.binding)
+    return { kind: state.kind, duty }
+  }
+
   return {
     get(sessionId: string): RoleDuty | undefined {
       const entry = cache.get(sessionId)
@@ -165,11 +238,13 @@ export function createRoleDutyService(deps: RoleDutyDeps): RoleDutyService {
       if (loading.has(sessionId)) return this.get(sessionId)
       loading.add(sessionId)
       try {
-        const duty = await resolveDuty(sessionId)
-        cache.set(sessionId, { duty, at: Date.now() })
-        return duty
+        const resolved = await resolve(sessionId)
+        kinds.set(sessionId, resolved.kind)
+        cache.set(sessionId, { duty: resolved.duty, at: Date.now() })
+        return resolved.duty
       } catch {
-        // 记录/角色读不到（文件缺失、盘坏了）：静默降级为「没有职责」。
+        // 记录/角色读不到（文件缺失、盘坏了）：静默降级为「没有职责」，种类留 unknown。
+        kinds.set(sessionId, 'unknown')
         cache.set(sessionId, { duty: undefined, at: Date.now() })
         return undefined
       } finally {
@@ -178,6 +253,9 @@ export function createRoleDutyService(deps: RoleDutyDeps): RoleDutyService {
     },
     prime(sessionId: string, duty: RoleDuty): void {
       cache.set(sessionId, { duty, at: Date.now() })
+      // 派发出来的就是子会话：绑定文件写盘前也必须认得出来（否则会被当成根会话）。
+      rememberChild(sessionId)
+      kinds.set(sessionId, 'child')
     },
     async bind(input: { sessionId: string; rootSessionId: string; taskId: string }): Promise<void> {
       await writeBinding(deps.dataDir, {
@@ -185,6 +263,31 @@ export function createRoleDutyService(deps: RoleDutyDeps): RoleDutyService {
         rootSessionId: input.rootSessionId,
         taskId: input.taskId,
       })
+      rememberChild(input.sessionId)
+      kinds.set(input.sessionId, 'child')
+    },
+    kind(sessionId: string): SessionKind {
+      // 1) 本进程派发过 / 职责刚解析出来 → 必是子会话（不看缓存是否过期）。
+      if (children.has(sessionId)) return 'child'
+      const entry = cache.get(sessionId)
+      if (entry !== undefined && entry.duty !== undefined && Date.now() - entry.at < ttlMs) return 'child'
+      // 2) 同步判绑定文件（渲染期是同步回调）：在＝子会话；确认不在＝根会话；读不了＝unknown。
+      const sync = syncBindingKind(deps.dataDir, sessionId)
+      if (sync !== 'root') return sync
+      // 3) 后台确认过是子会话的仍按子会话算（绑定写盘失败等异常路径的兜底）。
+      return kinds.get(sessionId) === 'child' ? 'child' : 'root'
+    },
+    async refreshKind(sessionId: string): Promise<SessionKind> {
+      try {
+        const resolved = await resolve(sessionId)
+        kinds.set(sessionId, resolved.kind)
+        cache.set(sessionId, { duty: resolved.duty, at: Date.now() })
+        return resolved.kind
+      } catch {
+        kinds.set(sessionId, 'unknown')
+        cache.set(sessionId, { duty: undefined, at: Date.now() })
+        return 'unknown'
+      }
     },
   }
 }

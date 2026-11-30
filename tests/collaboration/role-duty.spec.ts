@@ -173,3 +173,48 @@ describe('角色职责进系统提示词', () => {
     expect(promptText).toContain('你的角色与职责')
   })
 })
+
+describe('会话种类 kind（判据＝盘上的会话绑定文件）', () => {
+  it('派发过的会话＝child；没派发过的＝root', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'router-kind-'))
+    roots.push(dir)
+    const records = createRecordStore(dir)
+    const roles = createRoleStore(dir)
+    await roles.save({ name: '执行者', description: '接受分工后独立完成具体工作。' })
+    const duties = createRoleDutyService({ dataDir: dir, records, roles })
+    const childId = await dispatchChild({ records, roles, roleDuties: duties, childId: 'child-kind', role: '执行者' })
+
+    expect(duties.kind(childId)).toBe('child')
+    expect(duties.kind('never-dispatched')).toBe('root')
+    await expect(duties.refreshKind(childId)).resolves.toBe('child')
+    await expect(duties.refreshKind('never-dispatched')).resolves.toBe('root')
+  })
+
+  it('职责缓存过期（ttl=0）不改变种类：仍是 child（不会退回 root）', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'router-kind-ttl-'))
+    roots.push(dir)
+    const records = createRecordStore(dir)
+    const roles = createRoleStore(dir)
+    await roles.save({ name: '执行者', description: '接受分工后独立完成具体工作。' })
+    const duties = createRoleDutyService({ dataDir: dir, records, roles, ttlMs: 0 })
+    const childId = await dispatchChild({ records, roles, roleDuties: duties, childId: 'child-kind-ttl', role: '执行者' })
+
+    expect(duties.get(childId)).toBeUndefined() // 职责缓存已过期
+    expect(duties.kind(childId)).toBe('child') // 但种类判据是绑定文件，不是职责缓存
+  })
+
+  it('宿主重启（换服务实例）后：靠盘上绑定仍认得是 child', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'router-kind-restart-'))
+    roots.push(dir)
+    const records = createRecordStore(dir)
+    const roles = createRoleStore(dir)
+    await roles.save({ name: '执行者', description: '接受分工后独立完成具体工作。' })
+    const warm = createRoleDutyService({ dataDir: dir, records, roles })
+    const childId = await dispatchChild({ records, roles, roleDuties: warm, childId: 'child-kind-restart', role: '执行者' })
+
+    const cold = createRoleDutyService({ dataDir: dir, records, roles })
+    expect(cold.get(childId)).toBeUndefined()
+    expect(cold.kind(childId)).toBe('child')
+    expect(cold.kind('root-never-dispatched')).toBe('root')
+  })
+})

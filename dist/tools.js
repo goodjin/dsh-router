@@ -400,6 +400,7 @@ function buildDispatchTool(deps) {
 				roleName: role.name,
 				description: role.description.trim()
 			});
+			await bindRoleDuty(deps, childId, rootSessionId, taskId);
 			const sentModel = first === void 0 ? {} : { model: {
 				provider: first.provider,
 				model: first.model
@@ -425,7 +426,6 @@ function buildDispatchTool(deps) {
 					}]
 				});
 				await afterWrite();
-				await bindRoleDuty(deps, childId, rootSessionId, taskId);
 				return {
 					childId,
 					taskId,
@@ -500,7 +500,7 @@ function agentId(agent) {
 	if (typeof agent === "object" && agent !== null && typeof agent.id === "string") return agent.id;
 	return "";
 }
-/** 落盘会话绑定（跨重启仍能反查角色）。失败只告警：派发已经成功，不能因绑定失败翻脸。 */
+/** 落盘会话绑定（跨重启仍能反查角色，也是「是不是子会话」的判据）。失败只告警：派发已经成功，不能因绑定失败翻脸。 */
 async function bindRoleDuty(deps, childId, rootSessionId, taskId) {
 	if (deps.roleDuties === void 0) return;
 	try {

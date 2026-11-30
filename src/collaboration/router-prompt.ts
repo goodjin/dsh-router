@@ -15,7 +15,10 @@
  *
  * 读取带短 TTL 缓存：过期后台刷新、渲染仍用上一份（stale-while-revalidate），
  * 模式参考现有角色清单缓存与 role-duty 缓存。缓存初值就是内置默认——所以即便文件还没读到，
- * Router 会话也拿得到完整手册，不会出现「手册缺席」的空窗。
+ * 根会话也拿得到完整手册，不会出现「手册缺席」的空窗。
+ *
+ * **注入判据不在本模块**：只有「确认不是被派发子会话」的会话（根会话）才渲染手册，
+ * 判据由 role-duty 的 kind() 给（会话绑定文件），见 collaboration/context.ts。
  */
 
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
@@ -157,17 +160,9 @@ export function createRouterPromptService(deps: {
     get: () => cache.text,
     source: () => cache.source,
     isStale: () => Date.now() - cache.at >= ttlMs,
-    refresh: async () => {
-      try {
-        return await refresh()
-      } catch {
-        // 读失败：回落内置默认，不改盘。
-        cache.text = defaultText
-        cache.source = 'default'
-        cache.at = Date.now()
-        return cache.text
-      }
-    },
+    // loadRouterPrompt 内部已把读失败吃掉并回落内置默认（不改盘），这里不再包一层
+    // 走不到的 catch；真出错就让调用方自己的 .catch 接住。
+    refresh,
     seed: () => ensureRouterPromptFile(deps.dataDir, defaultText),
   }
 

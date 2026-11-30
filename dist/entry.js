@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { lstatSync } from "node:fs";
 
 //#region src/collaboration/types.ts
 /** 协作域统一错误。 */
@@ -1452,15 +1453,8 @@ function isNonEmptyString(value) {
 function isEnoent(error) {
 	return typeof error === "object" && error !== null && error.code === "ENOENT";
 }
-/** 读绑定文件：没有/坏了/形状不对都当「没有绑定」（不抛）。 */
-async function readBinding(dataDir, sessionId) {
-	let text;
-	try {
-		text = await readFile(bindingPath(dataDir, sessionId), "utf8");
-	} catch (error) {
-		if (isEnoent(error)) return void 0;
-		return;
-	}
+/** 解析绑定文件正文：形状不对返回 undefined（文件在 ≠ 绑定可用，但**仍是子会话**）。 */
+function parseBinding(text) {
 	let raw;
 	try {
 		raw = JSON.parse(text);
@@ -1477,6 +1471,36 @@ async function readBinding(dataDir, sessionId) {
 		rootSessionId: record.rootSessionId,
 		taskId: record.taskId
 	};
+}
+/**
+* 异步读绑定文件：**文件在就是子会话**（哪怕内容坏了），确认不在才是根会话，
+* 读不出来（权限/盘坏）一律 unknown——宁缺勿错，绝不把「读不到」当成「不是子会话」。
+*/
+async function readBindingState(dataDir, sessionId) {
+	let text;
+	try {
+		text = await readFile(bindingPath(dataDir, sessionId), "utf8");
+	} catch (error) {
+		if (isEnoent(error)) return { kind: "root" };
+		return { kind: "unknown" };
+	}
+	return {
+		kind: "child",
+		binding: parseBinding(text)
+	};
+}
+/**
+* 同步判绑定文件在不在（渲染期用：text() 是同步回调，不能 await）。
+* 在＝子会话；确认不在＝根会话；读不了＝unknown。
+*/
+function syncBindingKind(dataDir, sessionId) {
+	try {
+		lstatSync(bindingPath(dataDir, sessionId));
+		return "child";
+	} catch (error) {
+		if (isEnoent(error)) return "root";
+		return "unknown";
+	}
 }
 /** 写绑定文件：临时文件 + rename 原子替换（半截文件不算绑定）。 */
 async function writeBinding(dataDir, binding) {
@@ -1504,9 +1528,24 @@ function createRoleDutyService(deps) {
 	const missTtlMs = typeof deps.missTtlMs === "number" && Number.isFinite(deps.missTtlMs) && deps.missTtlMs >= 0 ? deps.missTtlMs : 5e3;
 	const cache = /* @__PURE__ */ new Map();
 	const loading = /* @__PURE__ */ new Set();
+	/** 后台确认过的会话种类（'child' / 'root'）。 */
+	const kinds = /* @__PURE__ */ new Map();
+	/**
+	* 本进程派发过的子会话（绑定文件写盘前的窗口用）。子会话一旦派发就永远是子会话，
+	* 所以这里只增不减；上限 512 条，超了丢最旧的（只影响内存里的兜底，不影响盘上事实）。
+	*/
+	const children = /* @__PURE__ */ new Map();
+	const rememberChild = (sessionId) => {
+		if (!children.has(sessionId)) {
+			children.set(sessionId, true);
+			if (children.size > 512) {
+				const oldest = children.keys().next();
+				if (!oldest.done) children.delete(oldest.value);
+			}
+		}
+	};
 	/** 反查职责：绑定 → 分工记录（sessions[].label = 角色名）→ 角色模板正文。 */
-	const resolveDuty = async (sessionId) => {
-		const binding = await readBinding(deps.dataDir, sessionId);
+	const resolveDutyFrom = async (sessionId, binding) => {
 		if (binding === void 0) return void 0;
 		const assignments = await deps.records.list(binding.rootSessionId, {
 			taskId: binding.taskId,
@@ -1527,6 +1566,16 @@ function createRoleDutyService(deps) {
 			description: role.description.trim()
 		};
 	};
+	/** 一次读盘同时定「种类」与「职责」。 */
+	const resolve = async (sessionId) => {
+		const state = await readBindingState(deps.dataDir, sessionId);
+		if (state.kind === "child") rememberChild(sessionId);
+		const duty = await resolveDutyFrom(sessionId, state.binding);
+		return {
+			kind: state.kind,
+			duty
+		};
+	};
 	return {
 		get(sessionId) {
 			const entry = cache.get(sessionId);
@@ -1537,13 +1586,15 @@ function createRoleDutyService(deps) {
 			if (loading.has(sessionId)) return this.get(sessionId);
 			loading.add(sessionId);
 			try {
-				const duty = await resolveDuty(sessionId);
+				const resolved = await resolve(sessionId);
+				kinds.set(sessionId, resolved.kind);
 				cache.set(sessionId, {
-					duty,
+					duty: resolved.duty,
 					at: Date.now()
 				});
-				return duty;
+				return resolved.duty;
 			} catch {
+				kinds.set(sessionId, "unknown");
 				cache.set(sessionId, {
 					duty: void 0,
 					at: Date.now()
@@ -1558,6 +1609,8 @@ function createRoleDutyService(deps) {
 				duty,
 				at: Date.now()
 			});
+			rememberChild(sessionId);
+			kinds.set(sessionId, "child");
 		},
 		async bind(input) {
 			await writeBinding(deps.dataDir, {
@@ -1565,6 +1618,34 @@ function createRoleDutyService(deps) {
 				rootSessionId: input.rootSessionId,
 				taskId: input.taskId
 			});
+			rememberChild(input.sessionId);
+			kinds.set(input.sessionId, "child");
+		},
+		kind(sessionId) {
+			if (children.has(sessionId)) return "child";
+			const entry = cache.get(sessionId);
+			if (entry !== void 0 && entry.duty !== void 0 && Date.now() - entry.at < ttlMs) return "child";
+			const sync = syncBindingKind(deps.dataDir, sessionId);
+			if (sync !== "root") return sync;
+			return kinds.get(sessionId) === "child" ? "child" : "root";
+		},
+		async refreshKind(sessionId) {
+			try {
+				const resolved = await resolve(sessionId);
+				kinds.set(sessionId, resolved.kind);
+				cache.set(sessionId, {
+					duty: resolved.duty,
+					at: Date.now()
+				});
+				return resolved.kind;
+			} catch {
+				kinds.set(sessionId, "unknown");
+				cache.set(sessionId, {
+					duty: void 0,
+					at: Date.now()
+				});
+				return "unknown";
+			}
 		}
 	};
 }
@@ -1577,8 +1658,9 @@ function createRoleDutyService(deps) {
 * 提示词分家：Router 的行事规则不再塞进预设级 persona，而是**独立文件化**——
 * 插件启动时把本文件的 routerPrompt 种到固定名文件
 * `<DSH_HOME>/router/collaboration/prompts/router.md`（缺失才写、已存在永不覆盖），
-* 由协作上下文行按会话注入：无职责段的会话（根会话 / Router 会话）拿 Router 手册，
-* 有职责段的会话（被派发的子会话）照旧只拿自己的「你的角色与职责」段，不注入手册。
+* 由协作上下文行按会话注入：判据是**会话绑定**（有没有被派发过）而不是职责缓存——
+* 确认不是子会话的根会话拿 Router 手册；被派发的子会话照旧只拿自己的「你的角色与职责」
+* 段，职责没解析出来时宁可两段都不渲染，**手册一个字都不进子会话**。
 *
 * 本文件是 routerPrompt 的**唯一内置来源**（种文件时的默认内容、读文件失败时的渲染兜底
 * 都用它）；盘上的文件是用户可改的那一份，改完不需要重建插件（TTL 内或重启后生效）。
@@ -1797,16 +1879,7 @@ function createRouterPromptService(deps) {
 		get: () => cache.text,
 		source: () => cache.source,
 		isStale: () => Date.now() - cache.at >= ttlMs,
-		refresh: async () => {
-			try {
-				return await refresh();
-			} catch {
-				cache.text = defaultText;
-				cache.source = "default";
-				cache.at = Date.now();
-				return cache.text;
-			}
-		},
+		refresh,
 		seed: () => ensureRouterPromptFile(deps.dataDir, defaultText)
 	};
 	service.refresh().catch(() => {});
