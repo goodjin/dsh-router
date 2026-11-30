@@ -38,6 +38,15 @@ export interface CollaborationContextInput {
    * 还没解析出来（宁缺勿错，不渲染职责段）。纯函数不取数，由调用方喂入（见 role-duty.ts）。
    */
   duty?: RoleDuty
+  /**
+   * Router 手册文本（来自固定名文件 collaboration/prompts/router.md；渲染期读失败时
+   * 由调用方给内置默认）。**只在本会话没有职责段时注入**——有职责段的会话（被派发的
+   * 子会话）拿自己的角色职责，不拿 Router 手册。纯函数不取数，由调用方喂入
+   * （见 router-prompt.ts）。
+   */
+  routerPrompt?: string
+  /** Router 手册文件路径（注入时告知用户这个文件可改；纯展示）。 */
+  routerPromptPath?: string
 }
 
 /** 非空字符串校验（坏入参直接拒绝，不产出误导文本）。 */
@@ -71,7 +80,7 @@ export function buildCollaborationContext(input: CollaborationContextInput): str
     '根会话（rootSessionId）必须由父级会话随每次操作显式传入；',
     '如果你拿不到 rootSessionId，请向上级会话询问，不要自行推断或猜测。',
     '',
-    ...renderDuty(input.duty),
+    ...renderRoleSection(input),
     '可用的协作工具（共 ' + String(COLLABORATION_TOOL_NAMES.length) + ' 个）：' + toolList,
     '记录种类：task（任务说明）、assignment（分工记录）、report（工作报告）、summary（汇总报告）。',
     '',
@@ -81,11 +90,35 @@ export function buildCollaborationContext(input: CollaborationContextInput): str
 }
 
 /**
+ * 角色段：按会话二选一。
+ *
+ * - 有职责段（被派发的子会话）→ 注入「你的角色与职责」（角色名 + 职责正文），**不**注入
+ *   Router 手册：子会话照自己的职责做事。
+ * - 无职责段（根会话 / Router 会话）→ 注入 **Router 手册**（内容来自固定名文件
+ *   collaboration/prompts/router.md，用户可改）。手册缺席（没读到、也没给默认）时
+ *   宁缺勿错，不渲染空段。
+ */
+function renderRoleSection(input: CollaborationContextInput): string[] {
+  if (input.duty !== undefined) return renderDuty(input.duty)
+  const manual = input.routerPrompt
+  if (manual === undefined || manual.trim() === '') return []
+  const lines = [
+    '## Router 手册',
+    '你是 Router 主会话——没有派发角色职责的会话按 Router 工作。下面是 Router 手册（你的行事规则）：',
+  ]
+  if (typeof input.routerPromptPath === 'string' && input.routerPromptPath !== '') {
+    lines.push(`（手册来自文件：${input.routerPromptPath}——改这个文件即可改 Router 规则，无需重建插件。）`)
+  }
+  lines.push(manual.trim())
+  lines.push('')
+  return lines
+}
+
+/**
  * 角色职责段：被派发的子会话才有的「你的角色与职责」。职责由角色模板设定，在系统提示词
  * 里注入——初始指令里不再重复角色名与职责正文。非派发会话（根会话等）没有这一段。
  */
-function renderDuty(duty: RoleDuty | undefined): string[] {
-  if (duty === undefined) return []
+function renderDuty(duty: RoleDuty): string[] {
   const lines = [
     '## 你的角色与职责',
     '你的角色：' + duty.roleName + '。',

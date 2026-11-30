@@ -11,6 +11,10 @@
  * 不再拼在派发初始指令里）。职责解析是异步的（盘上会话绑定 → 分工记录 → 角色模板），
  * text() 是同步回调：命中缓存即渲染，没有就后台解析一次、这一拍宁缺勿错（不渲染）。
  *
+ * 没有职责段的会话（根会话 / Router 会话）拿的是 **Router 手册**：内容来自固定名文件
+ * `<dataDir>/collaboration/prompts/router.md`（用户可改，改完 TTL 内或重启后生效），
+ * 读文件失败就用内存里的内置默认渲染、不改盘（见 collaboration/router-prompt.ts）。
+ *
  * 缺少宿主 agent 面（assembly.agent 缺席）时不臆造会话身份：产出一段诊断说明（列出工具
  * 与协作目录、提示当前会话 ID 不可用），绝不抛（组装路径抛错会炸整轮对话）。
  *
@@ -22,6 +26,7 @@ import Schema from '@deepseek-ai/schemastery'
 import { buildCollaborationContext } from './collaboration/context.ts'
 import type { ActiveTaskCache, ActiveTaskView } from './collaboration/active-tasks.ts'
 import type { RoleDuty } from './collaboration/role-duty.ts'
+import { createRouterPromptService, type RouterPromptService } from './collaboration/router-prompt.ts'
 
 /** 本入口的插件名（诊断显示用）。 */
 export const name = 'router-context'
@@ -80,6 +85,11 @@ interface RouterCollaborationFace {
     get(sessionId: string): RoleDuty | undefined
     refresh(sessionId: string): Promise<RoleDuty | undefined>
   }
+  /**
+   * Router 手册服务（共享单实例）：固定名文件 collaboration/prompts/router.md 的内容
+   * 与 TTL 缓存。缺席时本行按 dataDir 自建一份（读不到就渲染内置默认）。
+   */
+  routerPrompt?: RouterPromptService
 }
 
 /** 从当次组装上下文取真实当前会话 ID（agent.id）；取不到返回 undefined。 */
@@ -105,6 +115,11 @@ export function apply(ctx: ContextHost, config: RouterContextConfig): () => void
     ? config.rolesTtlMs
     : 30_000
   const dataDir = ctx.routerCollaboration.dataDir
+
+  // Router 手册服务：优先用共享单实例（根服务行建的那份，缓存唯一）；缺席时按 dataDir
+  // 自建一份（读不到文件就用内存里的内置默认渲染，不改盘）。
+  const routerPrompt: RouterPromptService =
+    ctx.routerCollaboration.routerPrompt ?? createRouterPromptService({ dataDir })
 
   // 角色清单缓存：text() 是同步回调，不能 await list()——过期即后台刷新（fire-and-forget
   // 就地兜底，绝不留 unhandled rejection），本轮先用缓存值渲染。
@@ -145,6 +160,10 @@ export function apply(ctx: ContextHost, config: RouterContextConfig): () => void
     interpolate: false,
     text: (assembly: unknown) => {
       kickIfStale()
+      // Router 手册：过期就后台刷新一次（fire-and-forget 就地兜底），本轮仍用缓存值渲染。
+      if (routerPrompt.isStale()) {
+        void routerPrompt.refresh().catch(() => {})
+      }
       const sessionId = currentSessionId(assembly)
       if (sessionId === undefined) return diagnosticText(dataDir)
       // 活跃任务视图：同步读缓存；写操作后由 tools/dispatch 行刷新过，通常已是最新。
@@ -169,7 +188,17 @@ export function apply(ctx: ContextHost, config: RouterContextConfig): () => void
       } catch {
         duty = undefined
       }
-      return buildCollaborationContext({ sessionId, dataDir, roles: cache.value, tasks, duty })
+      return buildCollaborationContext({
+        sessionId,
+        dataDir,
+        roles: cache.value,
+        tasks,
+        duty,
+        // Router 手册：只在没有职责段的会话（根会话 / Router 会话）被渲染——
+        // 有职责段的子会话照旧只拿自己的职责段。
+        routerPrompt: routerPrompt.get(),
+        routerPromptPath: routerPrompt.path,
+      })
     },
   })
   return () => {

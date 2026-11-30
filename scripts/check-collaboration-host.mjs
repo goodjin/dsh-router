@@ -10,7 +10,8 @@
  *
  * 与 check-subrows 的差别（brief Phase B）：check-subrows 只证「行能 import + 过包 Config」。
  * 本 wrapper 额外**只读地**断言候选的组合继承契约（不 import 运行时、不驱动 Agent）：
- *   - 恰好一条用户可选预设 dsh-router/Router，persona complete:true，提示词来自 collaborationPrompt；
+ *   - 恰好一条用户可选预设 dsh-router/Router，persona complete:true（prefix 是一句中性兜底身份；
+ *     Router 手册在固定名文件 collaboration/prompts/router.md，由协作上下文行按会话注入）；
  *   - delegation 组只挂 subagent-control；派发统一走 router_dispatch（原生 spawn 工具行已删）；
  *   - 无旧 dsh-router-executor/supervisor/worker 别名、无旧动态服务行。
  * 这些是纯文本/preset 结构断言（Layer3 已用 tests/collaboration/preset.spec.ts 证过运行时组合），

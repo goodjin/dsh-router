@@ -12,8 +12,10 @@
  *  6. exports["."] 指向宿主侧入口 dist/entry.js。
  *
  * Task 2B 起 patch 只有一条静态预设 dsh-router/Router（persona complete 提示词 =
- * collaborationPrompt 单一来源；七条协作工具 + DSH 原生执行/用户提问/项目指令/
- * 默认压缩/子代理控制）。旧 ./prompt-section 与 ./compaction 子路径导出已退役。
+ * personaPrompt 单一来源——2026-11-30 起只剩一句中性兜底身份，Router 手册改为固定名
+ * 文件 collaboration/prompts/router.md，由协作上下文行按会话注入；七条协作工具 +
+ * DSH 原生执行/用户提问/项目指令/默认压缩/子代理控制）。旧 ./prompt-section 与
+ * ./compaction 子路径导出已退役。
  */
 
 import { existsSync, readFileSync } from 'node:fs'
@@ -21,7 +23,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { parse } from 'yaml'
 
-import { collaborationPrompt } from '../src/collaboration/prompt.ts'
+import { personaPrompt } from '../src/collaboration/prompt.ts'
 
 const PKG = JSON.parse(readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8')) as {
   name: string
@@ -189,8 +191,8 @@ function routerPresetPlugins(doc: unknown): unknown[] {
   throw new Error('yml 里找不到 Router 预设 dsh-router')
 }
 
-describe('persona 文本与 collaborationPrompt 单一来源逐字同步', () => {
-  it('Router persona complete:true，prefix 即 collaborationPrompt（生成脚本实际导入）', () => {
+describe('persona 文本与 personaPrompt 单一来源逐字同步', () => {
+  it('Router persona complete:true，prefix 即 personaPrompt（生成脚本实际导入）', () => {
     const doc = parseYml(PATCH_TEXT)
     const plugins = routerPresetPlugins(doc)
     const persona = plugins
@@ -199,16 +201,18 @@ describe('persona 文本与 collaborationPrompt 单一来源逐字同步', () =>
     expect(persona, 'Router 预设必须有 persona 行').toBeTruthy()
     expect(persona?.config?.complete).toBe(true)
     const prefix = persona?.config?.prefix ?? ''
-    expect(prefix.trim()).toBe(collaborationPrompt.trim())
+    expect(prefix.trim()).toBe(personaPrompt.trim())
     // C5 看守：complete 段唯一——不残留 persona 行之外的 complete 来源
     expect(PATCH_TEXT).not.toMatch(/id:\s*router-prompt-section\b/)
+    // Router 手册不再进 persona（persona 只是中性兜底身份）
+    expect(prefix).not.toContain('拷问式对齐')
   })
 
-  it('生成脚本实际导出 collaborationPrompt（Node TS stripping）', () => {
+  it('生成脚本实际导出 personaPrompt（Node TS stripping）', () => {
     // 这一条在 vitest 里直接 import 即证；再断言非空、无宿主插值语法。
-    expect(collaborationPrompt.length).toBeGreaterThan(100)
-    expect(collaborationPrompt).not.toContain('{{')
-    expect(collaborationPrompt).not.toContain('${')
+    expect(personaPrompt.length).toBeGreaterThan(0)
+    expect(personaPrompt).not.toContain('{{')
+    expect(personaPrompt).not.toContain('${')
   })
 })
 

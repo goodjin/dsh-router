@@ -2,7 +2,8 @@
  * 单静态预设 preset_one_entry 测试（计划 Task 2B，Layer 3）。
  *
  * brief 命名断言：preset_one_entry。cordis.patch.yml 只有一条用户可选预设
- * id/name=dsh-router/Router，complete=true，提示词来自 collaborationPrompt 单一来源；
+ * id/name=dsh-router/Router，complete=true，persona 只剩一句中性兜底身份（personaPrompt
+ * 单一来源；Router 手册改为固定名文件，由协作上下文行按会话注入）；
  * 七条 record/template 工具 + DSH 原生执行/用户提问/项目指令/默认压缩/子代理控制；
  * 无旧 executor/supervisor/worker 别名或 perrole 插件；spawn provider spawn、
  * toolName subagent、maxDepth 2。
@@ -13,7 +14,7 @@ import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { parse } from 'yaml'
 
-import { collaborationPrompt } from '../../src/collaboration/prompt.ts'
+import { personaPrompt } from '../../src/collaboration/prompt.ts'
 
 const PATCH_PATH = fileURLToPath(new URL('../../cordis.patch.yml', import.meta.url))
 const PATCH_TEXT = readFileSync(PATCH_PATH, 'utf8')
@@ -63,16 +64,18 @@ describe('preset_one_entry — exactly one user-selectable Router preset', () =>
     expect(presets[0]?.name).toBe('Router')
   })
 
-  it('preset persona is complete:true with prompt from collaborationPrompt single source', () => {
+  it('preset persona is complete:true with the neutral one-line personaPrompt single source', () => {
     const plugins = presetConfigs()[0]?.plugins ?? []
     const persona = plugins
       .map((p) => p as { name?: string; config?: { prefix?: string; complete?: boolean } })
       .find((p) => p.name === '@deepseek-ai/dsh-persona')
     expect(persona, 'Router 预设必须有 persona 行').toBeTruthy()
     expect(persona?.config?.complete).toBe(true)
-    // prefix 即 collaborationPrompt（单一来源；逐字一致，允许末尾换行的块标量归一）
+    // prefix 即 personaPrompt（单一来源；逐字一致，允许末尾换行的块标量归一）
     const prefix = persona?.config?.prefix ?? ''
-    expect(prefix.trim()).toBe(collaborationPrompt.trim())
+    expect(prefix.trim()).toBe(personaPrompt.trim())
+    // Router 手册不在 persona 里（它在固定名文件，由协作上下文行注入）
+    expect(prefix).not.toContain('拷问式对齐')
     // 不得残留第二份 persona/complete 来源（prompt-section 行已退役）
     expect(PATCH_TEXT).not.toMatch(/id:\s*router-prompt-section\b/)
   })

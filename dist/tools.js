@@ -135,12 +135,8 @@ function resolveDispatchSequence(models, random = Math.random) {
 
 //#endregion
 //#region src/collaboration/dispatch.ts
-/** 派发方式：spawn 轻装自足 / fork 带父级已完成轮次 / continue 向既有子会话追加。 */
-const DISPATCH_MODES = [
-	"spawn",
-	"fork",
-	"continue"
-];
+/** 派发方式：spawn 轻装自足新建 / continue 向既有子会话追加（fork 已删除：2026-11-30）。 */
+const DISPATCH_MODES = ["spawn", "continue"];
 /** 宿主 dsh-subagent.startActivation 内部第一行就 spec.signal.throwIfAborted()（非可选，
 *  0.2.1 与 0.2.2 皆然），缺 signal 直接 TypeError。优先用调用方 turn 的 exec.signal；
 *  缺席时兜底插件级 controller（同 agent-kernel D2），保证任何宿主下都传真实 AbortSignal。 */
@@ -168,7 +164,7 @@ function composeDispatchInstruction(input) {
 function buildDispatchTool(deps) {
 	return {
 		name: "router_dispatch",
-		description: "按角色派发子会话（职责由代码注入子会话的系统提示词，不在初始指令里）。传入角色名（须已存在于角色库）、任务内容与派发方式；创建成功自动登记一条分工记录（关联子会话、待处理标签）。归属任务两种给法：给 taskId → 在该任务下派发；省略 taskId → 自动新建一条任务（taskTitle 必填；parentTaskId 可选，新任务作为它的子任务，通常传主任务）。spawn=轻装新建（默认，材料自足）；fork=带父级已完成轮次（子会话能看到你的对话历史，令牌成本更高）；continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述）。子会话用哪个模型由角色自己决定：取该角色模板的候选模型（角色 md 候选围栏），随机挑一个起点排成轮转顺序（从这一位开始逐个试，到头回到开头，第一个真正跑通的就是它），没配候选则按宿主默认；熔断中的模型会被跳过（按提供方+模型逐个记，出错后一段时间内不参与轮转与回退）；全部候选都在熔断中时仍按轮转派出，不堵死任务；派发时不能指定模型（本工具不接受 provider/model）；派发的子会话一律中等推理强度（reasoningEffort: medium，用户要求）。rootSessionId 必须显式传入。",
+		description: "按角色派发子会话（职责由代码注入子会话的系统提示词，不在初始指令里）。传入角色名（须已存在于角色库）、任务内容与派发方式；创建成功自动登记一条分工记录（关联子会话、待处理标签）。归属任务两种给法：给 taskId → 在该任务下派发；省略 taskId → 自动新建一条任务（taskTitle 必填；parentTaskId 可选，新任务作为它的子任务，通常传主任务）。spawn=轻装新建（默认，材料自足，子会话不继承你的对话历史）；continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述）。子会话用哪个模型由角色自己决定：取该角色模板的候选模型（角色 md 候选围栏），随机挑一个起点排成轮转顺序（从这一位开始逐个试，到头回到开头，第一个真正跑通的就是它），没配候选则按宿主默认；熔断中的模型会被跳过（按提供方+模型逐个记，出错后一段时间内不参与轮转与回退）；全部候选都在熔断中时仍按轮转派出，不堵死任务；派发时不能指定模型（本工具不接受 provider/model）；派发的子会话一律中等推理强度（reasoningEffort: medium，用户要求）。rootSessionId 必须显式传入。",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
@@ -188,7 +184,7 @@ function buildDispatchTool(deps) {
 				mode: {
 					type: "string",
 					enum: [...DISPATCH_MODES],
-					description: "spawn/fork 新建子会话；continue 向 expectedChildId 指定的既有子会话追加要求，失败不换模式"
+					description: "spawn 新建子会话；continue 向 expectedChildId 指定的既有子会话追加要求，失败不换模式"
 				},
 				taskId: {
 					type: "string",
@@ -295,7 +291,7 @@ function buildDispatchTool(deps) {
 			const roleName = nonEmpty(a.role, "role").trim();
 			const task = nonEmpty(a.task, "task");
 			const mode = a.mode;
-			if (mode !== "spawn" && mode !== "fork" && mode !== "continue") throw new CollaborationError("INVALID_INPUT", `mode 必须是 ${DISPATCH_MODES.join(" 或 ")}`);
+			if (mode !== "spawn" && mode !== "continue") throw new CollaborationError("INVALID_INPUT", `mode 必须是 ${DISPATCH_MODES.join(" 或 ")}`);
 			if (mode !== "continue" && a.expectedChildId !== void 0) throw new CollaborationError("INVALID_INPUT", "expectedChildId 只能配合 continue 使用，新建不需要");
 			rejectDispatchModelOverride(a);
 			if (deps.subagents === void 0) throw new CollaborationError("IO_ERROR", "subagents 服务不可用：无法创建子会话（检查宿主装载）");
@@ -381,7 +377,7 @@ function buildDispatchTool(deps) {
 				reasoningEffort: CHILD_REASONING_EFFORT
 			};
 			const { childId } = await deps.subagents.startActivation({
-				provider: mode,
+				provider: "spawn",
 				label: `${role.name}·${taskId}`,
 				request,
 				signal,

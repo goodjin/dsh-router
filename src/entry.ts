@@ -23,6 +23,7 @@ import type { CollaborationLlm } from './collaboration/routes.ts'
 import { seedPresetRoles } from './collaboration/roles.ts'
 import { createActiveTaskCache, type ActiveTaskCache } from './collaboration/active-tasks.ts'
 import { createRoleDutyService, type RoleDutyService } from './collaboration/role-duty.ts'
+import { createRouterPromptService, type RouterPromptService } from './collaboration/router-prompt.ts'
 import {
   createModelSwitch,
   type ChildModelRun,
@@ -59,6 +60,11 @@ export interface RouterCollaborationFace {
    * 并按会话注入「你的角色与职责」段（见 role-duty.ts）。
    */
   roleDuties: RoleDutyService
+  /**
+   * Router 手册服务（共享单实例）：固定名文件 collaboration/prompts/router.md 的内容
+   * 与 TTL 缓存，协作上下文行按会话注入（见 router-prompt.ts）。
+   */
+  routerPrompt: RouterPromptService
   /** 本次 apply 的子会话候选游标。不落盘，卸载后不重建。 */
   childModelRuns: Map<string, ChildModelRun>
   /**
@@ -85,6 +91,7 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
   const runtime = createCollaborationRuntime({ dataDir: typeof config.dataDir === 'string' ? config.dataDir : undefined })
   const childModelRuns = new Map<string, ChildModelRun>()
   const modelBreakers: BreakerTable = new Map()
+  const routerPrompt = createRouterPromptService({ dataDir: runtime.dataDir })
   const face: RouterCollaborationFace = {
     records: runtime.records,
     roles: runtime.roles,
@@ -95,6 +102,7 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
       records: runtime.records,
       roles: runtime.roles,
     }),
+    routerPrompt,
     childModelRuns,
     modelBreakers,
   }
@@ -122,6 +130,21 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
     .then(() => seedPresetRoles(runtime.roles))
     .catch((error: unknown) => {
       console.warn('[dsh-router] migrate/seed roles failed:', error instanceof Error ? error.message : String(error))
+    })
+
+  // Router 手册固定名文件（collaboration/prompts/router.md）：缺失才种内置默认，
+  // 已存在（哪怕用户改过）永不覆盖。fire-and-forget 必须就地兜底（宿主把未捕获
+  // rejection 当致命错误）；失败只告警，不挡装载。
+  routerPrompt.seed()
+    .then((result) => {
+      if (result.created) {
+        console.log(`[dsh-router] router prompt file seeded: ${result.path}`)
+      } else if (result.error !== undefined) {
+        console.warn('[dsh-router] router prompt file seed failed:', result.error)
+      }
+    })
+    .catch((error: unknown) => {
+      console.warn('[dsh-router] router prompt file seed failed:', error instanceof Error ? error.message : String(error))
     })
 
   // 监听与 llm/agents 都是机会式的：缺了就跳过自动切换或清单，不挡派发和记录。

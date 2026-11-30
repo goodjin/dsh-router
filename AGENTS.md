@@ -88,13 +88,13 @@ patch 现含：裸包名根服务行（`@goodjin2/dsh-router`）+ 独立工作�
 模块级必需 inject ['webServer','connection','routerCollaboration'] 挂四条协作 HTTP 路由
 （/router/collaboration/{records,record,roles,models}），与工具行共享同一 RecordStore/RoleStore 单实例，
 工作台行捕获宿主 sessionController（可选能力），/router/collaboration/models 取 sessionController.modelCatalog() 的可路由分组（与界面模型选择器同源），failures 不进清单；拿不到目录时 models 路由返回 unavailable:true，绝不退回全量枚举）+ 一条静态「Router」预设行（`dsh-router`/`Router`，
-persona `complete:true`，提示词来自 `collaborationPrompt` 单一来源）+ 九条协作工具行（含派发工具
-`router_dispatch`：职责注入由代码完成（注入被派发子会话的**系统提示词**，初始指令里不再带角色名与职责正文），内部经 subagents 服务选 spawn/fork/continue，自动登记分工记录；**派发的子会话一律中等推理强度
+persona `complete:true`，prefix 只是**一句中性兜底身份**（`personaPrompt` 单一来源）——**Router 手册不在 persona 里**，它是固定名文件 `collaboration/prompts/router.md` 的内容，由协作上下文行按会话注入）+ 九条协作工具行（含派发工具
+`router_dispatch`：职责注入由代码完成（注入被派发子会话的**系统提示词**，初始指令里不再带角色名与职责正文），内部经 subagents 服务选 spawn/continue（**fork 已删除**：只有 spawn 新建与 continue 追加两种），自动登记分工记录；**派发的子会话一律中等推理强度
 （`reasoningEffort: 'medium'`，所有角色、所有候选同一档，用户要求；没配候选时不传 `agentOptions`、不单独补强度）；
 `taskId` 可选，省略即自动建任务；含压缩工具 `router_compact`：只压上次检查点以来的已闭合回合、原位取代成
 任务列表检查点，走 `session.append(surfaceOp:replace)` 公开 API，**不自动压**）+ 协作上下文行（角色清单 + **活跃任务完整描述**注入）+ DSH 原生
 执行/用户提问/项目指令/默认压缩/子代理控制（仅 `tool-subagent-control`；原生 spawn 工具行已删，
-防绕过职责注入；spawn/fork 后端由 base 全局提供）。
+防绕过职责注入；spawn 后端由 base 全局提供）。
 **压缩不走宿主摘要器**：宿主 `compactNow` 是累积的（每次从 surface 头重选、合并 PRIOR checkpoint），摘要器
 指令写死无注入口——做不出「只压上次以来」「任务列表」。`router_compact` 自己选范围、从记录生成检查点、
 按压缩事务协议写 `compaction/start → user/message(replace) → compaction/end`；它 import
@@ -110,6 +110,24 @@ Router 预设为静态行（id `dsh-router`），不再运行时动态注册；�
 在启动时一次性迁成 ID 命名**（按名称派生确定性 ID、先写新文件并校验正文逐字保留再删旧文件、迁移残留直接清掉、
 迁移前把整个 roles 目录备份到 `collaboration/roles.bak-<时间戳>/` 只备一次）。预置角色种入按**名称**找已有角色
 （不论 ID），「用户是否改过」只比较职责正文（忽略围栏）。改行先跑核查再提交。
+
+## Router 提示词在固定名文件里（2026-11-30 起）
+
+Router 的行事规则**不在预设 persona 里**（persona 是预设级的，根会话与子会话都会收到同一句），
+而是独立成**角色库之外的固定名文件**：`<DSH_HOME>/router/collaboration/prompts/router.md`
+（`dataDir` 缺省 `DSH_HOME/router`）。内置默认文本是 `src/collaboration/prompt.ts` 的
+`routerPrompt`（唯一内置来源）；`personaPrompt` 只剩一句中性兜底身份。
+
+三条纪律（与预置角色种入同款精神）：
+
+1. **缺失才种**：插件启动时（`entry.ts`）文件不存在 → 写入内置默认；
+2. **已存在永不覆盖**：文件在（哪怕用户改过）→ 一个字都不动；
+3. **渲染期读失败不改盘**：读不到 → 用内存里的内置默认渲染。
+
+协作上下文行按会话注入：**没有职责段的会话（根会话 / Router 会话）拿 Router 手册**，
+**有职责段的会话（被派发的子会话）照旧只拿自己的「你的角色与职责」段**、不拿手册
+（worker 侧不新增任何底线守则）。读取带 10 秒 TTL 缓存（过期后台刷新、渲染用上一份），
+所以用户改完 `router.md` **不用重建插件**，TTL 内或重启后即生效。
 
 ## 工作方式
 

@@ -322,3 +322,80 @@ describe('context row apply — 活跃任务视图缓存接线', () => {
     dispose()
   })
 })
+
+describe('buildCollaborationContext — 按会话注入角色段（Router 手册 / 职责段二选一）', () => {
+  it('无职责段的会话（根会话）：注入 Router 手册与文件路径', () => {
+    const out = buildCollaborationContext({
+      sessionId: 'sid', dataDir: '/data/plugin',
+      routerPrompt: '手册正文：你是 Router 主会话。',
+      routerPromptPath: '/data/plugin/collaboration/prompts/router.md',
+    })
+    expect(out).toContain('## Router 手册')
+    expect(out).toContain('Router 主会话')
+    expect(out).toContain('手册正文：你是 Router 主会话。')
+    expect(out).toContain('/data/plugin/collaboration/prompts/router.md')
+  })
+
+  it('有职责段的会话（子会话）：只注入职责段，不注入 Router 手册', () => {
+    const out = buildCollaborationContext({
+      sessionId: 'child', dataDir: '/data/plugin',
+      duty: { roleName: '执行者', description: '按分工完成改动并自检。' },
+      routerPrompt: '手册正文：你是 Router 主会话。',
+      routerPromptPath: '/data/plugin/collaboration/prompts/router.md',
+    })
+    expect(out).toContain('## 你的角色与职责')
+    expect(out).toContain('你的角色：执行者。')
+    expect(out).toContain('按分工完成改动并自检。')
+    // 手册一个字都不许进子会话
+    expect(out).not.toContain('手册正文')
+    expect(out).not.toContain('你是 Router 主会话')
+    expect(out).not.toContain('router.md')
+  })
+
+  it('既无职责段也无手册：宁缺勿错，不渲染空角色段', () => {
+    const out = buildCollaborationContext({ sessionId: 'sid', dataDir: '/data/plugin' })
+    expect(out).not.toContain('## 你的角色与职责')
+    expect(out).toContain('当前会话 ID：sid')
+  })
+
+  it('手册文本为空：视同没有手册，不渲染空段', () => {
+    const out = buildCollaborationContext({ sessionId: 'sid', dataDir: '/data/plugin', routerPrompt: '   ' })
+    expect(out).not.toContain('## 你的角色与职责')
+  })
+})
+
+describe('context row apply — 根会话拿 Router 手册、子会话只拿职责段', () => {
+  interface CapturedEntry { name: string; order: number; text(assembly?: unknown): string }
+
+  function registerRow(face: Record<string, unknown>): CapturedEntry {
+    let captured: CapturedEntry | undefined
+    contextApply(
+      { systemPrompt: { context: (e: CapturedEntry) => { captured = e } }, routerCollaboration: face as never },
+      { order: 100 } as never,
+    )
+    return captured!
+  }
+
+  it('根会话（无职责段）：上下文段里带 Router 手册', () => {
+    const entry = registerRow({ dataDir: '/tmp/router-manual-root', roles: { list: async () => [] } })
+    const text = entry.text({ agent: { id: 'root-session' } })
+    expect(text).toContain('## Router 手册')
+    expect(text).toContain('Router 主会话')
+    expect(text).toContain('collaboration/prompts/router.md')
+  })
+
+  it('子会话（有职责段）：上下文段里只有自己的职责，没有 Router 手册', () => {
+    const entry = registerRow({
+      dataDir: '/tmp/router-manual-child',
+      roles: { list: async () => [] },
+      roleDuties: {
+        get: () => ({ roleName: '调研员', description: '只读调查并给证据位置。' }),
+        refresh: async () => ({ roleName: '调研员', description: '只读调查并给证据位置。' }),
+      },
+    })
+    const text = entry.text({ agent: { id: 'child-session' } })
+    expect(text).toContain('你的角色：调研员。')
+    expect(text).toContain('只读调查并给证据位置。')
+    expect(text).not.toContain('你是 Router 主会话')
+  })
+})

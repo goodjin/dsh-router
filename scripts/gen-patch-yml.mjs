@@ -1,12 +1,15 @@
 #!/usr/bin/env node
 // 生成 cordis.patch.yml（轻量协作版，计划 Task 2B）。
 //
-// 单一静态预设 dsh-router/Router：persona 的 complete 提示词来自 collaborationPrompt
-// 的**实际导出**（Node TS stripping 直接 import src/collaboration/prompt.ts，纯静态字符串，
-// 无类型/无副作用），不再正则解析旧 unifiedPrompt。其余为小型固定定义：八条协作工具行
+// 单一静态预设 dsh-router/Router：persona 的 prefix 只是一句中性兜底身份（来自
+// personaPrompt 的**实际导出**，Node TS stripping 直接 import src/collaboration/prompt.ts，
+// 纯静态字符串，无类型/无副作用），complete:true 保留以压制宿主默认人设。
+// **Router 手册不再进 persona**：它是固定名文件 collaboration/prompts/router.md 的内容，
+// 由协作上下文行按会话注入（无职责段的会话拿手册，有职责段的子会话只拿职责段）。
+// 其余为小型固定定义：八条协作工具行
 // （@goodjin2/dsh-router/tools，含派发工具 router_dispatch）+ DSH 原生执行/用户提问/
 // 项目指令/默认压缩/子代理控制。delegation 组只挂 tool-subagent-control（控制与发现）；
-// 派发统一走 router_dispatch（经 subagents 服务内部选 spawn/fork），不挂原生 spawn
+// 派发统一走 router_dispatch（经 subagents 服务内部选 spawn），不挂原生 spawn
 // 工具——防绕过职责注入。
 //
 // 改过任何行之后必须跑双核查（两个宿主都要绿）：
@@ -18,17 +21,17 @@ import { fileURLToPath } from 'node:url'
 
 const root = new URL('..', import.meta.url)
 
-// 实际导出的协作提示词（单一来源；Node 24 原生 TS stripping）。
-const { collaborationPrompt } = await import(new URL('src/collaboration/prompt.ts', root))
-if (typeof collaborationPrompt !== 'string' || collaborationPrompt.length === 0) {
-  throw new Error('collaborationPrompt 未从 src/collaboration/prompt.ts 导出')
+// 实际导出的 persona 兜底人设（单一来源；Node 24 原生 TS stripping）。
+const { personaPrompt } = await import(new URL('src/collaboration/prompt.ts', root))
+if (typeof personaPrompt !== 'string' || personaPrompt.length === 0) {
+  throw new Error('personaPrompt 未从 src/collaboration/prompt.ts 导出')
 }
-if (collaborationPrompt.includes('{{') || collaborationPrompt.includes('${')) {
-  throw new Error('collaborationPrompt 不得含宿主插值语法（{{ 或 ${）')
+if (personaPrompt.includes('{{') || personaPrompt.includes('${')) {
+  throw new Error('personaPrompt 不得含宿主插值语法（{{ 或 ${）')
 }
 
 // persona prefix 以 |- 块标量承载：按 16 空格缩进；|- 自带末尾换行语义，剥掉源串末尾换行。
-const normalized = collaborationPrompt.endsWith('\n') ? collaborationPrompt.slice(0, -1) : collaborationPrompt
+const normalized = personaPrompt.endsWith('\n') ? personaPrompt.slice(0, -1) : personaPrompt
 const indented = normalized.split('\n').map((line) => (line === '' ? '' : ' '.repeat(16) + line)).join('\n')
 const personaBlock = indented
 
@@ -43,7 +46,8 @@ const yml = `# @goodjin2/dsh-router 的挂载配置（轻量协作版，计划 T
 #     （/router/collaboration/{records,record,roles,models}），与工具行共享同一
 #     RecordStore/RoleStore 单实例。必需依赖缺失即 PENDING/失败，可见而非静默。
 #   - 一条静态预设行 dsh-router/Router（@deepseek-ai/dsh-agent-preset）：
-#     · persona complete:true，prefix 即 collaborationPrompt 单一来源（生成脚本实际导入）；
+#     · persona complete:true，prefix 只是中性兜底身份（personaPrompt 单一来源，生成脚本实际导入）；
+#       Router 手册在固定名文件 collaboration/prompts/router.md，由协作上下文行按会话注入；
 #     · tools 行 @goodjin2/dsh-router/tools 注册八条协作工具（含 router_dispatch；无 role 配置/角色闸）；
 #     · agent-instructions 项目指令、time-context 报时上下文、tool-schedule 定时任务四件套、
 #       tool-bash/fs/fs-search/web/todo/jobs 原生执行、
@@ -122,9 +126,9 @@ ${personaBlock}
           # 用户提问（宿主原生浮窗）。
           - id: ask-user
             name: '@deepseek-ai/dsh-tool-ask-user'
-          # 子代理（宿主原生服务由 base 全局提供：subagents + spawn/fork 后端）。
+          # 子代理（宿主原生服务由 base 全局提供：subagents + spawn 后端）。
           # 控制与发现挂原生工具；派发走 router_dispatch（代码注入职责、内部选
-          # spawn/fork），不再挂原生 spawn 工具——防绕过职责注入。
+          # spawn），不再挂原生 spawn 工具——防绕过职责注入。
           # 2026-11-18 删 tool-subagent-list-agents 子路径行：桌面 0.2.2-rc.1 已把
           # list_agents 并进主包、./list-agents 导出被删，单挂此行会让预设整树回滚。
           # 2026-11-18 删 tool-subagent（provider spawn）行：派发统一走 router_dispatch。

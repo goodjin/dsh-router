@@ -2,7 +2,7 @@
  * 预设树工具行入口（`@goodjin2/dsh-router/tools`，派发工具版）。
  *
  * inject ['tools', 'routerCollaboration', 'subagents']：从根实例取记录/模板存储单实例，
- * 另注入宿主子代理服务（base 全局提供）——router_dispatch 经它创建 spawn/fork 子会话。
+ * 另注入宿主子代理服务（base 全局提供）——router_dispatch 经它创建 spawn 子会话。
  * 注册恰好八条工具定义（buildCollaborationTools）。只 register 不 provide：工具行是
  * 纯副作用。无角色配置/角色闸；存储与服务为字段校验与执行的最终权威，失败原样
  * 成为 tool error。

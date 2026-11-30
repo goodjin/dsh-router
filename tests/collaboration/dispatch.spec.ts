@@ -4,7 +4,7 @@
  * brief 命名断言：
  *  - dispatch_composes_duty：初始指令 = 职责说明 + 任务 + 根会话 + 报告链要点，
  *    代码拼装、不依赖模型自觉。
- *  - dispatch_spawns_and_records：spawn/fork 经 subagents.startActivation（provider、
+ *  - dispatch_spawns_and_records：spawn 经 subagents.startActivation（provider、
  *    prompt、parent、maxDepth 2、delivery parent），成功后自动登记分工记录
  *    （关联 childId 会话、待处理标签、正文 = 拼装指令）。
  *  - dispatch_failure_edges：角色不存在/无调用方/无子代理服务 → 拒绝且不创建子会话；
@@ -134,14 +134,16 @@ describe('dispatch_spawns_and_records — 创建子会话并登记分工记录',
     expect(result.record.recordId).toBe(record.id)
   })
 
-  it('fork：provider 传 fork（带父级上下文的派发方式）', async () => {
+  it('fork 已删除：mode=fork 直接被拒，不创建子会话、不落记录', async () => {
     const { records, roles } = await makeDeps()
     await roles.save({ name: '调研员', description: '只调研不改动。' })
     const taskId = await makeTask(records)
     const sub = fakeSubagents()
     const tool = buildDispatchTool({ records, roles, subagents: sub.face })
-    await run(tool, { ...BASE_ARGS, taskId, role: '调研员', mode: 'fork' })
-    expect(sub.started()!.provider).toBe('fork')
+    await expect(run(tool, { ...BASE_ARGS, taskId, role: '调研员', mode: 'fork' }))
+      .rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    expect(sub.started()).toBeUndefined()
+    expect(await records.list('root-1', { taskId, kind: 'assignment' })).toEqual([])
   })
 })
 
@@ -307,7 +309,7 @@ it('两级模型 continue：按 expectedChildId 找归属任务，追加要求�
   await run(tool,{...BASE_ARGS, taskId, taskTitle: undefined})
   const follow = {...BASE_ARGS, taskId, mode:'continue', expectedChildId:'original', task:'新增导出：验收 CSV 文件'}
   // 新建模式不许带 expectedChildId；continue 缺 expectedChildId 拒绝
-  for (const mode of ['spawn','fork']) await expect(run(tool,{...follow, mode})).rejects.toThrow(/expectedChildId/)
+  for (const mode of ['spawn']) await expect(run(tool,{...follow, mode})).rejects.toThrow(/expectedChildId/)
   await expect(run(tool,{...follow, expectedChildId: undefined})).rejects.toThrow(/expectedChildId/)
   // 未登记的子会话 → 拒绝，不投递
   await expect(run(tool,{...follow, expectedChildId:'ghost'})).rejects.toThrow(/没有登记子会话/)

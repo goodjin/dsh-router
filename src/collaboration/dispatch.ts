@@ -1,7 +1,7 @@
 /**
  * 派发工具 router_dispatch（两级模型，2026-11-24 起：Router 主会话直接担任主管）。
  *
- * 模型传：角色名、任务内容、派发方式（spawn 轻装 / fork 带父级上下文 / continue 追加）、
+ * 模型传：角色名、任务内容、派发方式（spawn 轻装新建 / continue 向既有子会话追加）、
  * 归属任务（可选）。职责注入由代码完成——读角色 md，把**职责注入子会话的系统提示词**
  * （上下文行按会话贡献，见 role-duty.ts；初始指令里不再带角色名与职责正文）、经宿主
  * subagents 服务创建子会话（完成通知 delivery:'parent' 由服务包办）、再自动登记一条分工
@@ -84,8 +84,8 @@ interface DispatchExec {
   signal?: AbortSignal
 }
 
-/** 派发方式：spawn 轻装自足 / fork 带父级已完成轮次 / continue 向既有子会话追加。 */
-const DISPATCH_MODES = ['spawn', 'fork', 'continue'] as const
+/** 派发方式：spawn 轻装自足新建 / continue 向既有子会话追加（fork 已删除：2026-11-30）。 */
+const DISPATCH_MODES = ['spawn', 'continue'] as const
 
 /** 宿主 dsh-subagent.startActivation 内部第一行就 spec.signal.throwIfAborted()（非可选，
  *  0.2.1 与 0.2.2 皆然），缺 signal 直接 TypeError。优先用调用方 turn 的 exec.signal；
@@ -126,7 +126,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       '创建成功自动登记一条分工记录（关联子会话、待处理标签）。' +
       '归属任务两种给法：给 taskId → 在该任务下派发；省略 taskId → 自动新建一条任务（taskTitle 必填；' +
       'parentTaskId 可选，新任务作为它的子任务，通常传主任务）。' +
-      'spawn=轻装新建（默认，材料自足）；fork=带父级已完成轮次（子会话能看到你的对话历史，令牌成本更高）；' +
+      'spawn=轻装新建（默认，材料自足，子会话不继承你的对话历史）；' +
       'continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述）。' +
       '子会话用哪个模型由角色自己决定：取该角色模板的候选模型（角色 md 候选围栏），随机挑一个起点排成轮转顺序' +
       '（从这一位开始逐个试，到头回到开头，第一个真正跑通的就是它），没配候选则按宿主默认；' +
@@ -144,7 +144,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         mode: {
           type: 'string',
           enum: [...DISPATCH_MODES],
-          description: 'spawn/fork 新建子会话；continue 向 expectedChildId 指定的既有子会话追加要求，失败不换模式',
+          description: 'spawn 新建子会话；continue 向 expectedChildId 指定的既有子会话追加要求，失败不换模式',
         },
         taskId: { type: 'string', description: '归属任务的记录 ID（给了就在该任务下派发；省略则自动新建任务）' },
         taskTitle: { type: 'string', description: '省略 taskId 时必填：自动新建的任务标题' },
@@ -211,7 +211,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       const roleName = nonEmpty(a.role, 'role').trim()
       const task = nonEmpty(a.task, 'task')
       const mode = a.mode
-      if (mode !== 'spawn' && mode !== 'fork' && mode !== 'continue') {
+      if (mode !== 'spawn' && mode !== 'continue') {
         throw new CollaborationError('INVALID_INPUT', `mode 必须是 ${DISPATCH_MODES.join(' 或 ')}`)
       }
       if (mode !== 'continue' && a.expectedChildId !== undefined) {
@@ -273,7 +273,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         }
       }
 
-      // ── spawn / fork：新建子会话 ────────────────────────────────────────────
+      // ── spawn：新建子会话 ───────────────────────────────────────────────────
       // 先读角色（无副作用）：角色不存在就什么都不写，不会留下自动建的孤儿任务。
       const role = await deps.roles.read(roleName)
       // 候选序列：去重（先出现者保留）后按随机起点旋转。起点随机，往后走自然形成环绕。
@@ -321,7 +321,8 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         }
       }
       const { childId } = await deps.subagents.startActivation({
-        provider: mode,
+        // 只有 spawn 一种新建方式（fork 已删除）：provider 固定传 spawn。
+        provider: 'spawn',
         label: `${role.name}·${taskId}`,
         request,
         signal,

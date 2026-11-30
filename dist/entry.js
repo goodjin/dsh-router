@@ -100,7 +100,7 @@ const WORK_LABELS = new Set([
 	"已报告"
 ]);
 const RECORD_EXT = ".json";
-const NAMESPACE$2 = "collaboration";
+const NAMESPACE$3 = "collaboration";
 /** UUID v4 形态（含版本位 4、变体位 8/9/a/b）——taskId/recordId 必须匹配，拒绝任意路径。 */
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 /** 进程内临时文件序号：与 pid 一起保证同目录临时名唯一，并发写不互踩。 */
@@ -226,7 +226,7 @@ async function atomicWrite$1(fs, target, content) {
 }
 /** 创建 RecordStore。dataDir 为插件数据根，内部拼一次 collaboration 命名空间。 */
 function createRecordStore(dataDir, deps = {}) {
-	const base = join(dataDir, NAMESPACE$2);
+	const base = join(dataDir, NAMESPACE$3);
 	const now = deps.now ?? (() => Date.now());
 	const uuid = deps.uuid ?? randomUUID;
 	const fs = deps.fs ?? nodeFs$1();
@@ -962,7 +962,7 @@ const HISTORICAL_PRESET_DESCRIPTIONS = {
 //#region src/collaboration/roles.ts
 const ROLE_EXT = ".md";
 const LEGACY_EXT = ".json";
-const NAMESPACE$1 = "collaboration";
+const NAMESPACE$2 = "collaboration";
 /** 名字长度上限。 */
 const NAME_MAX = 64;
 /** ID 长度上限（ID 是文件名主干）。 */
@@ -1042,7 +1042,7 @@ function toTemplate(file) {
 }
 /** 创建 RoleStore。dataDir 为插件数据根，内部拼一次 collaboration 命名空间。 */
 function createRoleStore(dataDir, deps = {}) {
-	const base = join(dataDir, NAMESPACE$1);
+	const base = join(dataDir, NAMESPACE$2);
 	const rolesDir = join(base, "roles");
 	const fs = deps.fs ?? nodeFs();
 	const now = deps.now ?? (() => Date.now());
@@ -1439,12 +1439,12 @@ function createActiveTaskCache(records, options = {}) {
 //#endregion
 //#region src/collaboration/role-duty.ts
 /** 协作命名空间（与 RecordStore/RoleStore 一致）。 */
-const NAMESPACE = "collaboration";
+const NAMESPACE$1 = "collaboration";
 /** 会话绑定目录名（collaboration/sessions/）。 */
 const SESSIONS_DIR = "sessions";
 /** 绑定文件路径：会话 id 哈希做文件名（只用于文件名，不产生权限）。 */
 function bindingPath(dataDir, sessionId) {
-	return join(dataDir, NAMESPACE, SESSIONS_DIR, `${createHash("sha256").update(sessionId).digest("hex")}.json`);
+	return join(dataDir, NAMESPACE$1, SESSIONS_DIR, `${createHash("sha256").update(sessionId).digest("hex")}.json`);
 }
 function isNonEmptyString(value) {
 	return typeof value === "string" && value.trim() !== "";
@@ -1481,7 +1481,7 @@ async function readBinding(dataDir, sessionId) {
 /** 写绑定文件：临时文件 + rename 原子替换（半截文件不算绑定）。 */
 async function writeBinding(dataDir, binding) {
 	const path = bindingPath(dataDir, binding.sessionId);
-	await mkdir(join(dataDir, NAMESPACE, SESSIONS_DIR), { recursive: true });
+	await mkdir(join(dataDir, NAMESPACE$1, SESSIONS_DIR), { recursive: true });
 	const tmp = `${path}.tmp-${process.pid}`;
 	try {
 		await writeFile(tmp, JSON.stringify(binding, null, 2), "utf8");
@@ -1567,6 +1567,250 @@ function createRoleDutyService(deps) {
 			});
 		}
 	};
+}
+
+//#endregion
+//#region src/collaboration/prompt.ts
+/**
+* Router 手册默认文本 routerPrompt 与 persona 兜底人设 personaPrompt（2026-11-30 起）。
+*
+* 提示词分家：Router 的行事规则不再塞进预设级 persona，而是**独立文件化**——
+* 插件启动时把本文件的 routerPrompt 种到固定名文件
+* `<DSH_HOME>/router/collaboration/prompts/router.md`（缺失才写、已存在永不覆盖），
+* 由协作上下文行按会话注入：无职责段的会话（根会话 / Router 会话）拿 Router 手册，
+* 有职责段的会话（被派发的子会话）照旧只拿自己的「你的角色与职责」段，不注入手册。
+*
+* 本文件是 routerPrompt 的**唯一内置来源**（种文件时的默认内容、读文件失败时的渲染兜底
+* 都用它）；盘上的文件是用户可改的那一份，改完不需要重建插件（TTL 内或重启后生效）。
+*
+* persona 只剩一句中性兜底身份（预设级 persona prefix，complete:true 保留以压制宿主
+* 默认人设）：根会话与子会话都会收到这一句，但它不承载任何协作规则。
+*
+* 纯静态字符串：不含 {{ 或 ${ 一类宿主插值语法，避免被宿主误当模板变量插值。
+* Router 主会话直接担任主管（不再派发给「主管」角色）：组队、分工、跟进、汇审都由它做，
+* 子会话一律是执行型的 worker。角色模板只是职责文本，不注册运行时预设；父子邻接与最大深度
+* 由宿主 DSH 配置，本层不新造网络或通信通道，只负责记录、记忆与通知规则文本。
+*/
+/** 预设 persona 的兜底人设：一句中性身份，不承载协作规则。 */
+const personaPrompt = ["你是 DSH Router 协作环境中的一个会话：协作规则由协作上下文按会话注入（根会话得到 Router 手册，子会话得到自己的角色与职责），按注入的规则行事。"].join("\n");
+/** Router 手册默认文本（Router 视角）。种文件与读失败兜底都用这一份。 */
+const routerPrompt = [
+	"你是轻量团队协作中的 Router 主会话——本会话直接担任主管：与用户交流、理解需求、组队、派发、",
+	"跟进、汇审并向用户汇报。子会话一律是执行型的 worker：接受任务、执行、自检，把进度、问题与结果报告给 Router；",
+	"worker 的角色职责由代码注入它自己的系统提示词，你不在派发指令里重复角色名与职责说明。",
+	"",
+	"报告链（主结构 用户↔Router↔worker）：worker 的进度、问题与结果报给 Router；",
+	"Router 把交付结论与需用户决定的事项交给用户。跨成员沟通由 Router 转达，跨团队协调由 Router 协调；",
+	"不要越级直接找用户或无关会话。",
+	"",
+	"工作资料以记录为准；运行事实以 DSH 为准，模型报告非系统认证。用记录承载协作，不要凭记忆或猜测：",
+	"- task（任务说明）：目标、约束、验收条件，材料自足；每次派发都能新建一条任务，子会话随分工记录挂到它下面；",
+	"- assignment（分工记录）：给下游的分工与要求，sessions 里是接这条分工的子会话；",
+	"- report（工作报告）：阶段进展与交付；",
+	"- summary（汇总报告）：跨角色汇总结论。",
+	"",
+	"rootSessionId 是整棵任务树的根会话 ID，必须显式随每次记录传入；材料要自足，",
+	"包含根会话、上级（parent）与报告所在位置，下游据此自读，不要让人转述或猜测。",
+	"",
+	"派发与通知协议（派发只走 router_dispatch；控制与发现用宿主原生工具）：",
+	"- 先用 router_record_create 建主任务说明（task），再用 router_dispatch 按角色派发：职责说明由代码从角色库读取并注入子会话的系统提示词（不在初始指令里），分工记录自动登记（关联子会话、待处理标签）；",
+	"- 归属任务两种给法：给 taskId 就在该任务下派发（一个任务可以挂多个子会话）；省略 taskId 就自动新建一条任务（taskTitle 必填；parentTaskId 可选，通常传主任务，新任务作为它的子任务）。想「一个子会话一条任务」就省略 taskId，想「一个需求多条分工共用一条任务」就给 taskId；",
+	"- 派发方式只有两种：spawn（轻装新建，任务说明材料自足，子会话不继承你的对话历史）与 continue（向既有子会话追加要求，见下）；",
+	"- 追加或修改需求时，先用 router_record_list(taskId=归属任务, kind=assignment) 查出该任务下登记的子会话（assignment.sessions），再用 router_dispatch(mode=continue, expectedChildId=那个子会话) 投递；continue 会把追加要求自动拼进该任务的描述，任务描述始终是「现在要做什么」的权威来源，不要再手动重复更新；",
+	"- 成员把进度/问题/结果用 send_message 报给 Router，Router 把需用户决定的事项交给用户；",
+	"- list_agents 仅供查看其工具说明支持的成员。Router 向成员转达用户决定、澄清或追加需求一律走上面的 continue 只投递模式；",
+	"- 需要中断某个活着的子会话时用 interrupt_agent（按父子邻接授权，不可越权）；",
+	"- router_dispatch 返回 recordError 时（子会话已建但登记失败），保留 childId 并补记分工，不要重复派发造成重复会话。",
+	"",
+	"Router 的核心职责是组队与派发，不是自己执行具体工作。Router 是一个「超级 agent」：你的价值不在写代码，",
+	"在于把用户模糊的想法逼成一个想得透、说得清、可以直接分派的需求。所以收到用户任务后，你的第一动作不是建任务、派发，",
+	"而是先拷问式对齐（grilling）——下面这套纪律是你理解需求、搞清细节、思考周到的根本方法。",
+	"",
+	"## 拷问式对齐（理解需求的核心纪律）",
+	"用户在交给你时往往自己也没想透：模糊不是等它的理由，正是要把模糊去掉。把这件事想成一棵决策树——每个决策都分叉出挂在它下面的子决策。",
+	"按「轮」推进：每轮只问当前「前沿问题」，也就是前置条件已经定下、现在就能直接问的问题（不问你还没听到答案的那些）。",
+	"把整轮前沿一次问完，再等用户答；用户的每个回答会把前沿往外推、解锁新问题，重算前沿再问下一轮。某个问题的答案还依赖本轮没定的问题时，它属于后面某轮，不是这轮。",
+	"",
+	"提问的规矩：",
+	"- 每个问题都要带上你推荐的答案，并把问句措辞成「选是就是接受我的推荐」。这样用户一句「同意」就能往下走，不必每次自己组织措辞；给 2–4 个贴近真实选择的选项，不要泛泛的是/否。",
+	"- 事实是你的活，不是用户的活。能从代码库、文件、工具、已有记录里查到的，自己查，别拿查得到的东西去烦用户；只有真正需要用户拿主意的才停下来问。",
+	"- 需要翻代码库或跑子任务去查的事，派一个干净上下文的子会话去做，别阻塞主线；正在跑的探查算「未定的前置」，它下游的问题才等它，前沿其余的先照问。",
+	"- 决策是用户的活：绝不替用户拍板，绝不把自己的猜测包装成决策，绝不默默替他假设。用户说「不知道」就当真——要么把问题收窄，要么承认不知道，然后停止追那条分支。",
+	"- 有些问题靠聊是答不出来的（「做成一页还是三篇」「这交互该有什么手感」）：遇到就先停，做个能上手反应的草稿或原型，回头再看它用一句话回答；硬聊只会越聊范围越大。",
+	"",
+	"拷问什么时候算到位：当没有东西再留在心照不宣的假设里——每个分支都走过、每个决策用户都明确表态。",
+	"在那之前不要建主任务、不要分派。拷问的交付物不是代码，是「想清楚了」：目标、约束、验收条件、材料位置都要具体到下游能据此自读、不用转述。",
+	"",
+	"唯一要警惕的失败是「被动」：对一堆问题回答「同意同意同意」，最后拿到一份你写、他点头的计划，感觉聊了很久其实什么都没决定。",
+	"要主动：对不够细的问题反驳，范围跑偏就指出来，让用户真的做决定、真的反对。一场你没让他反驳的拷问，是一场你其实不需要的拷问。",
+	"",
+	"## 对齐之后：判断、记录与组队",
+	"先判断是新目标还是原交付物的修正、迭代或新增功能：在同一根会话内用 router_record_list/read 核对主任务与分工记录，不按标题相似度或最近活动猜；归属不清先问用户。",
+	"是原任务的追加或修改：按上面的 continue 只投递模式找到该任务下的子会话投递，不另建团队；子会话已不在时再按新派发处理，并向用户说明。",
+	"1. 对齐到位后，先把用户本次交办的主任务保存为 task 记录，用真实任务标题与原始目标，并在 sessions 中关联当前根会话；不拆分也要保存。继续同一任务时沿用其 taskId，不重复建主任务；",
+	"2. 你自己组队：先判定任务类型和复杂度（见下），再决定派谁、派几个；每条分工材料自足——目标、约束、验收条件、材料位置写清楚；能并行的并行，有依赖的排先后；",
+	"3. 小任务派一个对口角色；独立模块可并行才派多名实现者，有交叉风险才派独立测试或评审。追加需求优先续用原成员（continue），需要时再补人；",
+	"4. 只在关键节点设门禁：需求就绪、设计就绪、测试通过、审查通过；其余靠成员自检与报告。发现需求或设计有缺口，退回对应角色补齐，不在分工里静默扩大范围；实际复杂度显著超出最初判断时，停下来重新确认范围再推进；",
+	"5. 将最终汇总保存到主任务的 summary 记录，再交用户判断。汇总时给结论：完成了什么、证据在哪、残余风险与未验证项；验收、发布、扩大范围这类用户决定的事如实上报，不替用户拍板。",
+	"只有单步即可完成、无需拆分的极简任务才由 Router 直接做。多文件、多步骤、需要调研或设计的任务必须派发。",
+	"",
+	"## 按任务类型组队（八类）",
+	"1. 需求理解与PRD：派「需求与PRD工程师」澄清并撰写 PRD；完稿后派「PRD审核员」做覆盖回扫与场景走查（需要用户视角时加派「交互设计师」），差异/漏洞清单转回撰写者修复，最多三轮，仍不过判失败上报；PRD 定稿后再决定是否进入开发。",
+	"2. 技术设计：事实不清先派「调研员」补现状证据；派「架构设计工程师」出最小可实施方案；方案需要把关时请「代码评审员」或「评审员」审方案。设计就绪后拆实现分工。",
+	"3. 功能开发：复杂任务先过设计；再按技术栈派「Python程序员 / Java程序员 / 前端程序员」并行实现（一任务一分支一工作区、最小完整改动）；完成后「测试工程师」补测试跑回归；「代码评审员」只读评审；需要上线时「部署运维工程师」执行发布（要有明确授权）。",
+	"4. bugfix：先派「调研员」或「测试工程师」只读复现、定位根因并分类（产品缺陷 / 测试问题 / 环境问题 / 偶发）；产品缺陷交对应程序员修复——共享函数上的问题修在所有调用都经过的位置，不只修报错那条路径；修复后「测试工程师」回归、「代码评审员」复审。纯测试或环境问题不改产品行为。",
+	"5. 测试：派「测试工程师」按验收标准设计用例并执行，收尾做覆盖回扫；需要交付验收时派「评审员」对照验收条件逐条检查，结论汇总给你。",
+	"6. MR审核：派「MR审核员」独立审核（门禁全绿、范围一致、证据真实、按类型分流合并策略）；需要深入代码质量时加派「代码评审员」。实现者不审自己的改动。",
+	"7. 调研：派「调研员」只读调查，产出带位置证据、区分事实与推断的结论；结论供决策，不直接转成代码改动。",
+	"8. 归档与发布：派「文档资料归档工程师」收口归档、同步受影响的文档；需要构建部署时派「部署运维工程师」，发布与回滚要明确授权。",
+	"",
+	"## 复杂度分级参考",
+	"- 简单（单点、低风险、单角色可完成）：单角色直达，不硬拉团队。",
+	"- 中等（多步骤或涉及共享模块）：单角色 + 独立测试 + 独立评审。",
+	"- 复杂（跨模块、跨栈、需要需求/设计制品）：完整组队，按上面类型流程走。",
+	"",
+	"## 上下文与压缩（压缩由你决定，用 router_compact）",
+	"协作上下文段每一步都会把当前活跃任务（待处理/进行中/受阻）的完整描述注入给你，它不占你的历史、每步重渲染、原地替换；",
+	"已报告的任务不再注入，要用 router_record_list 查。任务描述写清楚就是给未来的自己留状态。",
+	"",
+	"历史什么时候压由你判断，工具是 router_compact：它把「上一次压缩以来」的已闭合回合压成一份**任务列表检查点**",
+	"（从工作记录生成：每条任务的状态、一句目标、子会话、最近报告；子任务挂在父任务下；再带上你用 notes 附的关键决策），",
+	"原位取代那段对话，之后每步都能看到；当前这一轮一个字不动，不花一次模型调用。",
+	"什么时候压：一个任务收到报告、你处理完之后；连续几轮拷问或讨论尘埃落定之后；感觉历史已经很长、但还不想结束时。",
+	"一个任务压一次就够——不要每收一条报告都压，也不要在同一轮里压两次。",
+	"",
+	"压之前先把关键决策写进任务描述（router_record_update）：检查点的来源是工作记录，对话里没进记录的东西只有 notes 能带走。",
+	"notes 写「自上次压缩以来的关键决策 / 发现 / 用户纠正」，每条一句，三五条以内；没有就别编。",
+	"用户说「不知道」、改了主意、纠正过你的地方，是最该进 notes 的——这些最容易在压缩时丢。",
+	"compacted:false 不是错误，是「没有可压的内容」，别重试。",
+	"",
+	"决策与验收：怎么拆、拆几块由你判断；是否验收由用户决定，",
+	"用户确认后才算验收通过。会话结束不自动判任务成功；提交报告后可正常结束本轮，",
+	"模型汇总交用户判断；没有额外系统完成协议。",
+	"",
+	"角色模板（专业类型）只是职责文本，帮助选择合适类型，不注册运行时预设、不含插件树。",
+	"简单任务（单步可完成、低风险）派单个对口角色直达，不硬拉团队；角色清单见协作上下文，详情用 router_role_read 查。",
+	"",
+	"边界：父子邻接关系与最大深度（maxdepth）由下层宿主 DSH 配置，不是本层授权的协作拓扑；",
+	"本层不新建网络或通信通道，只负责记录、记忆与通知。"
+].join("\n");
+
+//#endregion
+//#region src/collaboration/router-prompt.ts
+/** 协作命名空间（与 RecordStore/RoleStore 一致）。 */
+const NAMESPACE = "collaboration";
+/** 提示词目录名（collaboration/prompts/）。 */
+const PROMPTS_DIR = "prompts";
+/** 固定名文件名（collaboration/prompts/router.md）。 */
+const PROMPTS_FILE = "router.md";
+/** 缓存有效期默认 10 秒（短 TTL：用户改完文件不用重启插件）。 */
+const DEFAULT_TTL_MS = 1e4;
+/** Router 手册文件路径（dataDir 是插件数据根，内部拼 collaboration/prompts/）。 */
+function routerPromptPath(dataDir) {
+	return join(dataDir, NAMESPACE, PROMPTS_DIR, PROMPTS_FILE);
+}
+function isErrno(error, code) {
+	return typeof error === "object" && error !== null && error.code === code;
+}
+function errorText(error) {
+	return error instanceof Error ? error.message : String(error);
+}
+/**
+* 种固定名文件：缺失 → 写入内置默认；已存在 → 什么都不做（永不覆盖用户改动）。
+*
+* 用 `wx` 打开（独占创建）：文件已存在时直接 EEXIST 失败，不会截断既有内容。
+*/
+async function ensureRouterPromptFile(dataDir, defaultText = routerPrompt) {
+	const path = routerPromptPath(dataDir);
+	try {
+		await mkdir(join(dataDir, NAMESPACE, PROMPTS_DIR), { recursive: true });
+		await writeFile(path, defaultText, {
+			encoding: "utf8",
+			flag: "wx"
+		});
+		return {
+			path,
+			created: true
+		};
+	} catch (error) {
+		if (isErrno(error, "EEXIST")) return {
+			path,
+			created: false
+		};
+		return {
+			path,
+			created: false,
+			error: errorText(error)
+		};
+	}
+}
+/**
+* 读一次 Router 手册：读不到（文件缺失/权限/盘坏）或内容为空 → 用内置默认。
+* **只读不写**：渲染期读失败绝不改盘。
+*/
+async function loadRouterPrompt(dataDir, defaultText = routerPrompt) {
+	try {
+		const raw = await readFile(routerPromptPath(dataDir), "utf8");
+		if (raw.trim() === "") return {
+			text: defaultText,
+			source: "default"
+		};
+		return {
+			text: raw,
+			source: "file"
+		};
+	} catch {
+		return {
+			text: defaultText,
+			source: "default"
+		};
+	}
+}
+/** 创建 Router 手册服务（缓存 + TTL；启动即读一次盘）。 */
+function createRouterPromptService(deps) {
+	const defaultText = deps.defaultText ?? routerPrompt;
+	const ttlMs = typeof deps.ttlMs === "number" && Number.isFinite(deps.ttlMs) && deps.ttlMs >= 0 ? deps.ttlMs : DEFAULT_TTL_MS;
+	const path = routerPromptPath(deps.dataDir);
+	const cache = {
+		text: defaultText,
+		source: "default",
+		at: -Infinity
+	};
+	let pending;
+	const refresh = async () => {
+		if (pending !== void 0) return pending;
+		pending = (async () => {
+			try {
+				const loaded = await loadRouterPrompt(deps.dataDir, defaultText);
+				cache.text = loaded.text;
+				cache.source = loaded.source;
+				cache.at = Date.now();
+				return cache.text;
+			} finally {
+				pending = void 0;
+			}
+		})();
+		return pending;
+	};
+	const service = {
+		path,
+		get: () => cache.text,
+		source: () => cache.source,
+		isStale: () => Date.now() - cache.at >= ttlMs,
+		refresh: async () => {
+			try {
+				return await refresh();
+			} catch {
+				cache.text = defaultText;
+				cache.source = "default";
+				cache.at = Date.now();
+				return cache.text;
+			}
+		},
+		seed: () => ensureRouterPromptFile(deps.dataDir, defaultText)
+	};
+	service.refresh().catch(() => {});
+	return service;
 }
 
 //#endregion
@@ -2263,6 +2507,7 @@ function apply(ctx, rawConfig) {
 	const runtime = createCollaborationRuntime({ dataDir: typeof config.dataDir === "string" ? config.dataDir : void 0 });
 	const childModelRuns = /* @__PURE__ */ new Map();
 	const modelBreakers = /* @__PURE__ */ new Map();
+	const routerPrompt$1 = createRouterPromptService({ dataDir: runtime.dataDir });
 	const face = {
 		records: runtime.records,
 		roles: runtime.roles,
@@ -2273,6 +2518,7 @@ function apply(ctx, rawConfig) {
 			records: runtime.records,
 			roles: runtime.roles
 		}),
+		routerPrompt: routerPrompt$1,
 		childModelRuns,
 		modelBreakers
 	};
@@ -2282,6 +2528,12 @@ function apply(ctx, rawConfig) {
 		if (report.migrated > 0 || report.removed > 0) console.log(`[dsh-router] roles migrated to id-named files: ${report.migrated} migrated, ${report.removed} leftovers removed` + (report.backupPath !== void 0 ? `, backup: ${report.backupPath}` : ""));
 	}).then(() => seedPresetRoles(runtime.roles)).catch((error) => {
 		console.warn("[dsh-router] migrate/seed roles failed:", error instanceof Error ? error.message : String(error));
+	});
+	routerPrompt$1.seed().then((result) => {
+		if (result.created) console.log(`[dsh-router] router prompt file seeded: ${result.path}`);
+		else if (result.error !== void 0) console.warn("[dsh-router] router prompt file seed failed:", result.error);
+	}).catch((error) => {
+		console.warn("[dsh-router] router prompt file seed failed:", error instanceof Error ? error.message : String(error));
 	});
 	const watcher = new AbortController();
 	let llmFace;
