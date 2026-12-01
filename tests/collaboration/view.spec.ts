@@ -808,19 +808,16 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
     await act(async () => { root.unmount() })
   })
 
-  it('添加即保存失败：错误可见、本次追加回滚、勾选保留；重试成功即落盘', async () => {
+  it('添加即保存失败：错误可见、本次追加回滚、勾选保留；重试成功即落盘且 payload 与首试一致', async () => {
     let fail = true
-    const { api } = rolesApi([{ name: '执行者', description: '职责' }], catalogFixture)
+    const { api, posts, roles } = rolesApi([{ name: '执行者', description: '职责' }], catalogFixture)
+    const attempts: Array<{ id?: string; models?: Array<{ provider: string; model: string }> }> = []
     const failingApi: CollaborationApi = {
       ...api,
       saveRole: async (input) => {
+        attempts.push({ id: input.id, models: input.models })
         if (fail) throw new Error('候选无效')
-        return {
-          id: input.id ?? `id-${input.name}`,
-          name: input.name,
-          description: input.description,
-          ...(input.models !== undefined ? { models: input.models } : {}),
-        }
+        return api.saveRole(input)
       },
     }
     const { root, container } = await mountRoles(failingApi, '执行者')
@@ -846,6 +843,12 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
     expect(container.querySelectorAll('[data-router-collab-model-row]')).toHaveLength(1)
     expect(container.querySelector('[data-router-collab-model-text]')?.textContent).toContain('deepseek-chat')
     expect(container.querySelector('[data-router-collab-catalog-saved]')?.textContent).toContain('已添加并保存')
+    // 失败重试 payload 正确：两次尝试 payload 一致（基线+新增），成功那次只落盘一次。
+    expect(attempts).toHaveLength(2)
+    expect(attempts[0]).toEqual({ id: 'id-执行者', models: [{ provider: 'deepseek', model: 'deepseek-chat' }] })
+    expect(attempts[1]).toEqual({ id: 'id-执行者', models: [{ provider: 'deepseek', model: 'deepseek-chat' }] })
+    expect(posts).toHaveLength(1)
+    expect(roles.find((r) => r.name === '执行者')?.models).toEqual([{ provider: 'deepseek', model: 'deepseek-chat' }])
     await act(async () => { root.unmount() })
   })
 
@@ -1161,6 +1164,159 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
     const row = catalogOptionRow(container, 'deepseek', 'deepseek-chat')
     expect(catalogCheckbox(row).disabled).toBe(true)
     expect(row.querySelector('[data-router-collab-catalog-added]')?.textContent).toContain('已加入')
+    await act(async () => { root.unmount() })
+  })
+
+  it('添加在途：冲突操作全禁用、切换被阻止；结算后成功结果只落回原角色', async () => {
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const { api, posts, roles } = rolesApi([{ name: '甲', description: '甲职责' }, { name: '乙', description: '乙职责' }], catalogFixture)
+    const gatedApi: CollaborationApi = { ...api, saveRole: async (input) => { await gate; return api.saveRole(input) } }
+    const { root, container } = await mountRoles(gatedApi, '甲')
+    startEdit(container, 'name')
+    startEdit(container, 'desc')
+    startEdit(container, 'models')
+    openCatalog(container)
+    await flush()
+    click(catalogCheckbox(catalogOptionRow(container, 'deepseek', 'deepseek-chat')))
+    await flush()
+    click(container.querySelector('[data-router-collab-catalog-add]')!)
+    await flush()
+    // 在途：所有会改动会话现场的操作都被禁用（添加/三块保存/候选取消/行操作/切换/新建）。
+    expect((container.querySelector('[data-router-collab-catalog-add]') as HTMLButtonElement).disabled).toBe(true)
+    expect((container.querySelector('[data-router-collab-role-models-save]') as HTMLButtonElement).disabled).toBe(true)
+    expect((container.querySelector('[data-router-collab-role-models-cancel]') as HTMLButtonElement).disabled).toBe(true)
+    expect((container.querySelector('[data-router-collab-role-name-save]') as HTMLButtonElement).disabled).toBe(true)
+    expect((container.querySelector('[data-router-collab-role-desc-save]') as HTMLButtonElement).disabled).toBe(true)
+    for (const item of container.querySelectorAll<HTMLButtonElement>('button[data-router-collab-role-item]')) {
+      expect(item.disabled).toBe(true)
+    }
+    expect((container.querySelector('[data-router-collab-role-new]') as HTMLButtonElement).disabled).toBe(true)
+    expect((container.querySelector('[data-router-collab-model-delete]') as HTMLButtonElement).disabled).toBe(true)
+    // 点乙的角色项被阻止：编辑器仍是甲（名称块在编辑态，值未变）。
+    click(container.querySelector('[data-router-collab-role-item="乙"]')!)
+    await flush()
+    expect((container.querySelector('[data-router-collab-role-name]') as HTMLInputElement).value).toBe('甲')
+    // 结算：成功结果只落回甲，乙不被污染。
+    await act(async () => { release() })
+    await flush()
+    await flush()
+    expect(posts).toHaveLength(1)
+    expect(posts[0]!.id).toBe('id-甲')
+    expect(posts[0]!.models).toEqual([{ provider: 'deepseek', model: 'deepseek-chat' }])
+    expect(roles.find((r) => r.name === '乙')?.models ?? []).toEqual([])
+    const texts = [...container.querySelectorAll('[data-router-collab-model-text]')].map((el) => el.textContent)
+    expect(texts).toHaveLength(1)
+    expect(texts[0]).toContain('deepseek-chat')
+    // 结算后可正常切换到乙：乙的候选块是自己的（空），不是甲的。
+    click(container.querySelector('[data-router-collab-role-item="乙"]')!)
+    await flush()
+    expect(container.querySelector('[data-router-collab-role-name-text]')?.textContent).toContain('乙')
+    expect(container.querySelector('[data-router-collab-role-models]')?.textContent).toContain('未配置候选模型')
+    await act(async () => { root.unmount() })
+  })
+
+  it('添加在途失败：切换被阻止、失败回滚在原角色上、重试 payload 与首试一致', async () => {
+    let fail = true
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const { api } = rolesApi([{ name: '甲', description: '甲职责' }, { name: '乙', description: '乙职责' }], catalogFixture)
+    const attempts: Array<{ id?: string; models?: Array<{ provider: string; model: string }> }> = []
+    const gatedFailingApi: CollaborationApi = {
+      ...api,
+      saveRole: async (input) => {
+        attempts.push({ id: input.id, models: input.models })
+        await gate
+        if (fail) throw new Error('候选无效')
+        return api.saveRole(input)
+      },
+    }
+    const { root, container } = await mountRoles(gatedFailingApi, '甲')
+    startEdit(container, 'models')
+    openCatalog(container)
+    await flush()
+    click(catalogCheckbox(catalogOptionRow(container, 'deepseek', 'deepseek-chat')))
+    await flush()
+    click(container.querySelector('[data-router-collab-catalog-add]')!)
+    await flush()
+    // 在途切乙被阻止。
+    click(container.querySelector('[data-router-collab-role-item="乙"]')!)
+    await flush()
+    expect(container.querySelector('[data-router-collab-role-name-text]')?.textContent).toContain('甲')
+    // 失败结算：错误可见、草稿回滚在甲上（回到无候选），乙不被污染。
+    await act(async () => { release() })
+    await flush()
+    await flush()
+    expect(container.querySelector('[data-router-collab-role-error]')?.textContent).toContain('候选无效')
+    expect(container.querySelectorAll('[data-router-collab-model-row]')).toHaveLength(0)
+    expect(container.querySelector('[data-router-collab-role-name-text]')?.textContent).toContain('甲')
+    // 重试（勾选仍在）：payload 与首试一致，成功落盘一次。
+    fail = false
+    expect(catalogCheckbox(catalogOptionRow(container, 'deepseek', 'deepseek-chat')).checked).toBe(true)
+    click(container.querySelector('[data-router-collab-catalog-add]')!)
+    await flush()
+    await flush()
+    expect(container.querySelector('[data-router-collab-role-error]')).toBeNull()
+    expect(container.querySelectorAll('[data-router-collab-model-row]')).toHaveLength(1)
+    expect(attempts).toHaveLength(2)
+    expect(attempts[0]).toEqual({ id: 'id-甲', models: [{ provider: 'deepseek', model: 'deepseek-chat' }] })
+    expect(attempts[1]).toEqual({ id: 'id-甲', models: [{ provider: 'deepseek', model: 'deepseek-chat' }] })
+    expect(container.querySelector('[data-router-collab-role-name-text]')?.textContent).toContain('甲')
+    await act(async () => { root.unmount() })
+  })
+
+  it('添加与候选块保存并发：在途时保存被阻止；结算后再保存，不乱序覆盖', async () => {
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const { api, posts } = rolesApi([{ name: '甲', description: '职责', models: [{ provider: 'openai', model: 'gpt-4o' }] }], catalogFixture)
+    const gatedApi: CollaborationApi = { ...api, saveRole: async (input) => { await gate; return api.saveRole(input) } }
+    const { root, container } = await mountRoles(gatedApi, '甲')
+    startEdit(container, 'models')
+    // 暂存删除唯一一行（gpt-4o）。
+    click(container.querySelector('[data-router-collab-model-delete]')!)
+    await flush()
+    openCatalog(container)
+    await flush()
+    click(catalogCheckbox(catalogOptionRow(container, 'deepseek', 'deepseek-chat')))
+    await flush()
+    click(container.querySelector('[data-router-collab-catalog-add]')!)
+    await flush()
+    // 在途：候选块保存被禁用，点击不产生第二个请求。
+    expect((container.querySelector('[data-router-collab-role-models-save]') as HTMLButtonElement).disabled).toBe(true)
+    click(container.querySelector('[data-router-collab-role-models-save]')!)
+    await flush()
+    expect(posts).toHaveLength(0)
+    // 添加结算：payload = 基线 + 新增（暂存的删除不进请求）。
+    await act(async () => { release() })
+    await flush()
+    await flush()
+    expect(posts).toHaveLength(1)
+    expect(posts[0]!.models).toEqual([{ provider: 'openai', model: 'gpt-4o' }, { provider: 'deepseek', model: 'deepseek-chat' }])
+    // 结算后保存恢复可用：把草稿（暂存删除生效 + 已保存新增）落盘。
+    expect((container.querySelector('[data-router-collab-role-models-save]') as HTMLButtonElement).disabled).toBe(false)
+    saveBlock(container, 'models')
+    await flush()
+    await flush()
+    expect(posts).toHaveLength(2)
+    expect(posts[1]!.models).toEqual([{ provider: 'deepseek', model: 'deepseek-chat' }])
+    await act(async () => { root.unmount() })
+  })
+
+  it('新建未落库角色：添加按钮禁用，点添加不产生请求', async () => {
+    const { api, posts } = rolesApi([], catalogFixture)
+    const { root, container } = await mountRoles(api)
+    click(container.querySelector('[data-router-collab-role-new]')!)
+    await flush()
+    openCatalog(container)
+    await flush()
+    click(catalogCheckbox(catalogOptionRow(container, 'deepseek', 'deepseek-chat')))
+    await flush()
+    const addBtn = container.querySelector<HTMLButtonElement>('[data-router-collab-catalog-add]')!
+    expect(addBtn.disabled).toBe(true)
+    click(addBtn)
+    await flush()
+    expect(posts).toHaveLength(0)
+    expect(container.querySelectorAll('[data-router-collab-model-row]')).toHaveLength(0)
     await act(async () => { root.unmount() })
   })
 
