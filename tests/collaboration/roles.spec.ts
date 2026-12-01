@@ -226,7 +226,7 @@ describe('旧 JSON 角色迁移（md 化）', () => {
 })
 
 describe('seedPresetRoles：预置角色按名幂等种入', () => {
-  it('空库种入全部预置角色（v3 共 15 个，主管已退役）；重复调用不增不改', async () => {
+  it('空库种入全部预置角色（29 个：15 个既有 + 14 个 Orca 衍生，主管已退役）；重复调用不增不改', async () => {
     const h = await makeStore()
     await seedPresetRoles(h.store)
     await seedPresetRoles(h.store)
@@ -271,9 +271,12 @@ describe('preset_roster_v2 — 专业角色扩容', () => {
     '执行者', '调研员', '评审员',
     '架构设计工程师', '测试工程师', '部署运维工程师', '文档资料归档工程师',
     '需求与PRD工程师', 'PRD审核员', 'MR审核员', '代码评审员',
+    'PR审查员', '缺陷定位员', '依赖升级专员', '未审工作巡检员', '工作区清理员', '安全检查员',
+    '发布就绪检查员', '发布说明撰写员', 'CI失败分诊员', '部署变更播报员',
+    '规格草案撰写员', '文档巡检员', '需求分诊员', '组织者',
   ].sort()
 
-  it('预置名单覆盖 15 个角色（v3：主管退役，Router 主会话直接担任主管），不多不少', () => {
+  it('预置名单覆盖 29 个角色（15 个既有 + 14 个 Orca 衍生角色；主管已退役，Router 主会话直接担任主管），不多不少', () => {
     expect(PRESET_ROLE_TEMPLATES.map((r) => r.name).sort()).toEqual(EXPECTED_NAMES)
     expect(PRESET_ROLE_TEMPLATES.find((r) => r.name === '主管')).toBeUndefined()
   })
