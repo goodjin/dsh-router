@@ -603,7 +603,7 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
     await act(async () => { root.unmount() })
   })
 
-  it('新建角色：名称块保存后进列表，说明块与候选块各自再保存', async () => {
+  it('新建角色：名称块保存后进列表，说明块再保存、候选添加即落盘', async () => {
     const { api, posts, roles } = rolesApi([], catalogFixture)
     const { root, container } = await mountRoles(api)
     click(container.querySelector('[data-router-collab-role-new]')!)
@@ -631,7 +631,7 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
     expect(posts[1]).toMatchObject({ name: '执行者', description: '做执行' })
     expect(posts[1]!.id).toBe('id-执行者')
     expect('models' in posts[1]!).toBe(false)
-    // 候选块保存。
+    // 候选添加即保存：点「添加所选」立即持久化，不再点候选块的「保存」。
     startEdit(container, 'models')
     openCatalog(container)
     await flush()
@@ -639,9 +639,8 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
     await flush()
     click(container.querySelector('[data-router-collab-catalog-add]')!)
     await flush()
-    saveBlock(container, 'models')
     await flush()
-    await flush()
+    expect(posts).toHaveLength(3)
     expect(posts[2]!.id).toBe('id-执行者')
     expect(posts[2]!.name).toBe('执行者')
     expect(posts[2]!.description).toBe('做执行')
@@ -809,8 +808,8 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
     await act(async () => { root.unmount() })
   })
 
-  it('从清单多选添加；保存失败时 saveError 可见且草稿还在', async () => {
-    let fail = false
+  it('添加即保存失败：错误可见、本次追加回滚、勾选保留；重试成功即落盘', async () => {
+    let fail = true
     const { api } = rolesApi([{ name: '执行者', description: '职责' }], catalogFixture)
     const failingApi: CollaborationApi = {
       ...api,
@@ -832,17 +831,127 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
     await flush()
     click(container.querySelector('[data-router-collab-catalog-add]')!)
     await flush()
-    expect(container.querySelector('[data-router-collab-model-text]')?.textContent).toContain('deepseek-chat')
-    fail = true
-    saveBlock(container, 'models')
-    await flush()
+    // 失败：块底错误可见；乐观追加回滚（列表回到添加前）；勾选保留供重试；面板仍展开；无成功反馈。
     expect(container.querySelector('[data-router-collab-role-error]')!.textContent).toContain('候选无效')
+    expect(container.querySelectorAll('[data-router-collab-model-row]')).toHaveLength(0)
+    expect(catalogCheckbox(catalogOptionRow(container, 'deepseek', 'deepseek-chat')).checked).toBe(true)
+    expect(container.querySelector('[data-router-collab-catalog-panel]')).toBeTruthy()
+    expect(container.querySelector('[data-router-collab-catalog-saved]')).toBeNull()
+    // 重试：同一勾选再点添加，成功即落盘（无需块内保存），错误清掉、成功反馈出现。
+    fail = false
+    click(container.querySelector('[data-router-collab-catalog-add]')!)
+    await flush()
+    await flush()
+    expect(container.querySelector('[data-router-collab-role-error]')).toBeNull()
+    expect(container.querySelectorAll('[data-router-collab-model-row]')).toHaveLength(1)
     expect(container.querySelector('[data-router-collab-model-text]')?.textContent).toContain('deepseek-chat')
+    expect(container.querySelector('[data-router-collab-catalog-saved]')?.textContent).toContain('已添加并保存')
     await act(async () => { root.unmount() })
   })
 
-  it('多选按清单顺序一次追加；添加后面板保持展开并清空搜索与选择', async () => {
-    const { root, container } = await mountRolesNew(catalogApi(catalogFixture))
+  it('添加即保存：点添加立即发一次完整候选请求，成功后无「未保存」残留、取消编辑也不丢', async () => {
+    const { api, posts, roles } = rolesApi([{ name: '执行者', description: '职责', models: [{ provider: 'openai', model: 'gpt-4o' }] }], catalogFixture)
+    const { root, container } = await mountRoles(api, '执行者')
+    startEdit(container, 'models')
+    openCatalog(container)
+    await flush()
+    click(catalogCheckbox(catalogOptionRow(container, 'deepseek', 'deepseek-chat')))
+    await flush()
+    click(container.querySelector('[data-router-collab-catalog-add]')!)
+    await flush()
+    await flush()
+    // 只发了这一次请求：完整候选 = 既有 + 新增，带 id/名/说明；服务端已落盘（刷新后仍在的依据）。
+    expect(posts).toHaveLength(1)
+    expect(posts[0]).toEqual({
+      id: 'id-执行者',
+      name: '执行者',
+      description: '职责',
+      models: [{ provider: 'openai', model: 'gpt-4o' }, { provider: 'deepseek', model: 'deepseek-chat' }],
+    })
+    expect(roles.find((r) => r.name === '执行者')?.models).toEqual([{ provider: 'openai', model: 'gpt-4o' }, { provider: 'deepseek', model: 'deepseek-chat' }])
+    // 无「未保存」残留（添加即完成），面板内成功反馈可见、面板保持展开。
+    expect(container.querySelector('[data-router-collab-role-models-dirty]')).toBeNull()
+    expect(container.querySelector('[data-router-collab-catalog-saved]')?.textContent).toContain('已添加并保存 1 个候选模型')
+    expect(container.querySelector('[data-router-collab-catalog-panel]')).toBeTruthy()
+    // 取消候选块编辑：已即时保存的添加不受「取消」影响，重新进编辑仍能看到。
+    click(container.querySelector('[data-router-collab-role-models-cancel]')!)
+    await flush()
+    expect(container.querySelectorAll('[data-router-collab-model-row]')).toHaveLength(2)
+    startEdit(container, 'models')
+    expect(container.querySelectorAll('[data-router-collab-model-row]')).toHaveLength(2)
+    await act(async () => { root.unmount() })
+  })
+
+  it('连续添加：面板保持展开，每次添加立即单独落盘并给出成功反馈', async () => {
+    const { api, posts } = rolesApi([{ name: '执行者', description: '职责' }], catalogFixture)
+    const { root, container } = await mountRoles(api, '执行者')
+    startEdit(container, 'models')
+    openCatalog(container)
+    await flush()
+    click(catalogCheckbox(catalogOptionRow(container, 'deepseek', 'deepseek-chat')))
+    await flush()
+    click(container.querySelector('[data-router-collab-catalog-add]')!)
+    await flush()
+    await flush()
+    expect(posts).toHaveLength(1)
+    expect(container.querySelector('[data-router-collab-catalog-saved]')?.textContent).toContain('已添加并保存 1 个候选模型')
+    // 第二次添加：面板未关，勾选另一模型再点添加——第二次请求带累计后的完整候选。
+    click(catalogCheckbox(catalogOptionRow(container, 'openai', 'gpt-4o')))
+    await flush()
+    click(container.querySelector('[data-router-collab-catalog-add]')!)
+    await flush()
+    await flush()
+    expect(posts).toHaveLength(2)
+    expect(posts[1]!.models).toEqual([{ provider: 'deepseek', model: 'deepseek-chat' }, { provider: 'openai', model: 'gpt-4o' }])
+    expect(container.querySelectorAll('[data-router-collab-model-row]')).toHaveLength(2)
+    expect(container.querySelector('[data-router-collab-catalog-panel]')).toBeTruthy()
+    expect(container.querySelector('[data-router-collab-catalog-saved]')?.textContent).toContain('已添加并保存 1 个候选模型')
+    // 两个都已加入，不可再勾选。
+    expect(catalogCheckbox(catalogOptionRow(container, 'deepseek', 'deepseek-chat')).disabled).toBe(true)
+    expect(catalogCheckbox(catalogOptionRow(container, 'openai', 'gpt-4o')).disabled).toBe(true)
+    await act(async () => { root.unmount() })
+  })
+
+  it('添加请求在途：按钮禁用防重复提交，完成后恢复并给出成功反馈', async () => {
+    let releaseSave: () => void = () => {}
+    const gate = new Promise<void>((resolve) => { releaseSave = resolve })
+    const { api } = rolesApi([{ name: '执行者', description: '职责' }], catalogFixture)
+    const gatedApi: CollaborationApi = {
+      ...api,
+      saveRole: async (input) => {
+        await gate
+        return { id: 'id-执行者', name: input.name, description: input.description, ...(input.models !== undefined ? { models: input.models } : {}) }
+      },
+    }
+    const { root, container } = await mountRoles(gatedApi, '执行者')
+    startEdit(container, 'models')
+    openCatalog(container)
+    await flush()
+    click(catalogCheckbox(catalogOptionRow(container, 'deepseek', 'deepseek-chat')))
+    await flush()
+    click(container.querySelector('[data-router-collab-catalog-add]')!)
+    await flush()
+    // 在途：按钮禁用、显示「保存中…」，新行已乐观显示，成功反馈未出现。
+    const addBtn = container.querySelector<HTMLButtonElement>('[data-router-collab-catalog-add]')!
+    expect(addBtn.disabled).toBe(true)
+    expect(addBtn.textContent).toContain('保存中')
+    expect(container.querySelectorAll('[data-router-collab-model-row]')).toHaveLength(1)
+    expect(container.querySelector('[data-router-collab-catalog-saved]')).toBeNull()
+    await act(async () => { releaseSave() })
+    await flush()
+    await flush()
+    // 完成：按钮退出「保存中…」（勾选已清空故禁用），成功反馈出现。
+    const settledBtn = container.querySelector<HTMLButtonElement>('[data-router-collab-catalog-add]')!
+    expect(settledBtn.textContent).toContain('添加所选')
+    expect(settledBtn.textContent).not.toContain('保存中')
+    expect(settledBtn.disabled).toBe(true)
+    expect(container.querySelector('[data-router-collab-catalog-saved]')?.textContent).toContain('已添加并保存')
+    await act(async () => { root.unmount() })
+  })
+
+  it('多选按清单顺序一次追加并立即落盘；添加后面板保持展开并清空搜索与选择', async () => {
+    const { api, posts } = rolesApi([{ name: '执行者', description: '职责' }], catalogFixture)
+    const { root, container } = await mountRoles(api, '执行者')
     openCatalog(container)
     await flush()
     click(catalogCheckbox(catalogOptionRow(container, 'deepseek', 'deepseek-reasoner')))
@@ -850,10 +959,15 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
     await flush()
     click(container.querySelector('[data-router-collab-catalog-add]')!)
     await flush()
+    await flush()
     const texts = [...container.querySelectorAll('[data-router-collab-model-text]')].map((el) => el.textContent)
     expect(texts).toHaveLength(2)
     expect(texts[0]).toContain('deepseek-chat')
     expect(texts[1]).toContain('deepseek-reasoner')
+    // 添加那次点击就已落盘：一次请求带按清单顺序排好的完整候选。
+    expect(posts).toHaveLength(1)
+    expect(posts[0]!.models).toEqual([{ provider: 'deepseek', model: 'deepseek-chat' }, { provider: 'deepseek', model: 'deepseek-reasoner' }])
+    expect(container.querySelector('[data-router-collab-catalog-saved]')?.textContent).toContain('已添加并保存 2 个候选模型')
     expect(container.querySelector('[data-router-collab-catalog-panel]')).toBeTruthy()
     expect((container.querySelector('[data-router-collab-catalog-query]') as HTMLInputElement).value).toBe('')
     expect((container.querySelector('[data-router-collab-catalog-add]') as HTMLButtonElement).disabled).toBe(true)
@@ -861,12 +975,14 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
   })
 
   it('已加入的模型标「已加入」且不可再勾选，未加入的仍可选', async () => {
-    const { root, container } = await mountRolesNew(catalogApi(catalogFixture))
+    const { api } = rolesApi([{ name: '执行者', description: '职责' }], catalogFixture)
+    const { root, container } = await mountRoles(api, '执行者')
     openCatalog(container)
     await flush()
     click(catalogCheckbox(catalogOptionRow(container, 'deepseek', 'deepseek-chat')))
     await flush()
     click(container.querySelector('[data-router-collab-catalog-add]')!)
+    await flush()
     await flush()
     expect(container.querySelectorAll('[data-router-collab-model-row]')).toHaveLength(1)
     expect(container.querySelector('[data-router-collab-catalog-panel]')).toBeTruthy()
@@ -877,8 +993,9 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
     await act(async () => { root.unmount() })
   })
 
-  it('勾选后缩小搜索，隐藏的已勾选项与可见项一起按清单顺序追加', async () => {
-    const { root, container } = await mountRolesNew(catalogApi(catalogFixture))
+  it('勾选后缩小搜索，隐藏的已勾选项与可见项一起按清单顺序追加并落盘', async () => {
+    const { api } = rolesApi([{ name: '执行者', description: '职责' }], catalogFixture)
+    const { root, container } = await mountRoles(api, '执行者')
     openCatalog(container)
     await flush()
     click(catalogCheckbox(catalogOptionRow(container, 'deepseek', 'deepseek-chat')))
@@ -890,6 +1007,7 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
     await flush()
     click(container.querySelector('[data-router-collab-catalog-add]')!)
     await flush()
+    await flush()
     const texts = [...container.querySelectorAll('[data-router-collab-model-text]')].map((el) => el.textContent)
     expect(texts).toHaveLength(2)
     expect(texts[0]).toContain('deepseek-chat')
@@ -898,12 +1016,14 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
   })
 
   it('候选值带首尾空格时，清单按 trim 判为已加入且不可勾选', async () => {
-    const { root, container } = await mountRolesNew(catalogApi(catalogFixture))
+    const { api } = rolesApi([{ name: '执行者', description: '职责' }], catalogFixture)
+    const { root, container } = await mountRoles(api, '执行者')
     openCatalog(container)
     await flush()
     click(catalogCheckbox(catalogOptionRow(container, 'deepseek', 'deepseek-chat')))
     await flush()
     click(container.querySelector('[data-router-collab-catalog-add]')!)
+    await flush()
     await flush()
     click(container.querySelector('[data-router-collab-model-edit]')!)
     await flush()
@@ -921,7 +1041,8 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
   })
 
   it('清空选择：勾选后一键清空，不追加任何候选', async () => {
-    const { root, container } = await mountRolesNew(catalogApi(catalogFixture))
+    const { api } = rolesApi([{ name: '执行者', description: '职责' }], catalogFixture)
+    const { root, container } = await mountRoles(api, '执行者')
     openCatalog(container)
     await flush()
     click(catalogCheckbox(catalogOptionRow(container, 'deepseek', 'deepseek-chat')))

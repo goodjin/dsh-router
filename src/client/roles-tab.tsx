@@ -15,7 +15,15 @@
  * 角色按**稳定 ID** 定位（文件名 = ID）：改名只改文件内容、文件路径不动，不会多出角色。
  * 省略 models 时服务端保留文件里既有的候选围栏；名称块/说明块保存绝不能发空候选数组。
  *
+ * **候选「添加」不走暂存（添加即保存）**：「添加所选」把当前候选列表（含本次追加，按清单
+ * 顺序去重追加）立即经 POST /roles 提交持久化——成功即完成：块内无「未保存」残留、刷新后
+ * 新模型仍在；面板保持展开支持连续添加，并在面板内给「已添加并保存 N 个」的成功反馈。
+ * 失败则回滚本次追加（列表恢复添加前）、保留勾选供重试，错误在块底显示；请求在途时按钮
+ * 禁用防重复提交。请求体与候选块保存同形（id + 当前名 + 当前说明 + models 完整列表）。
+ * 新建未落库角色无从按 ID 持久化，先在名称块保存拿到 ID 才能添加（添加按钮禁用）。
+ *
  * 「取消」丢弃该块未保存的改动、恢复该块只读显示值，不动其它块、不发请求。
+ * 候选块的「保存」「取消」仍只服务删除/排序/行编辑这类暂存改动；已即时保存的添加不受「取消」影响。
  * 未保存提示按块给（块内「未保存」），没有全局提示。
  * 与模型共享同一 RoleStore；任一块保存成功后照旧刷新角色列表。
  */
@@ -179,6 +187,13 @@ const PRIMARY_BUTTON_STYLE: CSSProperties = {
 const DIRTY_STYLE: CSSProperties = {
   fontSize: 12,
   color: '#e08a1e',
+}
+
+/** 添加成功的面板内反馈：小字绿色，与「未保存」的橙色警示区分。 */
+const SAVED_NOTICE_STYLE: CSSProperties = {
+  marginTop: 6,
+  fontSize: 12,
+  color: '#1a7f37',
 }
 
 const ERROR_STYLE: CSSProperties = {
@@ -373,6 +388,10 @@ export function RolesTab(props: { store: CollaborationStore }): ReactNode {
   const [catalogSelection, setCatalogSelection] = useState<Set<string>>(() => new Set())
   const [catalogOpen, setCatalogOpen] = useState(false)
   const [editingIndex, setEditingIndex] = useState<number | undefined>(undefined)
+  // 「添加所选」即时持久化的在途标记：防重复提交（按钮禁用 + 「保存中…」）。
+  const [modelsAdding, setModelsAdding] = useState(false)
+  // 添加成功的面板内反馈；关面板/取消/换角色/重进编辑/下次添加前清掉。
+  const [modelsSavedNotice, setModelsSavedNotice] = useState<string | null>(null)
   // Router 手册（固定名文件）：单独一块编辑，不走 RoleStore。
   const [promptDraft, setPromptDraft] = useState('')
   const [editPrompt, setEditPrompt] = useState(false)
@@ -402,6 +421,7 @@ export function RolesTab(props: { store: CollaborationStore }): ReactNode {
     setEditDesc(false)
     setEditModels(false)
     setEditPrompt(false)
+    setModelsSavedNotice(null)
     if (roleId === ROUTER_SELECTION) {
       setBaseId(undefined)
       setBaseName('')
@@ -494,6 +514,7 @@ export function RolesTab(props: { store: CollaborationStore }): ReactNode {
     setCatalogOpen(false)
     setCatalogQuery('')
     setCatalogSelection(new Set())
+    setModelsSavedNotice(null)
   }
 
   const toggleCatalog = (): void => {
@@ -501,15 +522,37 @@ export function RolesTab(props: { store: CollaborationStore }): ReactNode {
     else setCatalogOpen(true)
   }
 
-  /** 「添加所选」：按清单顺序（组顺序 + 组内顺序）追加，跳过与已有候选重复的 provider+model（trim 比较）。 */
-  const addSelected = (): void => {
+  /**
+   * 「添加所选」即时提交（添加即保存）：按清单顺序（组顺序 + 组内顺序）追加，跳过与当前
+   * 候选重复的 provider+model（trim 比较），随后**立即**调用角色更新接口把完整候选列表落盘。
+   * 成功即完成：同步已保存值、面板内给成功反馈、清空勾选与搜索（面板保持展开，支持连续添加），
+   * 无需再点候选块的「保存」。失败则回滚本次追加、保留勾选供重试，错误由块底 saveError 显示。
+   */
+  const addSelected = async (): Promise<void> => {
+    if (!canSave || !hasSavedName || baseId === undefined || modelsAdding) return
     const ordered = catalogOptions.filter((option) => catalogSelection.has(option.key))
     const toAdd = ordered.filter(
       (option) => !modelsDraft.some((candidate) => candidate.provider.trim() === option.providerId.trim() && candidate.model.trim() === option.modelId.trim()),
     )
-    if (toAdd.length > 0) {
-      setModelsDraft((rows) => [...rows, ...toAdd.map((option) => ({ provider: option.providerId, model: option.modelId }))])
+    if (toAdd.length === 0) {
+      setCatalogSelection(new Set())
+      setCatalogQuery('')
+      return
     }
+    const previousDraft = modelsDraft
+    const next = [...modelsDraft, ...toAdd.map((option) => ({ provider: option.providerId, model: option.modelId }))]
+    setModelsSavedNotice(null)
+    setModelsDraft(next)
+    setModelsAdding(true)
+    const ok = await props.store.saveRole({ id: baseId, name: baseName, description: baseDesc, models: copyCandidates(next) })
+    setModelsAdding(false)
+    if (!ok) {
+      // 失败回滚：列表恢复到本次添加前，勾选保留供重试；错误信息由 store.saveError 显示。
+      setModelsDraft(previousDraft)
+      return
+    }
+    setBaseModels(copyCandidates(next))
+    setModelsSavedNotice(`已添加并保存 ${toAdd.length} 个候选模型`)
     // 添加后清空勾选与搜索词，但**面板保持展开**：用户点「收起」才收。
     setCatalogSelection(new Set())
     setCatalogQuery('')
@@ -527,6 +570,7 @@ export function RolesTab(props: { store: CollaborationStore }): ReactNode {
   const startModelsEdit = (): void => {
     setModelsDraft(copyCandidates(baseModels))
     setEditingIndex(undefined)
+    setModelsSavedNotice(null)
     setEditModels(true)
   }
 
@@ -545,6 +589,7 @@ export function RolesTab(props: { store: CollaborationStore }): ReactNode {
     setCatalogOpen(false)
     setCatalogSelection(new Set())
     setCatalogQuery('')
+    setModelsSavedNotice(null)
     setEditModels(false)
   }
 
@@ -954,10 +999,10 @@ export function RolesTab(props: { store: CollaborationStore }): ReactNode {
                           type="button"
                           data-router-collab-catalog-add
                           style={SMALL_BUTTON_STYLE}
-                          disabled={catalogSelection.size === 0}
-                          onClick={addSelected}
+                          disabled={catalogSelection.size === 0 || !canSave || !hasSavedName || modelsAdding}
+                          onClick={() => { void addSelected() }}
                         >
-                          添加所选（{catalogSelection.size}）
+                          {modelsAdding ? '保存中…' : `添加所选（${catalogSelection.size}）`}
                         </button>
                         <button
                           type="button"
@@ -977,6 +1022,9 @@ export function RolesTab(props: { store: CollaborationStore }): ReactNode {
                           收起
                         </button>
                       </div>
+                      {modelsSavedNotice !== null ? (
+                        <div data-router-collab-catalog-saved role="status" style={SAVED_NOTICE_STYLE}>{modelsSavedNotice}</div>
+                      ) : null}
                     </div>
                   ) : null}
                 </>
