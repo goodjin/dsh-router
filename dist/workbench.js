@@ -289,7 +289,7 @@ const inject = [
 /** 行配置：无（与 tools 行同款空对象，让形状显式、可测）。 */
 const Config = Schema.object({});
 /**
-* 注册四条工作台路由（records / record / roles / models），与工具行共享同一
+* 注册五条工作台路由（records / record / roles / models / prompt），与工具行共享同一
 * RecordStore/RoleStore 单实例。sessionController 可选注入（models 路由用）；取不到时
 * models 路由返回 unavailable:true。返回联合注销器交给宿主 effect 生命周期。
 */
