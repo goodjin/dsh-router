@@ -15,12 +15,14 @@
  * 角色按**稳定 ID** 定位（文件名 = ID）：改名只改文件内容、文件路径不动，不会多出角色。
  * 省略 models 时服务端保留文件里既有的候选围栏；名称块/说明块保存绝不能发空候选数组。
  *
- * **候选「添加」不走暂存（添加即保存）**：「添加所选」把当前候选列表（含本次追加，按清单
- * 顺序去重追加）立即经 POST /roles 提交持久化——成功即完成：块内无「未保存」残留、刷新后
- * 新模型仍在；面板保持展开支持连续添加，并在面板内给「已添加并保存 N 个」的成功反馈。
- * 失败则回滚本次追加（列表恢复添加前）、保留勾选供重试，错误在块底显示；请求在途时按钮
- * 禁用防重复提交。请求体与候选块保存同形（id + 当前名 + 当前说明 + models 完整列表）。
- * 新建未落库角色无从按 ID 持久化，先在名称块保存拿到 ID 才能添加（添加按钮禁用）。
+ * **候选「添加」即时提交、只提交新增（添加即保存）**：「添加所选」按清单顺序取勾选项，跳过
+ * **已持久化基线**里已有的 provider+model（trim 比较），payload = 基线 + 本次新增，**不含**
+ * 当前暂存的删除/排序/行编辑（它们仍是草稿，走候选块的「保存」「取消」），随后立即经
+ * POST /roles 持久化。成功即完成：基线更新为「基线+新增」，草稿保留暂存意图并追加新增行
+ * （暂存改动相对新基线仍成立）；面板保持展开支持连续添加，面板内给「已添加并保存 N 个」
+ * 成功反馈。失败则回滚本次追加（草稿恢复添加前）、保留勾选供重试，错误在块底显示；请求
+ * 在途按钮禁用防重复提交。已持久化基线里的模型（即使被暂存删除）在清单中标「已加入」且
+ * 不可再勾选。新建未落库角色无从按 ID 持久化，先在名称块保存拿到 ID 才能添加（按钮禁用）。
  *
  * 「取消」丢弃该块未保存的改动、恢复该块只读显示值，不动其它块、不发请求。
  * 候选块的「保存」「取消」仍只服务删除/排序/行编辑这类暂存改动；已即时保存的添加不受「取消」影响。
@@ -498,7 +500,10 @@ export function RolesTab(props: { store: CollaborationStore }): ReactNode {
   const catalogOptions = collectCatalogOptions(state.modelCatalog)
   const catalogGroups = collectCatalogGroups(state.modelCatalog, catalogQuery)
   const totalFiltered = catalogGroups.reduce((sum, group) => sum + group.options.length, 0)
-  const addedKeys = new Set(modelsDraft.map((candidate) => candidateKey(candidate.provider, candidate.model)))
+  // 「已加入」= 在持久化基线或当前草稿里：被暂存删除的模型仍在角色上，同样不可再添加。
+  const addedKeys = new Set(
+    [...modelsDraft, ...baseModels].map((candidate) => candidateKey(candidate.provider, candidate.model)),
+  )
   const rolesError = state.rolesError
   /** 角色列表读取失败时不让保存：避免把加载失败当成空候选写回去。 */
   const canSave = rolesError === null
@@ -523,35 +528,40 @@ export function RolesTab(props: { store: CollaborationStore }): ReactNode {
   }
 
   /**
-   * 「添加所选」即时提交（添加即保存）：按清单顺序（组顺序 + 组内顺序）追加，跳过与当前
-   * 候选重复的 provider+model（trim 比较），随后**立即**调用角色更新接口把完整候选列表落盘。
-   * 成功即完成：同步已保存值、面板内给成功反馈、清空勾选与搜索（面板保持展开，支持连续添加），
-   * 无需再点候选块的「保存」。失败则回滚本次追加、保留勾选供重试，错误由块底 saveError 显示。
+   * 「添加所选」即时提交（添加即保存，**只提交新增**）：按清单顺序（组顺序 + 组内顺序）取
+   * 勾选项，跳过已持久化基线里已有的 provider+model（trim 比较）；payload = 基线 + 本次新增，
+   * **不含**当前暂存的删除/排序/行编辑——它们仍是草稿，由候选块的「保存」「取消」处置。
+   * 随后立即调用角色更新接口持久化。成功：基线 = 基线 + 新增；草稿保留暂存意图、追加新增行
+   * （乐观显示即如此，无需再动）；面板内给成功反馈、清空勾选与搜索（面板保持展开，支持连续
+   * 添加）。失败：草稿回滚到本次添加前、勾选保留供重试，错误由块底 saveError 显示。
    */
   const addSelected = async (): Promise<void> => {
     if (!canSave || !hasSavedName || baseId === undefined || modelsAdding) return
     const ordered = catalogOptions.filter((option) => catalogSelection.has(option.key))
     const toAdd = ordered.filter(
-      (option) => !modelsDraft.some((candidate) => candidate.provider.trim() === option.providerId.trim() && candidate.model.trim() === option.modelId.trim()),
+      (option) => !baseModels.some((candidate) => candidate.provider.trim() === option.providerId.trim() && candidate.model.trim() === option.modelId.trim()),
     )
     if (toAdd.length === 0) {
       setCatalogSelection(new Set())
       setCatalogQuery('')
       return
     }
+    const additions = toAdd.map((option) => ({ provider: option.providerId, model: option.modelId }))
     const previousDraft = modelsDraft
-    const next = [...modelsDraft, ...toAdd.map((option) => ({ provider: option.providerId, model: option.modelId }))]
+    // payload 与新基线同源：持久化基线 + 本次新增，暂存改动不进请求。
+    const persistedTarget = [...baseModels, ...additions]
     setModelsSavedNotice(null)
-    setModelsDraft(next)
+    setModelsDraft([...modelsDraft, ...additions])
     setModelsAdding(true)
-    const ok = await props.store.saveRole({ id: baseId, name: baseName, description: baseDesc, models: copyCandidates(next) })
+    const ok = await props.store.saveRole({ id: baseId, name: baseName, description: baseDesc, models: copyCandidates(persistedTarget) })
     setModelsAdding(false)
     if (!ok) {
-      // 失败回滚：列表恢复到本次添加前，勾选保留供重试；错误信息由 store.saveError 显示。
+      // 失败回滚：草稿恢复到本次添加前，勾选保留供重试；错误信息由 store.saveError 显示。
       setModelsDraft(previousDraft)
       return
     }
-    setBaseModels(copyCandidates(next))
+    // 成功：基线推进到「基线 + 本次新增」；草稿已含新增行且保留暂存意图，不动。
+    setBaseModels(copyCandidates(persistedTarget))
     setModelsSavedNotice(`已添加并保存 ${toAdd.length} 个候选模型`)
     // 添加后清空勾选与搜索词，但**面板保持展开**：用户点「收起」才收。
     setCatalogSelection(new Set())
