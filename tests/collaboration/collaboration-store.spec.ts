@@ -32,10 +32,10 @@ function scriptedApi(): {
   setReadRecord: (impl: (root: string, taskId: string, recordId: string) => Promise<SavedRecord>) => void
   setListRoles: (impl: () => Promise<RoleTemplate[]>) => void
   setSaveRole: (impl: (input: { id?: string; name: string; description: string; models?: Array<{ provider: string; model: string }> }) => Promise<RoleTemplate>) => void
-  calls: { listRecords: number; readRecord: number; listRoles: number; saveRole: number }
+  calls: { listRecords: number; readRecord: number; listRoles: number; saveRole: number; readRouterPrompt: number; saveRouterPrompt: number }
   lastListRoot: () => string | undefined
 } {
-  const calls = { listRecords: 0, readRecord: 0, listRoles: 0, saveRole: 0 }
+  const calls = { listRecords: 0, readRecord: 0, listRoles: 0, saveRole: 0, readRouterPrompt: 0, saveRouterPrompt: 0 }
   let listRecordsImpl: (root: string) => Promise<WorkRecord[]> = async () => []
   let readRecordImpl: (root: string, taskId: string, recordId: string) => Promise<SavedRecord> = async () => ({ record: {} as WorkRecord, path: '' })
   let listRolesImpl: () => Promise<RoleTemplate[]> = async () => []
@@ -47,6 +47,8 @@ function scriptedApi(): {
     listRoles: async () => { calls.listRoles += 1; return listRolesImpl() },
     saveRole: async (input) => { calls.saveRole += 1; return saveRoleImpl(input) },
     listModelCatalog: async () => ({ unavailable: true, providers: [] }),
+    readRouterPrompt: async () => { calls.readRouterPrompt += 1; return '' },
+    saveRouterPrompt: async (text) => { calls.saveRouterPrompt += 1; return text },
   }
   return {
     api,

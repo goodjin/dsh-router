@@ -16,6 +16,7 @@ import {
   COLLABORATION_API_RECORD_PATH,
   COLLABORATION_API_ROLES_PATH,
   COLLABORATION_API_MODELS_PATH,
+  COLLABORATION_API_PROMPT_PATH,
 } from '../../src/client/collaboration-api.ts'
 import type { RecordQuery, RoleTemplate, SavedRecord, WorkRecord } from '../../src/collaboration/types.ts'
 
@@ -131,6 +132,25 @@ describe('createCollaborationApi — 四条方法与默认同源 fetch', () => {
     expect(capture[2]!.url).toBe(COLLABORATION_API_MODELS_PATH)
     expect(catalog.unavailable).toBe(false)
     expect(catalog.providers[0]!.models[0]!.id).toBe('deepseek-chat')
+  })
+
+  it('readRouterPrompt 走 GET /prompt；saveRouterPrompt 走 PUT /prompt 带 JSON 体', async () => {
+    const capture: Call[] = []
+    const api = createCollaborationApi({
+      fetch: fakeFetch({
+        responses: [
+          { body: { prompt: '旧手册' } },
+          { body: { prompt: '新手册' } },
+        ],
+        capture,
+      }),
+    })
+    await expect(api.readRouterPrompt()).resolves.toBe('旧手册')
+    expect(capture[0]!.url).toBe(COLLABORATION_API_PROMPT_PATH)
+    await expect(api.saveRouterPrompt('新手册')).resolves.toBe('新手册')
+    expect(capture[1]!.url).toBe(COLLABORATION_API_PROMPT_PATH)
+    expect(capture[1]!.init!.method).toBe('PUT')
+    expect(capture[1]!.init!.body).toBe(JSON.stringify({ prompt: '新手册' }))
   })
 })
 

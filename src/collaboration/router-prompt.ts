@@ -21,9 +21,10 @@
  * 判据由 role-duty 的 kind() 给（会话绑定文件），见 collaboration/context.ts。
  */
 
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
+import { CollaborationError } from './types.ts'
 import { routerPrompt as builtInRouterPrompt } from './prompt.ts'
 
 /** 协作命名空间（与 RecordStore/RoleStore 一致）。 */
@@ -79,6 +80,25 @@ export async function ensureRouterPromptFile(
   }
 }
 
+/**
+ * 写 Router 手册（原子写：先写同目录临时文件，再 rename 覆盖目标）。
+ *
+ * 只做「写文件」这一件事；调用方（HTTP 路由）负责准入与请求体校验。写成功后由
+ * createRouterPromptService 的 save 同步更新缓存。
+ */
+export async function saveRouterPrompt(dataDir: string, text: string): Promise<void> {
+  const path = routerPromptPath(dataDir)
+  const tmp = `${path}.tmp-${process.pid}-${Date.now()}`
+  try {
+    await mkdir(join(dataDir, NAMESPACE, PROMPTS_DIR), { recursive: true })
+    await writeFile(tmp, text, { encoding: 'utf8' })
+    await rename(tmp, path)
+  } catch (error) {
+    await rm(tmp, { force: true }).catch(() => {})
+    throw new CollaborationError('IO_ERROR', `写入 Router 手册失败: ${path}`, { cause: error })
+  }
+}
+
 /** 读一次文件的结果：来源是盘上文件还是内置默认。 */
 export interface RouterPromptLoad {
   /** 生效文本。 */
@@ -116,6 +136,8 @@ export interface RouterPromptService {
   isStale(): boolean
   /** 后台刷新：读盘；失败则回落内置默认（不改盘）。返回生效文本。 */
   refresh(): Promise<string>
+  /** 保存手册：原子写盘并同步缓存。失败抛错、缓存保持旧值。 */
+  save(text: string): Promise<void>
   /** 种文件：缺失才写，已存在永不覆盖。 */
   seed(): Promise<RouterPromptSeedResult>
 }
@@ -155,6 +177,13 @@ export function createRouterPromptService(deps: {
     return pending
   }
 
+  const save = async (text: string): Promise<void> => {
+    await saveRouterPrompt(deps.dataDir, text)
+    cache.text = text
+    cache.source = 'file'
+    cache.at = Date.now()
+  }
+
   const service: RouterPromptService = {
     path,
     get: () => cache.text,
@@ -163,6 +192,7 @@ export function createRouterPromptService(deps: {
     // loadRouterPrompt 内部已把读失败吃掉并回落内置默认（不改盘），这里不再包一层
     // 走不到的 catch；真出错就让调用方自己的 .catch 接住。
     refresh,
+    save,
     seed: () => ensureRouterPromptFile(deps.dataDir, defaultText),
   }
 

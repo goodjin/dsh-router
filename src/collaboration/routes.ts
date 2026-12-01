@@ -1,12 +1,13 @@
 /**
  * 轻量协作宿主薄路由（计划 Task 3，Layer 4）。
  *
- * 前缀 `/router/collaboration`，三条只读/模板路由：
+ * 前缀 `/router/collaboration`，五条只读/模板路由：
  *   GET  /records?rootSessionId=&taskId=&kind=  → WorkRecord[]（复用 RecordStore.list）
  *   GET  /record?rootSessionId=&taskId=&recordId= → SavedRecord（复用 RecordStore.read）
  *   GET  /roles                                 → RoleTemplate[]（复用 RoleStore.list）
  *   POST /roles {id?,name,description,models?}  → RoleTemplate（带 id 按 ID 更新、不带 id 新建）
  *   GET  /models                                → 可路由模型清单（sessionController.modelCatalog；缺席时 200 且 unavailable）
+ *   GET/PUT /prompt                             → Router 手册（固定名文件；PUT 原子写盘）
  *
  * 第一版工作台只读任务资料：记录修改由模型工具负责，宿主不挂任务写/控制路由
  * （旧 /router/tasks/control 等一概不注册）。本文件只折叠 HTTP，逻辑全部在注入的
@@ -24,12 +25,14 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 
 import { CollaborationError, type RecordQuery, type RecordStore, type RoleStore } from './types.ts'
+import type { RouterPromptService } from './router-prompt.ts'
 
 /** 三条路由前缀（与客户端 api 一侧逐字对齐）。 */
 export const COLLABORATION_RECORDS_PATH = '/router/collaboration/records'
 export const COLLABORATION_RECORD_PATH = '/router/collaboration/record'
 export const COLLABORATION_ROLES_PATH = '/router/collaboration/roles'
 export const COLLABORATION_MODELS_PATH = '/router/collaboration/models'
+export const COLLABORATION_PROMPT_PATH = '/router/collaboration/prompt'
 
 /** 模型切换（派发时自动选模型）用的 llm 最小面。不要放进 webServer 那组必需 inject。 */
 export interface CollaborationLlm {
@@ -105,6 +108,8 @@ export interface CollaborationRouteContext {
 export interface CollaborationRouteDeps {
   records: RecordStore
   roles: RoleStore
+  /** Router 手册服务（固定名文件）。工作台路由用它读/写 router.md。 */
+  routerPrompt?: RouterPromptService
   /** 请求时再读，好让 sessionController 的机会式 inject 晚于路由注册也能用。缺席则清单 unavailable。 */
   sessionController?: () => CollaborationSessionController | undefined
 }
@@ -193,7 +198,7 @@ export function registerCollaborationRoutes(
 
   const handle = (
     path: string,
-    methods: readonly ('GET' | 'POST')[],
+    methods: readonly ('GET' | 'POST' | 'PUT')[],
     logic: (request: IncomingMessage) => Promise<{ status: number; body: string }>,
   ): void => {
     const allow = methods.join(', ')
@@ -211,7 +216,7 @@ export function registerCollaborationRoutes(
               return
             }
             // 2) 方法校验（未识别方法 405 + allow 头）。
-            if (request.method === undefined || !methods.includes(request.method as 'GET' | 'POST')) {
+            if (request.method === undefined || !methods.includes(request.method as 'GET' | 'POST' | 'PUT')) {
               response.writeHead(405, { allow })
               response.end(JSON.stringify({ error: { code: 'METHOD_NOT_ALLOWED', message: `method not allowed（允许 ${allow}）` } }))
               return
@@ -291,6 +296,37 @@ export function registerCollaborationRoutes(
     // name 非空、名称唯一与 id 合法性由 RoleStore.save 校验（INVALID_INPUT）。
     const saved = await deps.roles.save(input)
     return { status: 200, body: JSON.stringify(saved) }
+  })
+
+  handle(COLLABORATION_PROMPT_PATH, ['GET', 'PUT'], async (request) => {
+    const routerPrompt = deps.routerPrompt
+    if (routerPrompt === undefined) {
+      throw new CollaborationError('INVALID_INPUT', 'Router 手册服务不可用')
+    }
+    if (request.method === 'GET') {
+      // 先刷一次缓存再取值，保证协作页拿到的是盘上最新文本。
+      await routerPrompt.refresh()
+      return { status: 200, body: JSON.stringify({ prompt: routerPrompt.get(), path: routerPrompt.path }) }
+    }
+    const raw = await readBody(request)
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw)
+    } catch (error) {
+      throw new CollaborationError('INVALID_INPUT', `请求体不是合法 JSON：${error instanceof Error ? error.message : String(error)}`)
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new CollaborationError('INVALID_INPUT', '请求体须为 JSON 对象')
+    }
+    const body = parsed as { prompt?: unknown }
+    if (typeof body.prompt !== 'string') {
+      throw new CollaborationError('INVALID_INPUT', 'prompt 必须是字符串')
+    }
+    if (body.prompt.trim() === '') {
+      throw new CollaborationError('INVALID_INPUT', 'Router 手册不能为空')
+    }
+    await routerPrompt.save(body.prompt)
+    return { status: 200, body: JSON.stringify({ prompt: body.prompt, path: routerPrompt.path }) }
   })
 
   handle(COLLABORATION_MODELS_PATH, ['GET'], async () => {

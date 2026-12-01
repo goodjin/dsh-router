@@ -19,6 +19,7 @@ const COLLABORATION_RECORDS_PATH = "/router/collaboration/records";
 const COLLABORATION_RECORD_PATH = "/router/collaboration/record";
 const COLLABORATION_ROLES_PATH = "/router/collaboration/roles";
 const COLLABORATION_MODELS_PATH = "/router/collaboration/models";
+const COLLABORATION_PROMPT_PATH = "/router/collaboration/prompt";
 /** POST 体上限：1MiB（1024×1024）简单 UI 传输限（非源存储约束）；按累计字节计，非 string 长度。 */
 const BODY_LIMIT = 1024 * 1024;
 /**
@@ -192,6 +193,39 @@ function registerCollaborationRoutes(ctx, deps) {
 			body: JSON.stringify(saved)
 		};
 	});
+	handle(COLLABORATION_PROMPT_PATH, ["GET", "PUT"], async (request) => {
+		const routerPrompt = deps.routerPrompt;
+		if (routerPrompt === void 0) throw new CollaborationError("INVALID_INPUT", "Router 手册服务不可用");
+		if (request.method === "GET") {
+			await routerPrompt.refresh();
+			return {
+				status: 200,
+				body: JSON.stringify({
+					prompt: routerPrompt.get(),
+					path: routerPrompt.path
+				})
+			};
+		}
+		const raw = await readBody(request);
+		let parsed;
+		try {
+			parsed = JSON.parse(raw);
+		} catch (error) {
+			throw new CollaborationError("INVALID_INPUT", `请求体不是合法 JSON：${error instanceof Error ? error.message : String(error)}`);
+		}
+		if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new CollaborationError("INVALID_INPUT", "请求体须为 JSON 对象");
+		const body = parsed;
+		if (typeof body.prompt !== "string") throw new CollaborationError("INVALID_INPUT", "prompt 必须是字符串");
+		if (body.prompt.trim() === "") throw new CollaborationError("INVALID_INPUT", "Router 手册不能为空");
+		await routerPrompt.save(body.prompt);
+		return {
+			status: 200,
+			body: JSON.stringify({
+				prompt: body.prompt,
+				path: routerPrompt.path
+			})
+		};
+	});
 	handle(COLLABORATION_MODELS_PATH, ["GET"], async () => {
 		const sc = deps.sessionController?.();
 		if (sc === void 0 || typeof sc.modelCatalog !== "function") return {
@@ -282,9 +316,10 @@ function apply(ctx) {
 		registerCollaborationRoutes(ctx, {
 			records: ctx.routerCollaboration.records,
 			roles: ctx.routerCollaboration.roles,
+			routerPrompt: ctx.routerCollaboration.routerPrompt,
 			sessionController: () => scFace
 		});
-		console.log("[dsh-router] workbench routes registered: /router/collaboration/records, /router/collaboration/record, /router/collaboration/roles, /router/collaboration/models");
+		console.log("[dsh-router] workbench routes registered: /router/collaboration/records, /router/collaboration/record, /router/collaboration/roles, /router/collaboration/models, /router/collaboration/prompt");
 	} catch (error) {
 		console.warn("[dsh-router] workbench routes registration failed:", error instanceof Error ? error.message : String(error));
 	}

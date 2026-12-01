@@ -283,7 +283,7 @@ export function CollaborationView(props: CollaborationViewProps): ReactNode {
           style={{ ...TAB_STYLE, ...(activeTab === 'roles' ? TAB_ACTIVE_STYLE : {}) }}
           onClick={() => { setActiveTab('roles') }}
         >
-          角色{state.templates.length > 0 ? `（${state.templates.length}）` : ''}
+          角色{state.templates.length > 0 ? `（${state.templates.length + 1}）` : ''}
         </button>
       </div>
       {activeTab === 'roles' ? <RolesTab store={props.store} /> : null}

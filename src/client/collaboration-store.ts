@@ -42,6 +42,12 @@ export interface CollaborationState {
   rolesError: string | null
   /** 保存角色失败信息（保留草稿，由用户重试）。 */
   saveError: string | null
+  /** Router 手册文本（协作页角色列表里的特殊条目）。 */
+  routerPrompt: string
+  /** Router 手册读取失败信息。 */
+  routerPromptError: string | null
+  /** Router 手册保存失败信息（保留草稿，由用户重试）。 */
+  saveRouterPromptError: string | null
 }
 
 /** startCollaborationStore 的依赖。 */
@@ -66,6 +72,9 @@ export interface CollaborationStore {
   refreshModelCatalog(): Promise<void>
   saveRole(input: { id?: string; name: string; description: string; models?: RoleModelCandidate[] }): Promise<boolean>
   clearSaveError(): void
+  refreshRouterPrompt(): Promise<void>
+  saveRouterPrompt(text: string): Promise<boolean>
+  clearSaveRouterPromptError(): void
 }
 
 function errorMessage(error: unknown): string {
@@ -94,6 +103,9 @@ export function startCollaborationStore(deps: CollaborationStoreDeps): Collabora
   let recordsError: string | null = null
   let rolesError: string | null = null
   let saveError: string | null = null
+  let routerPrompt = ''
+  let routerPromptError: string | null = null
+  let saveRouterPromptError: string | null = null
 
   // 缓存的状态对象：useSyncExternalStore 要求 getSnapshot 在状态未变时返回同一引用，
   // 否则每次 render 都「像变了」→ 无限重渲染。每次变更在 apply 里重建。
@@ -109,6 +121,9 @@ export function startCollaborationStore(deps: CollaborationStoreDeps): Collabora
     recordsError: null,
     rolesError: null,
     saveError: null,
+    routerPrompt: '',
+    routerPromptError: null,
+    saveRouterPromptError: null,
   }
 
   // 竞态防线：仅 UI 请求生成计数器。根/当前会话切换即在途请求作废；每次新加载推进序号。
@@ -149,6 +164,9 @@ export function startCollaborationStore(deps: CollaborationStoreDeps): Collabora
       recordsError,
       rolesError,
       saveError,
+      routerPrompt,
+      routerPromptError,
+      saveRouterPromptError,
     }
     emit()
   }
@@ -297,6 +315,33 @@ export function startCollaborationStore(deps: CollaborationStoreDeps): Collabora
     clearSaveError(): void {
       if (saveError === null) return
       apply(() => { saveError = null })
+    },
+
+    async refreshRouterPrompt(): Promise<void> {
+      try {
+        const text = await api.readRouterPrompt()
+        apply(() => { routerPrompt = text; routerPromptError = null })
+      } catch (error) {
+        report(`collaboration router prompt load failed: ${errorMessage(error)}`)
+        apply(() => { routerPrompt = ''; routerPromptError = errorMessage(error) })
+      }
+    },
+
+    async saveRouterPrompt(text: string): Promise<boolean> {
+      try {
+        const saved = await api.saveRouterPrompt(text)
+        apply(() => { routerPrompt = saved; routerPromptError = null; saveRouterPromptError = null })
+        return true
+      } catch (error) {
+        report(`collaboration router prompt save failed: ${errorMessage(error)}`)
+        apply(() => { saveRouterPromptError = errorMessage(error) })
+        return false
+      }
+    },
+
+    clearSaveRouterPromptError(): void {
+      if (saveRouterPromptError === null) return
+      apply(() => { saveRouterPromptError = null })
     },
   }
 }
