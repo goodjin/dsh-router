@@ -56,6 +56,8 @@ async function harness(options?: {
    * 返回 undefined = 目录读不到（resolveModelInfo 抛错）→ 不传强度。
    */
   efforts?: (provider: string, model: string) => string[] | undefined
+  /** 进入切换链路后等 agents 面 / 等空闲的上限（默认 30 秒；测试里调小以覆盖超时）。 */
+  waitPolicy?: { timeoutMs?: number; pollMs?: number }
 }): Promise<Harness> {
   const dir = await mkdtemp(join(tmpdir(), 'router-model-switch-'))
   roots.push(dir)
@@ -107,6 +109,7 @@ async function harness(options?: {
     getSubagents: () => ({ sendMessage }),
     getLlm: () => llm,
     breakers,
+    waitPolicy: options?.waitPolicy,
   })
   runs.set(CHILD, {
     sequence,
@@ -169,6 +172,19 @@ function turnStartEvent(turn: number): unknown {
 
 async function endTurn(h: Harness, code: string, turn = 1, extra?: { status?: number; message?: string; providerRetryAfterMs?: number; retryAfterMs?: number; retryAfter?: number }): Promise<void> {
   await h.switcher.onSessionEvent({ id: CHILD }, errorEvent(code, turn, extra))
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/** 轮询等待某个条件成立（等待链路的断言不能靠固定 sleep 猜时序）。 */
+async function waitUntil(check: () => boolean | Promise<boolean>, timeoutMs = 2_000): Promise<void> {
+  const started = Date.now()
+  while (!(await check())) {
+    if (Date.now() - started > timeoutMs) throw new Error('等待条件超时')
+    await delay(5)
+  }
 }
 
 async function taskLabel(h: Harness): Promise<string | undefined> {
@@ -630,6 +646,82 @@ describe('model switch state machine', () => {
     expect(h.select).toHaveBeenCalledTimes(1)
     expect(h.sendMessage).toHaveBeenCalled()
     expect(h.runs.get(CHILD)?.phase).toBe('armed')
+  })
+
+  it('取不到 agents 服务面时不再静默：有限等待超时后写「模型切换受阻」并标任务受阻', async () => {
+    // 缺陷回归：以前 agents 面为 undefined 就静默 return——不换模型、不写报告、不标受阻，
+    // 任务表面停在「进行中」，实际已经放弃切换。
+    const h = await harness({ agentsMissing: true, waitPolicy: { timeoutMs: 20, pollMs: 5 } })
+    await endTurn(h, 'RATE_LIMIT', 1, { status: 429, message: '限流' })
+    await waitUntil(async () => (await reports(h)).length === 1)
+    expect(h.select).not.toHaveBeenCalled()
+    expect(h.sendMessage).not.toHaveBeenCalled()
+    expect(await taskLabel(h)).toBe('受阻')
+    const blocked = await reports(h)
+    expect(blocked).toHaveLength(1)
+    expect(blocked[0]!.title).toBe('模型切换受阻')
+    expect(blocked[0]!.body).toContain('取不到宿主 agents 服务面')
+    expect(blocked[0]!.body).toContain('未换模型、未投递继续')
+    expect(blocked[0]!.body).toContain('select 已改模型：否')
+    expect(blocked[0]!.body).toContain('任务已标为受阻')
+    expect(blocked[0]!.sessions).toEqual([{ sessionId: CHILD, label: '执行者' }])
+  })
+
+  it('子会话始终不空闲时不静默：超时后写受阻报告，原因写明等待空闲超时', async () => {
+    const h = await harness({ waitPolicy: { timeoutMs: 20, pollMs: 5 } })
+    h.setStatus('running')
+    await endTurn(h, 'SERVER', 1, { status: 502, message: '网关错误' })
+    await waitUntil(async () => (await reports(h)).length === 1)
+    expect(h.select).not.toHaveBeenCalled()
+    expect(await taskLabel(h)).toBe('受阻')
+    const blocked = await reports(h)
+    expect(blocked).toHaveLength(1)
+    expect(blocked[0]!.body).toContain('子会话还没进入空闲状态')
+    expect(blocked[0]!.body).toContain('running')
+    // 上一轮的错误也要写进报告，别只剩「等超时」这一条线索。
+    expect(blocked[0]!.body).toContain('上一轮失败：SERVER 网关错误')
+  })
+
+  it('等待后恢复空闲：轮询自己就能完成切换（不依赖 agent/status 事件）', async () => {
+    const h = await harness({ waitPolicy: { timeoutMs: 2_000, pollMs: 5 } })
+    h.setStatus('running')
+    await endTurn(h, 'RATE_LIMIT', 1, { status: 429, message: '限流' })
+    expect(h.select).not.toHaveBeenCalled()
+    // 只把状态改回 idle，不发任何事件：靠等待轮询推进。
+    h.setStatus('idle')
+    await waitUntil(async () => (await reports(h)).length === 1)
+    expect(h.select).toHaveBeenCalledWith({ provider: 'openai', model: 'gpt-4.1', reasoningEffort: 'medium' })
+    expect(h.sendMessage).toHaveBeenCalledTimes(1)
+    expect(h.runs.get(CHILD)?.phase).toBe('armed')
+    expect(h.runs.get(CHILD)?.index).toBe(1)
+    expect(await taskLabel(h)).toBe('待处理')
+    const written = await reports(h)
+    expect(written).toHaveLength(1)
+    expect(written[0]!.title).toBe('模型切换')
+    expect(written[0]!.body).toContain('已从 deepseek/deepseek-chat 换到 openai/gpt-4.1')
+  })
+
+  it('等待后 agents 服务面出现：轮询自己就能完成切换', async () => {
+    const h = await harness({ agentsMissing: true, waitPolicy: { timeoutMs: 2_000, pollMs: 5 } })
+    await endTurn(h, 'RATE_LIMIT', 1, { status: 429, message: '限流' })
+    expect(h.select).not.toHaveBeenCalled()
+    h.setAgents({ get: (id) => (id === CHILD ? h.child : id === PARENT ? h.parent : undefined) })
+    await waitUntil(async () => (await reports(h)).length === 1)
+    expect(h.sendMessage).toHaveBeenCalledTimes(1)
+    expect(h.runs.get(CHILD)?.phase).toBe('armed')
+    expect((await reports(h))[0]!.title).toBe('模型切换')
+  })
+
+  it('等待期间的 idle 事件不会排出第二条切换（同一轮只切一次）', async () => {
+    const h = await harness({ waitPolicy: { timeoutMs: 2_000, pollMs: 5 } })
+    h.setStatus('running')
+    await endTurn(h, 'RATE_LIMIT', 1, { status: 429, message: '限流' })
+    h.setStatus('idle')
+    await h.switcher.onAgentStatus({ agent: { id: CHILD }, status: 'idle' })
+    await waitUntil(() => h.runs.get(CHILD)?.phase === 'armed')
+    await delay(30)
+    expect(h.select).toHaveBeenCalledTimes(1)
+    expect(h.sendMessage).toHaveBeenCalledTimes(1)
   })
 
   it('写报告或改标签失败只记 warn，不向调用方抛', async () => {

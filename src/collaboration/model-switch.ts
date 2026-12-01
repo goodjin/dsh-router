@@ -57,6 +57,8 @@ export interface ChildModelRun {
   delivering?: boolean
   /** 因熔断被跳过的候选（回退链里没走到的那些，报告里要写明，别让人以为没试过）。 */
   skipped?: RoleModelCandidate[]
+  /** 开始等待「agents 面就绪 / 子会话空闲」的时刻（毫秒时间戳）；等到了就清掉。 */
+  waitingSince?: number
 }
 
 export interface ModelSwitchAgent {
@@ -95,6 +97,11 @@ export interface ModelSwitchDeps {
   getLlm(): ModelSwitchLlm | undefined
   /** 模型熔断表（共享单实例，宿主进程内存）：出错记熔断，回退链跳过熔断中的候选。 */
   breakers?: BreakerTable
+  /**
+   * 进入切换链路却暂时走不下去（取不到 agents 服务面 / 子会话还没空闲）时的等待上限。
+   * 超时不再静默：写「模型切换受阻」报告并把任务标受阻。默认 30 秒、每 500ms 重试一次。
+   */
+  waitPolicy?: { timeoutMs?: number; pollMs?: number }
 }
 
 export interface ModelSwitchController {
@@ -195,6 +202,21 @@ async function modelListed(
   }
 }
 
+/**
+ * 进入切换链路后「等 agents 面就绪 / 等子会话空闲」的上限与重试间隔。
+ *
+ * 这两个常量存在的理由：以前取不到 agents 面、或子会话不是 idle 时 proceed 直接 return——
+ * 不换模型、不写报告、任务也不标受阻，任务表面停在「进行中」，实际已经放弃切换。
+ * 现在改成有限等待：等到了继续换，等不到就写「模型切换受阻」报告并标受阻。
+ */
+const WAIT_TIMEOUT_MS = 30_000
+const WAIT_POLL_MS = 500
+
+function formatWait(ms: number): string {
+  if (ms < 1000) return `${Math.max(0, Math.round(ms))} 毫秒`
+  return `${(ms / 1000).toFixed(1)} 秒`
+}
+
 export function createModelSwitch(deps: ModelSwitchDeps): ModelSwitchController {
   const { runs, records, signal } = deps
 
@@ -272,6 +294,7 @@ export function createModelSwitch(deps: ModelSwitchDeps): ModelSwitchController 
     detail: { stuck: RoleModelCandidate; selectChanged: boolean; delivered: boolean; errorText: string; extra?: string },
   ): Promise<void> => {
     run.phase = 'stopped'
+    clearWait(childId)
     const lines = [
       '不能安全地再自动走下一步。',
       `卡在候选：${formatPair(detail.stuck)}`,
@@ -294,6 +317,7 @@ export function createModelSwitch(deps: ModelSwitchDeps): ModelSwitchController 
   const stopExhausted = async (run: ChildModelRun, childId: string): Promise<void> => {
     commitPending(run)
     run.phase = 'stopped'
+    clearWait(childId)
     const last = run.failures[run.failures.length - 1]
     const lines = [
       '候选已用完，已停止。',
@@ -315,6 +339,103 @@ export function createModelSwitch(deps: ModelSwitchDeps): ModelSwitchController 
     await writeReport(run, childId, '模型切换受阻', lines.join('\n'))
   }
 
+  const waitTimeoutMs = deps.waitPolicy?.timeoutMs ?? WAIT_TIMEOUT_MS
+  const waitPollMs = deps.waitPolicy?.pollMs ?? WAIT_POLL_MS
+  /**
+   * 正在等待的会话：since = 开始等的那一刻，scheduled = 已排了下一轮重试或超时结算。
+   * 每个会话同时只排一轮，避免每次事件都多排一条重试。
+   */
+  const waits = new Map<string, { since: number; reason: string; scheduled: boolean }>()
+
+  const sleep = (ms: number): Promise<void> => new Promise((resolve) => {
+    if (signal.aborted || ms <= 0) {
+      resolve()
+      return
+    }
+    function done(): void {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', done)
+      resolve()
+    }
+    const timer = setTimeout(done, ms)
+    signal.addEventListener('abort', done, { once: true })
+  })
+
+  /** 等到下一步了：把等待状态清掉（下次卡住重新计时）。 */
+  const clearWait = (childId: string): void => {
+    waits.delete(childId)
+    const run = runs.get(childId)
+    if (run !== undefined) run.waitingSince = undefined
+  }
+
+  /**
+   * 等不到就写「模型切换受阻」并标受阻——这条出口必须有记录。
+   * 以前这里是静默 return：不换模型、不写报告、不标受阻，任务表面停在「进行中」。
+   */
+  const stopWaiting = async (childId: string, reason: string, waitedMs: number): Promise<void> => {
+    const run = runs.get(childId)
+    if (run === undefined || run.phase !== 'switching' || signal.aborted) return
+    run.delivering = true
+    try {
+      if (signal.aborted || run.phase !== 'switching') return
+      commitPending(run)
+      const last = run.failures[run.failures.length - 1]
+      const extra = [
+        `进入切换链路后等了约 ${formatWait(waitedMs)} 仍无法继续：${reason}。`,
+        ...(last === undefined ? [] : [`上一轮失败：${last.code} ${last.message}`]),
+        '未换模型、未投递继续。',
+      ].join('\n')
+      await stopUnsafe(run, childId, {
+        stuck: run.sequence[run.index]!,
+        selectChanged: false,
+        delivered: false,
+        errorText: `${reason}（等了约 ${formatWait(waitedMs)} 仍未恢复）`,
+        extra,
+      })
+    } finally {
+      run.delivering = false
+    }
+  }
+
+  const retryAfterWait = async (childId: string): Promise<void> => {
+    await sleep(waitPollMs)
+    const state = waits.get(childId)
+    if (state === undefined) return
+    state.scheduled = false
+    if (signal.aborted) {
+      waits.delete(childId)
+      return
+    }
+    const run = runs.get(childId)
+    if (run === undefined || run.phase !== 'switching') {
+      clearWait(childId)
+      return
+    }
+    await proceed(childId)
+  }
+
+  /**
+   * 进了切换链路却暂时走不下去（取不到 agents 服务面 / 子会话还没空闲）时的统一出口：
+   * 有限等待，超时就写受阻报告并标受阻。禁止静默 return。
+   */
+  const waitForNext = (childId: string, reason: string): void => {
+    const run = runs.get(childId)
+    if (run === undefined || signal.aborted) return
+    const state = waits.get(childId) ?? { since: Date.now(), reason, scheduled: false }
+    state.reason = reason
+    waits.set(childId, state)
+    run.waitingSince = state.since
+    if (state.scheduled) return
+    state.scheduled = true
+    const waited = Date.now() - state.since
+    if (waited >= waitTimeoutMs) {
+      waits.delete(childId)
+      void stopWaiting(childId, reason, waited).catch(warn)
+      return
+    }
+    void retryAfterWait(childId).catch(warn)
+  }
+
   const proceed = async (childId: string): Promise<void> => {
     const run = runs.get(childId)
     if (run === undefined || run.phase !== 'switching' || run.delivering === true || signal.aborted) return
@@ -329,7 +450,11 @@ export function createModelSwitch(deps: ModelSwitchDeps): ModelSwitchController 
       return
     }
     const agents = deps.getAgents()
-    if (agents === undefined) return
+    if (agents === undefined) {
+      // 取不到 agents 面不再静默 return：有限等待，等不到就写受阻报告并标受阻。
+      waitForNext(childId, '取不到宿主 agents 服务面')
+      return
+    }
     const agent = agents.get(childId)
     if (agent === undefined) {
       run.delivering = true
@@ -348,8 +473,12 @@ export function createModelSwitch(deps: ModelSwitchDeps): ModelSwitchController 
       }
       return
     }
-    if (agent.status !== 'idle') return
-    if (agents.get(childId)?.status !== 'idle') return
+    if (agent.status !== 'idle' || agents.get(childId)?.status !== 'idle') {
+      // 子会话还没空闲也不再静默丢：有限等待（轮询 + idle 事件都会重试），等不到写受阻报告。
+      waitForNext(childId, `子会话还没进入空闲状态（当前 ${String(agents.get(childId)?.status ?? agent.status ?? '未知')}）`)
+      return
+    }
+    clearWait(childId)
     run.delivering = true
     let successReport: { title: string; body: string } | undefined
     try {
@@ -455,6 +584,7 @@ export function createModelSwitch(deps: ModelSwitchDeps): ModelSwitchController 
       run.index = chosen
       run.phase = 'armed'
       run.failedTurn = undefined
+      clearWait(childId)
       const reported = failure ?? run.failures[run.failures.length - 1]
       const statusLine = reported?.status !== undefined ? `状态：${reported.status}\n` : ''
       const breakerState = deps.breakers?.get(breakerKey(from.provider, from.model))
@@ -483,10 +613,12 @@ export function createModelSwitch(deps: ModelSwitchDeps): ModelSwitchController 
     }
   }
 
-  const arm = (run: ChildModelRun, turn: number, failure: ChildModelFailure): void => {
+  const arm = (childId: string, run: ChildModelRun, turn: number, failure: ChildModelFailure): void => {
     run.phase = 'switching'
     run.failedTurn = turn
     run.pending = failure
+    // 新一次失败：等待计时重新开始（上一轮的等待不算数）。
+    clearWait(childId)
   }
 
   return {
@@ -559,7 +691,7 @@ export function createModelSwitch(deps: ModelSwitchDeps): ModelSwitchController 
       }
       // 这一轮模型用不了：记一次熔断（按错误类别给时长）再换下一个。
       trip(current, turnError)
-      arm(run, turn, failure)
+      arm(childId, run, turn, failure)
       await proceed(childId)
     },
 
@@ -575,7 +707,11 @@ export function createModelSwitch(deps: ModelSwitchDeps): ModelSwitchController 
     async onAgentsAvailable(): Promise<void> {
       if (signal.aborted) return
       const pending = [...runs.keys()]
-      for (const childId of pending) await proceed(childId)
+      for (const childId of pending) {
+        // 服务面刚就绪：把等待重新计时，别拿之前等的时间直接判超时。
+        clearWait(childId)
+        await proceed(childId)
+      }
     },
   }
 }

@@ -2905,6 +2905,19 @@ async function modelListed(llm, provider, model) {
 		return "unreadable";
 	}
 }
+/**
+* 进入切换链路后「等 agents 面就绪 / 等子会话空闲」的上限与重试间隔。
+*
+* 这两个常量存在的理由：以前取不到 agents 面、或子会话不是 idle 时 proceed 直接 return——
+* 不换模型、不写报告、任务也不标受阻，任务表面停在「进行中」，实际已经放弃切换。
+* 现在改成有限等待：等到了继续换，等不到就写「模型切换受阻」报告并标受阻。
+*/
+const WAIT_TIMEOUT_MS = 3e4;
+const WAIT_POLL_MS = 500;
+function formatWait(ms) {
+	if (ms < 1e3) return `${Math.max(0, Math.round(ms))} 毫秒`;
+	return `${(ms / 1e3).toFixed(1)} 秒`;
+}
 function createModelSwitch(deps) {
 	const { runs, records, signal } = deps;
 	const commitPending = (run) => {
@@ -2970,6 +2983,7 @@ function createModelSwitch(deps) {
 	};
 	const stopUnsafe = async (run, childId, detail) => {
 		run.phase = "stopped";
+		clearWait(childId);
 		const lines = [
 			"不能安全地再自动走下一步。",
 			`卡在候选：${formatPair(detail.stuck)}`,
@@ -2991,6 +3005,7 @@ function createModelSwitch(deps) {
 	const stopExhausted = async (run, childId) => {
 		commitPending(run);
 		run.phase = "stopped";
+		clearWait(childId);
 		const last = run.failures[run.failures.length - 1];
 		const lines = [
 			"候选已用完，已停止。",
@@ -3006,6 +3021,101 @@ function createModelSwitch(deps) {
 		await markBlocked(run);
 		await writeReport(run, childId, "模型切换受阻", lines.join("\n"));
 	};
+	const waitTimeoutMs = deps.waitPolicy?.timeoutMs ?? WAIT_TIMEOUT_MS;
+	const waitPollMs = deps.waitPolicy?.pollMs ?? WAIT_POLL_MS;
+	/**
+	* 正在等待的会话：since = 开始等的那一刻，scheduled = 已排了下一轮重试或超时结算。
+	* 每个会话同时只排一轮，避免每次事件都多排一条重试。
+	*/
+	const waits = /* @__PURE__ */ new Map();
+	const sleep = (ms) => new Promise((resolve) => {
+		if (signal.aborted || ms <= 0) {
+			resolve();
+			return;
+		}
+		function done() {
+			clearTimeout(timer);
+			signal.removeEventListener("abort", done);
+			resolve();
+		}
+		const timer = setTimeout(done, ms);
+		signal.addEventListener("abort", done, { once: true });
+	});
+	/** 等到下一步了：把等待状态清掉（下次卡住重新计时）。 */
+	const clearWait = (childId) => {
+		waits.delete(childId);
+		const run = runs.get(childId);
+		if (run !== void 0) run.waitingSince = void 0;
+	};
+	/**
+	* 等不到就写「模型切换受阻」并标受阻——这条出口必须有记录。
+	* 以前这里是静默 return：不换模型、不写报告、不标受阻，任务表面停在「进行中」。
+	*/
+	const stopWaiting = async (childId, reason, waitedMs) => {
+		const run = runs.get(childId);
+		if (run === void 0 || run.phase !== "switching" || signal.aborted) return;
+		run.delivering = true;
+		try {
+			if (signal.aborted || run.phase !== "switching") return;
+			commitPending(run);
+			const last = run.failures[run.failures.length - 1];
+			const extra = [
+				`进入切换链路后等了约 ${formatWait(waitedMs)} 仍无法继续：${reason}。`,
+				...last === void 0 ? [] : [`上一轮失败：${last.code} ${last.message}`],
+				"未换模型、未投递继续。"
+			].join("\n");
+			await stopUnsafe(run, childId, {
+				stuck: run.sequence[run.index],
+				selectChanged: false,
+				delivered: false,
+				errorText: `${reason}（等了约 ${formatWait(waitedMs)} 仍未恢复）`,
+				extra
+			});
+		} finally {
+			run.delivering = false;
+		}
+	};
+	const retryAfterWait = async (childId) => {
+		await sleep(waitPollMs);
+		const state = waits.get(childId);
+		if (state === void 0) return;
+		state.scheduled = false;
+		if (signal.aborted) {
+			waits.delete(childId);
+			return;
+		}
+		const run = runs.get(childId);
+		if (run === void 0 || run.phase !== "switching") {
+			clearWait(childId);
+			return;
+		}
+		await proceed(childId);
+	};
+	/**
+	* 进了切换链路却暂时走不下去（取不到 agents 服务面 / 子会话还没空闲）时的统一出口：
+	* 有限等待，超时就写受阻报告并标受阻。禁止静默 return。
+	*/
+	const waitForNext = (childId, reason) => {
+		const run = runs.get(childId);
+		if (run === void 0 || signal.aborted) return;
+		const state = waits.get(childId) ?? {
+			since: Date.now(),
+			reason,
+			scheduled: false
+		};
+		state.reason = reason;
+		waits.set(childId, state);
+		run.waitingSince = state.since;
+		if (state.scheduled) return;
+		state.scheduled = true;
+		const waited = Date.now() - state.since;
+		if (waited >= waitTimeoutMs) {
+			waits.delete(childId);
+			stopWaiting(childId, reason, waited).catch(warn);
+			return;
+		}
+		retryAfterWait(childId).catch(warn);
+	};
 	const proceed = async (childId) => {
 		const run = runs.get(childId);
 		if (run === void 0 || run.phase !== "switching" || run.delivering === true || signal.aborted) return;
@@ -3020,7 +3130,10 @@ function createModelSwitch(deps) {
 			return;
 		}
 		const agents = deps.getAgents();
-		if (agents === void 0) return;
+		if (agents === void 0) {
+			waitForNext(childId, "取不到宿主 agents 服务面");
+			return;
+		}
 		const agent = agents.get(childId);
 		if (agent === void 0) {
 			run.delivering = true;
@@ -3039,8 +3152,11 @@ function createModelSwitch(deps) {
 			}
 			return;
 		}
-		if (agent.status !== "idle") return;
-		if (agents.get(childId)?.status !== "idle") return;
+		if (agent.status !== "idle" || agents.get(childId)?.status !== "idle") {
+			waitForNext(childId, `子会话还没进入空闲状态（当前 ${String(agents.get(childId)?.status ?? agent.status ?? "未知")}）`);
+			return;
+		}
+		clearWait(childId);
 		run.delivering = true;
 		let successReport;
 		try {
@@ -3144,6 +3260,7 @@ function createModelSwitch(deps) {
 			run.index = chosen;
 			run.phase = "armed";
 			run.failedTurn = void 0;
+			clearWait(childId);
 			const reported = failure ?? run.failures[run.failures.length - 1];
 			const statusLine = reported?.status !== void 0 ? `状态：${reported.status}\n` : "";
 			const breakerState = deps.breakers?.get(breakerKey(from.provider, from.model));
@@ -3167,10 +3284,11 @@ function createModelSwitch(deps) {
 		}
 		if (successReport !== void 0 && !signal.aborted) await writeReport(run, childId, successReport.title, successReport.body);
 	};
-	const arm = (run, turn, failure) => {
+	const arm = (childId, run, turn, failure) => {
 		run.phase = "switching";
 		run.failedTurn = turn;
 		run.pending = failure;
+		clearWait(childId);
 	};
 	return {
 		async onSessionEvent(session, event) {
@@ -3227,7 +3345,7 @@ function createModelSwitch(deps) {
 				return;
 			}
 			trip(current, turnError);
-			arm(run, turn, failure);
+			arm(childId, run, turn, failure);
 			await proceed(childId);
 		},
 		async onAgentStatus(payload) {
@@ -3241,7 +3359,10 @@ function createModelSwitch(deps) {
 		async onAgentsAvailable() {
 			if (signal.aborted) return;
 			const pending = [...runs.keys()];
-			for (const childId of pending) await proceed(childId);
+			for (const childId of pending) {
+				clearWait(childId);
+				await proceed(childId);
+			}
 		}
 	};
 }
@@ -3322,11 +3443,19 @@ function apply(ctx, rawConfig) {
 		const llm = child.llm;
 		if (llm !== void 0 && typeof llm.listProviders === "function" && typeof llm.listModels === "function") llmFace = llm;
 	}));
-	track(ctx.inject?.(["agents", "subagents"], (child) => {
-		const got = child;
-		agentsFace = got.agents;
-		subagentsFace = got.subagents;
-		switcher.onAgentsAvailable().catch(warnSwitch);
+	track(ctx.inject?.(["agents"], (child) => {
+		const agents = child.agents;
+		if (agents !== void 0 && typeof agents.get === "function") {
+			agentsFace = agents;
+			switcher.onAgentsAvailable().catch(warnSwitch);
+		}
+	}));
+	track(ctx.inject?.(["subagents"], (child) => {
+		const subagents = child.subagents;
+		if (subagents !== void 0) {
+			subagentsFace = subagents;
+			switcher.onAgentsAvailable().catch(warnSwitch);
+		}
 	}));
 	const offs = [];
 	const host = ctx;
