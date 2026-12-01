@@ -31,6 +31,7 @@ import {
   type ModelSwitchSubagents,
 } from './collaboration/model-switch.ts'
 import type { BreakerTable } from './collaboration/circuit-breaker.ts'
+import type { ModelCatalogFace, ModelCatalogLookup } from './collaboration/reasoning-effort.ts'
 
 /** Loader 行与诊断里看到的插件名（裸包名，与 cordis.patch.yml 的行一致）。 */
 export const name = '@goodjin2/dsh-router'
@@ -47,6 +48,12 @@ export const inject = [] as const
 export const Config = Schema.object({
   dataDir: Schema.string().default(''),
 })
+
+/**
+ * 宿主 llm 面（机会式注入）：模型清单（INVALID_REQUEST 时判断模型还在不在目录里）
+ * ＋ 确切路由元数据（判定候选支持哪几档推理强度）。
+ */
+type EntryLlmFace = CollaborationLlm & ModelCatalogFace
 
 /** 根服务对外暴露的面（tools/context 行经作用域链取用）。 */
 export interface RouterCollaborationFace {
@@ -72,6 +79,12 @@ export interface RouterCollaborationFace {
    * 宿主进程内存，不落盘（重启即清空）；派发与回退共用这一份。
    */
   modelBreakers: BreakerTable
+  /**
+   * 宿主模型目录（可选，机会式注入 llm）：判定候选是否支持某档推理强度。
+   * 取用器形式——调用时取值，llm 晚注入也能取到；缺席/读不到就不传强度
+   * （按模型/通道默认），绝不硬传一档模型不认的强度。
+   */
+  getLlm?: ModelCatalogLookup
 }
 
 /** apply 收到的 ctx 最小面：provide 必需；root 用于全局服务发布；inject 机会式。 */
@@ -92,6 +105,8 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
   const childModelRuns = new Map<string, ChildModelRun>()
   const modelBreakers: BreakerTable = new Map()
   const routerPrompt = createRouterPromptService({ dataDir: runtime.dataDir })
+  // 宿主 llm 面（机会式注入，可能晚于本行到达）：取用器形式，用时取值。
+  let llmFace: EntryLlmFace | undefined
   const face: RouterCollaborationFace = {
     records: runtime.records,
     roles: runtime.roles,
@@ -105,6 +120,7 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
     routerPrompt,
     childModelRuns,
     modelBreakers,
+    getLlm: () => llmFace,
   }
   // 服务必须发布到根作用域：预设内部插件（tools/context 行）经 isolate 符号解析服务，
   // 只有根级 provide 才能让所有子上下文（含预设 realm）看见。ctx.provide 只发布到
@@ -150,7 +166,6 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
   // 监听与 llm/agents 都是机会式的：缺了就跳过自动切换或清单，不挡派发和记录。
   // llm 不进任何必需 inject，否则缺 llm 时整行装载失败。
   const watcher = new AbortController()
-  let llmFace: CollaborationLlm | undefined
   let agentsFace: ModelSwitchAgents | undefined
   let subagentsFace: ModelSwitchSubagents | undefined
   const switcher = createModelSwitch({
@@ -171,7 +186,7 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
     console.warn('[dsh-router] model switch failed:', error instanceof Error ? error.message : String(error))
   }
   track(ctx.inject?.(['llm'], (child) => {
-    const llm = (child as { llm?: CollaborationLlm }).llm
+    const llm = (child as { llm?: EntryLlmFace }).llm
     if (llm !== undefined && typeof llm.listProviders === 'function' && typeof llm.listModels === 'function') {
       llmFace = llm
     }

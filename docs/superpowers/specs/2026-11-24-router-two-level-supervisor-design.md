@@ -41,9 +41,11 @@
   （`assignment.sessions=[childId]`，待处理）。返回
   `{childId, taskId, createdTask, record}`；登记失败返回 `childId + recordError`（子会话已存在不丢）。
   spawn 失败时自动建的任务会留下——这是**准确的**（任务存在、尚未派发），模型可带 `taskId` 重派。
-- **推理强度**：派发的子会话一律中等推理强度——`agentOptions` 固定带 `reasoningEffort: 'medium'`，
-  所有角色、所有候选同一档（不按角色区分，用户要求）；角色没配候选时不出现 `agentOptions`，
-  也不单独补强度。失败回退换下一个候选时同样带 medium，只换模型、不改强度。
+- **推理强度**：**2026-12-01 起改为「候选支持才传」**（此前是一律中等）：先查宿主模型目录的确切路由
+  元数据（`ctx.llm.resolveModelInfo`），候选支持 `medium` 才带 `reasoningEffort: 'medium'`；不支持或目录读不到
+  就**不出现该键**（按该模型/通道自己的默认）。理由：硬传一档模型不认的强度会让子会话第一轮就死
+  （`UNSUPPORTED_REASONING_EFFORT`，2026-11-30 起多次现场）。角色没配候选时不出现 `agentOptions`，
+  也不单独补强度。失败回退换下一个候选时按**换过去的那个候选**的能力决定带不带强度（不带也不改模型）。
 - **continue（追加）**：`expectedChildId` 必填。在所有分工记录里找 `sessions` 含该子会话的，
   **必须唯一**（零个→拒绝「没有登记」；多个→拒绝「归属不唯一」，不猜）。找到后把追加要求
   **自动拼进归属任务的描述**（`[追加要求]` 分隔），再向该子会话投递；回执为空/投递抛错都报错，

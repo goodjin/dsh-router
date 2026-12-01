@@ -111,7 +111,14 @@ D6 按桌面版理解：不传 `agentOptions` 时，子会话用主会话最近�
 
 本方案的切换接口是子会话上的 `agent.model.select({ provider, model })`。运行时如果没有这个函数：任务标 `受阻`，报告写明宿主没有 `agent.model.select`。禁止改用 `selectModel`。
 
-**2026-11-29 追加（推理强度）**：派发的子会话一律中等推理强度（用户要求），`agentOptions` 与回退 `select` 都固定带 `reasoningEffort: 'medium'`。在此之前本节写的是「不带 `reasoningEffort`」；宿主的 `ModelSelection` 省略强度时会清掉继承值、回到模型默认，所以回退路径也必须显式带 medium，否则换模型会把强度重置。所有角色、所有候选同一档；没配候选时不出现 `agentOptions`、不单独补强度。
+**2026-12-01 追加（推理强度改为按候选能力）**：上面「2026-11-29 追加」的一律 medium **已作废**：
+现在先查宿主模型目录的确切路由元数据（`ctx.llm.resolveModelInfo(provider, model)`，官方契约
+llm-streaming.md：「由模型持有的有序推理强度 ID」），**候选支持 medium 才带** `reasoningEffort: 'medium'`，
+不支持或目录读不到（llm 缺席 / 查询抛错 / 元数据无 `reasoning` 段）就**不出现该键**——按该模型/通道自己的默认。
+理由：硬传一档模型不认的强度会让子会话第一轮就死（`UNSUPPORTED_REASONING_EFFORT`）。判定与降级集中在
+`src/collaboration/reasoning-effort.ts`，派发（`agentOptions`）与回退（`select`）两处调用点共用。
+
+**2026-11-29 追加（推理强度，已被上一条取代）**：派发的子会话一律中等推理强度（用户要求），`agentOptions` 与回退 `select` 都固定带 `reasoningEffort: 'medium'`。在此之前本节写的是「不带 `reasoningEffort`」；宿主的 `ModelSelection` 省略强度时会清掉继承值、回到模型默认，所以回退路径也必须显式带 medium，否则换模型会把强度重置。所有角色、所有候选同一档；没配候选时不出现 `agentOptions`、不单独补强度。
 
 ### 失败信号与「宿主已经放弃」
 
@@ -312,7 +319,7 @@ interface RoleTemplate {
 
 序列非空：
 
-- `request.agentOptions = { provider: sequence[0].provider, model: sequence[0].model, reasoningEffort: 'medium' }`（强度见上「2026-11-29 追加」）。
+- `request.agentOptions = { provider: sequence[0].provider, model: sequence[0].model, reasoningEffort: 'medium' }`（强度见上「2026-12-01 追加」：候选支持 medium 才带这一项，否则不出现该键）。
 - 子会话创建成功后，在本次 `apply` 挂上的游标表里记下这条子会话（见状态机）。创建抛错则不登记，错误原样上抛，不在 `startActivation` 外面替剩下的候选再循环创建。
 - 成功返回和 `recordError` 返回都可以多一个 `model: { provider, model }`，值为实际传出的第一个候选。没配候选时不要这个键。
 
@@ -569,7 +576,7 @@ return () => {
 - `models` 缺省的保存保留旧候选；`models: []` 清空且文件不再含标记。
 - 有围栏的预置角色名：`seedPresetRoles` 不升级、不删除。无围栏且等于历史文本：仍升级，写出的文件没有围栏。用户改过的职责仍不覆盖。
 - `renderRoles` / `composeDispatchInstruction` 的输入用解析后的 `description` 时，输出不含 `dsh-router:models` 和 provider id。
-- 派发：序列空时 `startActivation` 参数深比较没有 `agentOptions`，返回键与现在相同。序列非空时 `agentOptions` 含 `provider`、`model` 与 `reasoningEffort: 'medium'`；回退 `select` 同样带 medium。去重（先出现者保留）+ 随机起点旋转的顺序正确；候选数为 1 时不变；不同起点得到不同顺序但仍是同一集合的轮转；带 `provider`/`model` 一律在建任务前拒绝。`continue` 同样拒绝，且不调用 `startActivation`。
+- 派发：序列空时 `startActivation` 参数深比较没有 `agentOptions`，返回键与现在相同。序列非空时 `agentOptions` 含 `provider`、`model`，以及**候选支持时**的 `reasoningEffort: 'medium'`（不支持/查不到则不出现该键）；回退 `select` 按换过去的候选的能力同样处理。去重（先出现者保留）+ 随机起点旋转的顺序正确；候选数为 1 时不变；不同起点得到不同顺序但仍是同一集合的轮转；带 `provider`/`model` 一律在建任务前拒绝。`continue` 同样拒绝，且不调用 `startActivation`。
 - 状态机（假的 `session/event`、`agent/status`、`agent.model.select`、`sendMessage`、`listModels`）：`agent/request-error` 不触发切换；`llm/retry` 期间不切换；`turn/end` `RATE_LIMIT` 在 idle 之后 `select` 下一个并送出固定中文句；`aborted`、`completed` 不 `select`；鉴权三个码（`AUTH` / `INVALID_CREDENTIAL` / `MISSING_CREDENTIAL`）、`HTTP_*`（任意）、`CONTEXT_WINDOW_EXCEEDED`、`EMPTY_RESPONSE`、`UNKNOWN` 都 `select` 下一个；`INVALID_REQUEST` 且 `listModels` 成功不含该 id（含成功的空列表）会前进；`INVALID_REQUEST` 且 id 在列表中不 `select`；`INVALID_REQUEST` 且 `listModels` 抛错或不存在该 provider 不 `select`、不标受阻；`NO_ADAPTER` 不看清单也会前进；下标不回头；最后一个也失败时任务 `workLabel` 为 `受阻`，报告含试过的候选（逐候选带 code / status / message）和最后错误，且没有 `sendMessage`；`select` 成功但 `sendMessage` 失败时不再试下一个；没有 `agent.model` 时不调用 `selectModel`。
 - 熔断（`circuit-breaker.spec.ts` + 状态机与派发用例）：鉴权三码 → 默认 30 分钟；配额 / 429 → 默认 5 小时；`providerRetryAfterMs=5 小时`不被 30 分钟截断；消息 `resets in 5h12m` → 5 小时 12 分；weekly / 7-day → 7 天；ISO / epoch 秒 → 到绝对时刻；5-hour / five-hour → 5 小时；解析不出 → 类别默认；所有来源上限 7 天；明确重置时间对所有类别优先；传输 / 超时 / 5xx → 默认 60 秒；其余 → 默认 2 分钟；状态、日志与报告带来源 / 时长 / 到期时刻；`INVALID_REQUEST` 且模型在目录里 → 不熔断；同通道里只熔断那一个模型；到期自动恢复；派发时熔断中的候选被跳过（返回值带 `breaker.skipped`）；全部候选都在熔断期 → 仍按轮转派出并注明；回退链跳过熔断中的候选，报告里写出被跳过的候选。
 - 游标在 face 上：注销后再 `apply`，旧 childId 的失败不会打到新 face 的表。

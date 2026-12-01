@@ -17,6 +17,120 @@ var CollaborationError = class extends Error {
 };
 
 //#endregion
+//#region src/collaboration/reasoning-effort.ts
+/** 派发/回退想要的那一档强度（用户口径：中等）。只有候选支持它时才真的传。 */
+const CHILD_REASONING_EFFORT = "medium";
+/** 查目录的超时（毫秒）：目录是辅助信息，不值得为它拖住派发。 */
+const LOOKUP_TIMEOUT_MS = 2e3;
+/**
+* 查一次确切路由元数据，带超时。超时/失败都算「读不到」（不抛给调用方）。
+* 竞速用的 promise 一律不 reject（错误先被吃掉再判），避免留下没人接的 rejection。
+*/
+async function lookupModelInfo(llm, provider, model, signal) {
+	const settled = llm.resolveModelInfo(provider, model, signal).then((value) => ({
+		ok: true,
+		value
+	}), (error) => ({
+		ok: false,
+		error
+	}));
+	let timer;
+	const expired = new Promise((resolve) => {
+		timer = setTimeout(() => resolve({
+			ok: false,
+			error: /* @__PURE__ */ new Error("model catalog lookup timed out")
+		}), LOOKUP_TIMEOUT_MS);
+		if (typeof timer.unref === "function") timer.unref();
+	});
+	try {
+		const result = await Promise.race([settled, expired]);
+		if (result.ok) return result.value;
+		throw result.error;
+	} finally {
+		if (timer !== void 0) clearTimeout(timer);
+	}
+}
+/**
+* 判定某个候选是否支持某一档推理强度。
+*
+* - `supported`：确切路由元数据里列出了这一档 id → 可以传。
+* - `unsupported`：元数据读到了、但没有这一档 → 不能传（传了会被宿主拒绝）。
+* - `unknown`：目录缺失/读不到/超时 → 判不了 → 按不支持处理（不传）。
+*/
+async function resolveEffortSupport(llm, provider, model, effort, signal) {
+	if (llm === void 0 || typeof llm.resolveModelInfo !== "function") return "unknown";
+	let info;
+	try {
+		info = await lookupModelInfo(llm, provider, model, signal);
+	} catch {
+		return "unknown";
+	}
+	if (typeof info !== "object" || info === null) return "unknown";
+	const reasoning = info.reasoning;
+	if (typeof reasoning !== "object" || reasoning === null) return "unknown";
+	const efforts = reasoning.efforts;
+	if (!Array.isArray(efforts)) return "unknown";
+	const ids = efforts.map((entry) => typeof entry === "object" && entry !== null ? entry.id : void 0).filter((id) => typeof id === "string");
+	if (ids.length === 0) return "unsupported";
+	return ids.includes(effort) ? "supported" : "unsupported";
+}
+/**
+* 派发/回退要用的强度选项：支持 → `'medium'`；不支持或判不了 → `undefined`
+* （调用方据此**不出现** `reasoningEffort` 键，按该模型/通道自己的默认走）。
+*/
+async function childReasoningEffortOption(llm, candidate, signal) {
+	return await resolveEffortSupport(llm, candidate.provider, candidate.model, CHILD_REASONING_EFFORT, signal) === "supported" ? CHILD_REASONING_EFFORT : void 0;
+}
+
+//#endregion
+//#region src/collaboration/role-models.ts
+/**
+* 随机起点：返回 [0, length-1] 的下标。
+*
+* 随机源缺席用 Math.random；随机源给出坏值（NaN、Infinity、越界、抛错）时退回 0，
+* 也就是「从第一个候选开始」——派发不能因为随机源坏了就不派。
+*/
+function pickRotationStart(length, random = Math.random) {
+	if (length <= 1) return 0;
+	let value;
+	try {
+		value = random();
+	} catch {
+		return 0;
+	}
+	if (typeof value !== "number" || !Number.isFinite(value)) return 0;
+	const scaled = Math.floor(value * length);
+	if (scaled < 0) return 0;
+	if (scaled >= length) return length - 1;
+	return scaled;
+}
+/**
+* 一次派发的候选：角色自己的候选，按 provider+NUL+model 去重（先出现的保留），
+* 再按随机起点旋转成轮转顺序（k, k+1, …, 末尾, 1, …, k-1）。
+*
+* 旋转后的第一项就是子会话的初始模型；失败回退沿这条序列往后走，于是
+* 「到头就从头」天然成立——排在末尾的正是起点之前的那些候选。
+* 候选只有一个时序列不变（没有可轮转的余地）。
+*/
+function resolveDispatchSequence(models, random = Math.random) {
+	const deduped = [];
+	const seen = /* @__PURE__ */ new Set();
+	const push = (candidate) => {
+		const key = `${candidate.provider}\0${candidate.model}`;
+		if (seen.has(key)) return;
+		seen.add(key);
+		deduped.push({
+			provider: candidate.provider,
+			model: candidate.model
+		});
+	};
+	if (models !== void 0) for (const candidate of models) push(candidate);
+	const start = pickRotationStart(deduped.length, random);
+	if (start === 0) return deduped;
+	return [...deduped.slice(start), ...deduped.slice(0, start)];
+}
+
+//#endregion
 //#region src/collaboration/circuit-breaker.ts
 /**
 * 模型熔断：某个模型出错后，在一段熔断期内把它从候选轮转与回退链里剔掉。
@@ -82,58 +196,6 @@ function isTripped(table, provider, model, now = Date.now()) {
 }
 
 //#endregion
-//#region src/collaboration/model-switch.ts
-const CHILD_REASONING_EFFORT = "medium";
-
-//#endregion
-//#region src/collaboration/role-models.ts
-/**
-* 随机起点：返回 [0, length-1] 的下标。
-*
-* 随机源缺席用 Math.random；随机源给出坏值（NaN、Infinity、越界、抛错）时退回 0，
-* 也就是「从第一个候选开始」——派发不能因为随机源坏了就不派。
-*/
-function pickRotationStart(length, random = Math.random) {
-	if (length <= 1) return 0;
-	let value;
-	try {
-		value = random();
-	} catch {
-		return 0;
-	}
-	if (typeof value !== "number" || !Number.isFinite(value)) return 0;
-	const scaled = Math.floor(value * length);
-	if (scaled < 0) return 0;
-	if (scaled >= length) return length - 1;
-	return scaled;
-}
-/**
-* 一次派发的候选：角色自己的候选，按 provider+NUL+model 去重（先出现的保留），
-* 再按随机起点旋转成轮转顺序（k, k+1, …, 末尾, 1, …, k-1）。
-*
-* 旋转后的第一项就是子会话的初始模型；失败回退沿这条序列往后走，于是
-* 「到头就从头」天然成立——排在末尾的正是起点之前的那些候选。
-* 候选只有一个时序列不变（没有可轮转的余地）。
-*/
-function resolveDispatchSequence(models, random = Math.random) {
-	const deduped = [];
-	const seen = /* @__PURE__ */ new Set();
-	const push = (candidate) => {
-		const key = `${candidate.provider}\0${candidate.model}`;
-		if (seen.has(key)) return;
-		seen.add(key);
-		deduped.push({
-			provider: candidate.provider,
-			model: candidate.model
-		});
-	};
-	if (models !== void 0) for (const candidate of models) push(candidate);
-	const start = pickRotationStart(deduped.length, random);
-	if (start === 0) return deduped;
-	return [...deduped.slice(start), ...deduped.slice(0, start)];
-}
-
-//#endregion
 //#region src/collaboration/dispatch.ts
 /** 派发方式：spawn 轻装自足新建 / continue 向既有子会话追加（fork 已删除：2026-11-30）。 */
 const DISPATCH_MODES = ["spawn", "continue"];
@@ -164,7 +226,7 @@ function composeDispatchInstruction(input) {
 function buildDispatchTool(deps) {
 	return {
 		name: "router_dispatch",
-		description: "按角色派发子会话（职责由代码注入子会话的系统提示词，不在初始指令里）。传入角色名（须已存在于角色库）、任务内容与派发方式；创建成功自动登记一条分工记录（关联子会话、待处理标签）。归属任务两种给法：给 taskId → 在该任务下派发；省略 taskId → 自动新建一条任务（taskTitle 必填；parentTaskId 可选，新任务作为它的子任务，通常传主任务）。spawn=轻装新建（默认，材料自足，子会话不继承你的对话历史）；continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述）。子会话用哪个模型由角色自己决定：取该角色模板的候选模型（角色 md 候选围栏），随机挑一个起点排成轮转顺序（从这一位开始逐个试，到头回到开头，第一个真正跑通的就是它），没配候选则按宿主默认；熔断中的模型会被跳过（按提供方+模型逐个记，出错后一段时间内不参与轮转与回退）；全部候选都在熔断中时仍按轮转派出，不堵死任务；派发时不能指定模型（本工具不接受 provider/model）；派发的子会话一律中等推理强度（reasoningEffort: medium，用户要求）。rootSessionId 必须显式传入。",
+		description: "按角色派发子会话（职责由代码注入子会话的系统提示词，不在初始指令里）。传入角色名（须已存在于角色库）、任务内容与派发方式；创建成功自动登记一条分工记录（关联子会话、待处理标签）。归属任务两种给法：给 taskId → 在该任务下派发；省略 taskId → 自动新建一条任务（taskTitle 必填；parentTaskId 可选，新任务作为它的子任务，通常传主任务）。spawn=轻装新建（默认，材料自足，子会话不继承你的对话历史）；continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述）。子会话用哪个模型由角色自己决定：取该角色模板的候选模型（角色 md 候选围栏），随机挑一个起点排成轮转顺序（从这一位开始逐个试，到头回到开头，第一个真正跑通的就是它），没配候选则按宿主默认；熔断中的模型会被跳过（按提供方+模型逐个记，出错后一段时间内不参与轮转与回退）；全部候选都在熔断中时仍按轮转派出，不堵死任务；派发时不能指定模型（本工具不接受 provider/model）；推理强度按候选能力给：候选支持中等强度（medium）时才带 reasoningEffort，不支持或查不到就不带这一项（按该模型/通道自己的默认），避免子会话第一轮就被强度拒绝。rootSessionId 必须显式传入。",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
@@ -371,11 +433,14 @@ function buildDispatchTool(deps) {
 				maxDepth: 2
 			};
 			const first = sequence[0];
-			if (first !== void 0) request.agentOptions = {
-				provider: first.provider,
-				model: first.model,
-				reasoningEffort: CHILD_REASONING_EFFORT
-			};
+			if (first !== void 0) {
+				const effort = await childReasoningEffortOption(deps.llm?.(), first, signal);
+				request.agentOptions = {
+					provider: first.provider,
+					model: first.model,
+					...effort === void 0 ? {} : { reasoningEffort: effort }
+				};
+			}
 			const { childId } = await deps.subagents.startActivation({
 				provider: "spawn",
 				label: `${role.name}·${taskId}`,
@@ -1011,7 +1076,8 @@ function buildCollaborationTools(deps) {
 			childModelRuns: deps.childModelRuns,
 			roleDuties: deps.roleDuties,
 			random: deps.random,
-			breakers: deps.modelBreakers
+			breakers: deps.modelBreakers,
+			llm: deps.llm
 		}),
 		{
 			name: "router_record_create",
@@ -1375,7 +1441,8 @@ function apply(ctx) {
 		},
 		childModelRuns: ctx.routerCollaboration.childModelRuns,
 		roleDuties: ctx.routerCollaboration.roleDuties,
-		modelBreakers: ctx.routerCollaboration.modelBreakers
+		modelBreakers: ctx.routerCollaboration.modelBreakers,
+		llm: ctx.routerCollaboration.getLlm
 	}).map((definition) => ctx.tools.register(definition));
 	return () => {
 		for (const dispose of disposers) dispose?.();

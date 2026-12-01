@@ -13,6 +13,7 @@ import Schema from '@deepseek-ai/schemastery'
 import { buildCollaborationTools, type ToolDefinition } from './collaboration/tools.ts'
 import type { ChildModelRun } from './collaboration/model-switch.ts'
 import type { BreakerTable } from './collaboration/circuit-breaker.ts'
+import type { ModelCatalogLookup } from './collaboration/reasoning-effort.ts'
 
 /** 本入口的插件名（诊断显示用；装载行的 name 是带子路径说明符）。 */
 export const name = 'router-tools'
@@ -41,6 +42,11 @@ interface ToolsContext {
     modelBreakers?: BreakerTable
     /** 角色职责服务（共享单实例）：派发后预热缓存与落盘会话绑定。 */
     roleDuties?: Parameters<typeof buildCollaborationTools>[0]['roleDuties']
+    /**
+     * 宿主模型目录（可选）：派发时判定候选是否支持中等推理强度。
+     * 取用器形式——调用时取值，llm 晚注入也能取到；缺席/读不到就不传强度。
+     */
+    getLlm?: ModelCatalogLookup
   }
   subagents?: Parameters<typeof buildCollaborationTools>[0]['subagents']
 }
@@ -60,6 +66,7 @@ export function apply(ctx: ToolsContext): () => void {
     childModelRuns: ctx.routerCollaboration.childModelRuns,
     roleDuties: ctx.routerCollaboration.roleDuties,
     modelBreakers: ctx.routerCollaboration.modelBreakers,
+    llm: ctx.routerCollaboration.getLlm,
   })
   const disposers = definitions.map((definition) => ctx.tools.register(definition))
   return () => {

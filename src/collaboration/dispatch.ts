@@ -22,13 +22,15 @@
  * 模型选取：角色 md 候选围栏里的候选先去重（先出现者保留），再按随机起点旋转成轮转顺序；
  * 子会话初始模型 = 旋转后的第一项，失败回退沿这条序列往后走，到头即回到开头。
  * 随机源可注入（deps.random，缺席用 Math.random），只为让测试能钉死起点。
- * 推理强度：派发的子会话一律中等（CHILD_REASONING_EFFORT = 'medium'，用户要求）——所有角色、
- * 所有候选同一档；没配候选时不出现 agentOptions，也不单独补强度。
+ * 推理强度：**候选支持才传**（CHILD_REASONING_EFFORT = 'medium'，用户口径）——先问宿主模型目录
+ * 这一档这个模型认不认：认就传 medium，不认（查不到支持证据）就**不出现 reasoningEffort 键**，
+ * 按该模型/通道自己的默认走。没配候选时不出现 agentOptions，也不单独补强度。
  */
 
 import { CollaborationError, type RecordStore, type RoleModelCandidate, type RoleStore } from './types.ts'
 import type { ToolDefinition } from './tools.ts'
-import { CHILD_REASONING_EFFORT, type ChildModelRun, type ChildReasoningEffort } from './model-switch.ts'
+import type { ChildModelRun } from './model-switch.ts'
+import { childReasoningEffortOption, type ChildReasoningEffort, type ModelCatalogLookup } from './reasoning-effort.ts'
 import { resolveDispatchSequence } from './role-models.ts'
 import { isTripped, type BreakerTable } from './circuit-breaker.ts'
 
@@ -70,6 +72,11 @@ export interface DispatchDeps {
    * 全都在熔断期时不过滤（熔断只是优化，不能堵死任务），照常按轮转派出并注明。
    */
   breakers?: BreakerTable
+  /**
+   * 宿主模型目录的取用器（可选）：判定候选是否支持中等推理强度。
+   * 缺席/读不到 → 不传 reasoningEffort（按模型/通道默认），绝不硬传一档它不认的强度。
+   */
+  llm?: ModelCatalogLookup
 }
 
 /** 派发侧用到的职责服务面（窄接口：预热 + 绑定）。 */
@@ -132,7 +139,8 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       '（从这一位开始逐个试，到头回到开头，第一个真正跑通的就是它），没配候选则按宿主默认；' +
       '熔断中的模型会被跳过（按提供方+模型逐个记，出错后一段时间内不参与轮转与回退）；' +
       '全部候选都在熔断中时仍按轮转派出，不堵死任务；' +
-      '派发时不能指定模型（本工具不接受 provider/model）；派发的子会话一律中等推理强度（reasoningEffort: medium，用户要求）。' +
+      '派发时不能指定模型（本工具不接受 provider/model）；推理强度按候选能力给：候选支持中等强度（medium）时才带 reasoningEffort，' +
+      '不支持或查不到就不带这一项（按该模型/通道自己的默认），避免子会话第一轮就被强度拒绝。' +
       'rootSessionId 必须显式传入。',
     parameters: {
       type: 'object',
@@ -311,13 +319,15 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         agentOptions?: { provider: string; model: string; reasoningEffort?: ChildReasoningEffort }
       } = { prompt: [{ type: 'text', text: instruction }], parent, maxDepth: 2 }
       const first = sequence[0]
-      // 一律中等推理强度（用户要求）：所有角色、所有候选同一档，不按角色区分。
+      // 推理强度：候选支持 medium 才传；不支持（或目录读不到，判不了）就不出现该键——
+      // 硬传一档模型不认的强度会让子会话第一轮就死（UNSUPPORTED_REASONING_EFFORT）。
       // 没配候选时不补强度（不出现 agentOptions，按宿主默认）。
       if (first !== undefined) {
+        const effort = await childReasoningEffortOption(deps.llm?.(), first, signal)
         request.agentOptions = {
           provider: first.provider,
           model: first.model,
-          reasoningEffort: CHILD_REASONING_EFFORT,
+          ...(effort === undefined ? {} : { reasoningEffort: effort }),
         }
       }
       const { childId } = await deps.subagents.startActivation({

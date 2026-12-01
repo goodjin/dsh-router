@@ -31,8 +31,29 @@ afterAll(async () => {
   await Promise.all(roots.map((r) => rm(r, { recursive: true, force: true })))
 })
 
-/** 派发请求里的 agentOptions 窄形状：一律带中等推理强度。 */
+/** 派发请求里的 agentOptions 窄形状：推理强度只在候选支持时才出现。 */
 type AgentOptions = { provider: string; model: string; reasoningEffort?: string }
+
+/**
+ * 宿主模型目录（可选）：判定候选支持哪几档推理强度。
+ * 默认全部支持 medium；返回 undefined = 目录读不到（→ 不传强度）。
+ */
+function modelCatalog(efforts: (provider: string, model: string) => string[] | undefined = () => ['medium']): () => {
+  resolveModelInfo(provider: string, model: string): Promise<unknown>
+} {
+  return () => ({
+    async resolveModelInfo(provider: string, model: string) {
+      const ids = efforts(provider, model)
+      if (ids === undefined) throw new Error('catalog down')
+      return {
+        provider,
+        id: model,
+        name: model,
+        reasoning: { efforts: ids.map((id) => ({ id, name: id })) },
+      }
+    },
+  })
+}
 
 interface Started {
   provider: string
@@ -369,7 +390,7 @@ describe('dispatch role models', () => {
     expect(result).not.toHaveProperty('model')
   })
 
-  it('派发的子会话一律中等推理强度：所有角色、所有候选起点都是 medium（不按角色区分）', async () => {
+  it('候选支持 medium 时才带推理强度：所有角色、所有候选起点一致（不按角色区分）', async () => {
     const { records, roles } = await makeDeps()
     await roles.save({
       name: '执行者',
@@ -392,7 +413,7 @@ describe('dispatch role models', () => {
     // 两个角色 × 两个不同随机起点，覆盖不同候选：强度都一样。
     for (const role of ['执行者', '调研员']) {
       for (const random of [0, 0.7]) {
-        const tool = buildDispatchTool({ records, roles, subagents, random: () => random })
+        const tool = buildDispatchTool({ records, roles, subagents, random: () => random, llm: modelCatalog() })
         await run(tool, { ...BASE_ARGS, role, taskId })
       }
     }
@@ -405,7 +426,7 @@ describe('dispatch role models', () => {
     expect(seen.map((item) => item.provider)).toEqual(['p1', 'p2', 'p3', 'p4'])
   })
 
-  it('随机起点为 0 时角色候选的第一项作为子会话初始模型；序列非空时 agentOptions 是 provider/model + 中等强度，成功和 recordError 都带 model', async () => {
+  it('随机起点为 0 时角色候选的第一项作为子会话初始模型；序列非空时 agentOptions 是 provider/model + 候选支持的强度，成功和 recordError 都带 model', async () => {
     const { records, roles } = await makeDeps()
     await roles.save({
       name: '执行者',
@@ -424,7 +445,7 @@ describe('dispatch role models', () => {
         return { childId: 'child-model' }
       },
     }
-    const tool = buildDispatchTool({ records, roles, subagents, childModelRuns: runs as never, random: () => 0 })
+    const tool = buildDispatchTool({ records, roles, subagents, childModelRuns: runs as never, random: () => 0, llm: modelCatalog() })
     const result = await run(tool, { ...BASE_ARGS, taskId }, { agent: { id: 'parent-9', session: 'other' } }) as { model?: { provider: string; model: string } }
     expect(Object.keys(request ?? {}).sort()).toEqual(['agentOptions', 'maxDepth', 'parent', 'prompt'])
     // 起点 0 → 候选第一项 = 子会话初始模型；后面的候选留给失败回退。
@@ -449,7 +470,7 @@ describe('dispatch role models', () => {
         return records.create(root, input)
       },
     }
-    const tool2 = buildDispatchTool({ records: failing, roles, subagents, childModelRuns: runs as never, random: () => 0 })
+    const tool2 = buildDispatchTool({ records: failing, roles, subagents, childModelRuns: runs as never, random: () => 0, llm: modelCatalog() })
     const errored = await run(tool2, { ...BASE_ARGS, taskId, task: '另一件' }, { agent: { id: 'parent-9' } }) as { recordError?: string; model?: { provider: string; model: string } }
     expect(errored.recordError).toContain('disk full')
     expect(errored.model).toEqual({ provider: 'deepseek', model: 'deepseek-chat' })
@@ -478,7 +499,7 @@ describe('dispatch role models', () => {
       },
     }
     // k = floor(0.4 * 5) = 2 → 第三项起步。
-    const tool = buildDispatchTool({ records, roles, subagents, childModelRuns: runs as never, random: () => 0.4 })
+    const tool = buildDispatchTool({ records, roles, subagents, childModelRuns: runs as never, random: () => 0.4, llm: modelCatalog() })
     const result = await run(tool, { ...BASE_ARGS, taskId }) as { model?: { provider: string; model: string } }
     expect(agentOptions).toEqual({ provider: 'p3', model: 'm3', reasoningEffort: 'medium' })
     expect(result.model).toEqual({ provider: 'p3', model: 'm3' })
@@ -513,6 +534,7 @@ describe('dispatch role models', () => {
         roles,
         childModelRuns: runs as never,
         random: () => value,
+        llm: modelCatalog(),
         subagents: {
           async startActivation(input: { request: { agentOptions?: AgentOptions } }) {
             agentOptions = input.request.agentOptions
@@ -588,6 +610,7 @@ describe('dispatch role models', () => {
       roles: wrapped,
       childModelRuns: runs as never,
       random: () => 0,
+      llm: modelCatalog(),
       subagents: {
         async startActivation(input) {
           agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
@@ -748,5 +771,74 @@ describe('dispatch circuit breaker — 熔断中的候选被跳过，全熔断�
     const h = await setup([{ provider: 'p1', model: 'm1' }])
     const result = await run(h.tool, { ...BASE_ARGS, taskId: h.taskId }) as Record<string, unknown>
     expect(result).not.toHaveProperty('breaker')
+  })
+})
+
+describe('推理强度按候选能力给（不强传一档模型不认的强度）', () => {
+  async function dispatchWithCatalog(
+    efforts: (provider: string, model: string) => string[] | undefined,
+  ): Promise<AgentOptions | undefined> {
+    const { records, roles } = await makeDeps()
+    await roles.save({
+      name: '执行者',
+      description: '职责',
+      models: [{ provider: 'acp:acp-zcode', model: 'GLM-5.3-Flash' }],
+    })
+    const taskId = await makeTask(records)
+    let agentOptions: AgentOptions | undefined
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      random: () => 0,
+      llm: modelCatalog(efforts),
+      subagents: {
+        async startActivation(input) {
+          agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
+          return { childId: 'child-effort' }
+        },
+      },
+    })
+    await run(tool, { ...BASE_ARGS, taskId })
+    return agentOptions
+  }
+
+  it('候选支持 medium → 带 reasoningEffort: medium', async () => {
+    const options = await dispatchWithCatalog(() => ['low', 'medium', 'high'])
+    expect(options).toEqual({ provider: 'acp:acp-zcode', model: 'GLM-5.3-Flash', reasoningEffort: 'medium' })
+  })
+
+  it('候选不支持 medium → 不出现 reasoningEffort 键（只剩 provider/model）', async () => {
+    const options = await dispatchWithCatalog(() => ['low', 'high'])
+    expect(options).toEqual({ provider: 'acp:acp-zcode', model: 'GLM-5.3-Flash' })
+    expect(Object.keys(options!).sort()).toEqual(['model', 'provider'])
+  })
+
+  it('目录读不到（查询抛错）→ 不出现 reasoningEffort 键', async () => {
+    const options = await dispatchWithCatalog(() => undefined)
+    expect(options).toEqual({ provider: 'acp:acp-zcode', model: 'GLM-5.3-Flash' })
+  })
+
+  it('没有宿主模型目录（llm 缺席）→ 不出现 reasoningEffort 键', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({
+      name: '执行者',
+      description: '职责',
+      models: [{ provider: 'p', model: 'm' }],
+    })
+    const taskId = await makeTask(records)
+    let agentOptions: AgentOptions | undefined
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      random: () => 0,
+      subagents: {
+        async startActivation(input) {
+          agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
+          return { childId: 'child-nollm' }
+        },
+      },
+    })
+    await run(tool, { ...BASE_ARGS, taskId })
+    expect(agentOptions).toEqual({ provider: 'p', model: 'm' })
   })
 })

@@ -8,7 +8,13 @@
  * 空回复、HTTP_* 等一律换）；只有 `INVALID_REQUEST` 且该模型仍在目录里时，
  * 才留在原模型让它自己重试（不换、不停）。
  *
- * 强度不动：回退 select 显式带 CHILD_REASONING_EFFORT（medium），换模型不换强度。
+ * 强度按候选能力给：回退 select 只在**换过去的那个候选支持** medium 时才带
+ * `reasoningEffort`（硬传一档它不认的强度会当场死在 select 上）；不支持或查不到就不带，
+ * 按该模型自己的默认走（见 reasoning-effort.ts）。
+ *
+ * 事件形状：宿主的 session/event 载荷是 `{ type, seq, time, data }`，轮次号与结束原因都在
+ * `data` 里（官方契约 session.md:264-271，SessionEventMap['turn/end'] = { turn, reason }）。
+ * 这里按 `data` 读，不要读顶层。
  */
 
 import type { RecordStore, RoleModelCandidate } from './types.ts'
@@ -21,16 +27,11 @@ import {
   tripBreaker,
   type BreakerTable,
 } from './circuit-breaker.ts'
-
-/**
- * 派发的子会话一律中等推理强度（用户要求：推理强度都设置为中等即可）。
- * 窄字面量联合，不引宿主类型；宿主只认自己那套 id 时忽略多余取值。
- * 派发（startActivation 的 agentOptions）与失败回退（agent.model.select）共用这一个值：
- * 换模型不改强度，回退后仍是 medium。
- */
-export type ChildReasoningEffort = 'low' | 'medium' | 'high'
-
-export const CHILD_REASONING_EFFORT: ChildReasoningEffort = 'medium'
+import {
+  childReasoningEffortOption,
+  type ChildReasoningEffort,
+  type ModelCatalogFace,
+} from './reasoning-effort.ts'
 
 export interface ChildModelFailure {
   provider: string
@@ -79,7 +80,7 @@ export interface ModelSwitchSubagents {
   ): Promise<unknown>
 }
 
-export interface ModelSwitchLlm {
+export interface ModelSwitchLlm extends ModelCatalogFace {
   listProviders(): Promise<ReadonlyArray<{ id?: string }>> | ReadonlyArray<{ id?: string }>
   listModels(provider: string): Promise<ReadonlyArray<{ id?: string }>> | ReadonlyArray<{ id?: string }>
 }
@@ -379,11 +380,13 @@ export function createModelSwitch(deps: ModelSwitchDeps): ModelSwitchController 
           continue
         }
         try {
-          // 回退只换模型、不改强度：显式带上 medium，避免宿主按选中项重置成适配器默认。
+          // 强度按候选能力给：换过去的候选支持 medium 才带这一项；不支持（或查不到）
+          // 就不带——硬传一档它不认的强度会当场死在 select 上（UNSUPPORTED_REASONING_EFFORT）。
+          const effort = await childReasoningEffortOption(deps.getLlm(), candidate, signal)
           await modelApi.select({
             provider: candidate.provider,
             model: candidate.model,
-            reasoningEffort: CHILD_REASONING_EFFORT,
+            ...(effort === undefined ? {} : { reasoningEffort: effort }),
           })
           chosen = index
           break
@@ -492,13 +495,18 @@ export function createModelSwitch(deps: ModelSwitchDeps): ModelSwitchController 
       const run = runs.get(childId)
       if (run === undefined || run.phase === 'stopped' || signal.aborted) return
       if (typeof event !== 'object' || event === null) return
-      const record = event as { type?: unknown; turn?: unknown; reason?: unknown }
+      // 宿主的 session/event 载荷：{ type, seq, time, data }——轮次号与结束原因都在 data 里
+      // （官方契约 SessionEvent = {type, seq, time, data: SessionEventMap[K]}）。
+      const record = event as { type?: unknown; data?: unknown }
+      const data = (typeof record.data === 'object' && record.data !== null
+        ? record.data
+        : {}) as { turn?: unknown; reason?: unknown }
       if (record.type === 'turn/start') {
         if (
           (run.phase === 'switching' || run.phase === 'checking')
-          && typeof record.turn === 'number'
+          && typeof data.turn === 'number'
           && run.failedTurn !== undefined
-          && record.turn > run.failedTurn
+          && data.turn > run.failedTurn
         ) {
           run.phase = 'armed'
           run.pending = undefined
@@ -507,7 +515,7 @@ export function createModelSwitch(deps: ModelSwitchDeps): ModelSwitchController 
         return
       }
       if (record.type !== 'turn/end' || run.phase !== 'armed') return
-      const reason = record.reason
+      const reason = data.reason
       if (typeof reason !== 'object' || reason === null) return
       if ((reason as { kind?: unknown }).kind !== 'error') return
       const error = (reason as { error?: unknown }).error
@@ -516,7 +524,7 @@ export function createModelSwitch(deps: ModelSwitchDeps): ModelSwitchController 
       const current = run.sequence[run.index]
       if (current === undefined) return
       const kind = classifyTurnError(turnError)
-      const turn = typeof record.turn === 'number' ? record.turn : 0
+      const turn = typeof data.turn === 'number' ? data.turn : 0
       const failure = toFailure(current, turnError)
       if (kind === 'invalid-request') {
         // 先标 checking，避免清单还没读完时 idle 事件走 proceed 把「在清单里」的 id 换掉。

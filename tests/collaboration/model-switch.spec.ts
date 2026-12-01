@@ -38,6 +38,7 @@ interface Harness {
   selectModel: ReturnType<typeof vi.fn>
   sendMessage: ReturnType<typeof vi.fn>
   listModels: ReturnType<typeof vi.fn>
+  resolveModelInfo: ReturnType<typeof vi.fn>
   taskId: string
   child: ModelSwitchAgent
   parent: ModelSwitchAgent
@@ -50,6 +51,11 @@ async function harness(options?: {
   listModels?: ModelSwitchLlm['listModels']
   providers?: Array<{ id: string }>
   agentsMissing?: boolean
+  /**
+   * 候选支持的推理强度档位（默认全部支持 medium）：返回档位数组；
+   * 返回 undefined = 目录读不到（resolveModelInfo 抛错）→ 不传强度。
+   */
+  efforts?: (provider: string, model: string) => string[] | undefined
 }): Promise<Harness> {
   const dir = await mkdtemp(join(tmpdir(), 'router-model-switch-'))
   roots.push(dir)
@@ -75,9 +81,21 @@ async function harness(options?: {
     ? undefined
     : { get: (id) => (id === CHILD ? child : id === PARENT ? parent : undefined) }
   const controller = new AbortController()
+  const efforts = options?.efforts ?? ((): string[] => ['medium'])
+  const resolveModelInfo = vi.fn(async (provider: string, model: string) => {
+    const ids = efforts(provider, model)
+    if (ids === undefined) throw new Error('catalog down')
+    return {
+      provider,
+      id: model,
+      name: model,
+      reasoning: { efforts: ids.map((id) => ({ id, name: id })) },
+    }
+  })
   const llm: ModelSwitchLlm = {
     listProviders: async () => options?.providers ?? [{ id: 'deepseek' }, { id: 'openai' }],
     listModels,
+    resolveModelInfo,
   }
   const breakers: BreakerTable = new Map()
   const switcher = createModelSwitch({
@@ -110,6 +128,7 @@ async function harness(options?: {
     selectModel,
     sendMessage,
     listModels,
+    resolveModelInfo,
     taskId: task.record.taskId,
     child,
     parent,
@@ -118,9 +137,17 @@ async function harness(options?: {
   }
 }
 
+/**
+ * 真实形状的 session/event 载荷：{ type, seq, time, data }——轮次号与结束原因都在 data 里
+ * （官方契约 SessionEvent = {type, seq, time, data: SessionEventMap[K]}）。
+ * 夹具必须照真实形状写：扁平夹具会把「读错层」的实现也测成绿的。
+ */
+function sessionEvent(type: string, turn: number, data: Record<string, unknown>): unknown {
+  return { type, seq: turn, time: 1_700_000_000_000 + turn, data }
+}
+
 function errorEvent(code: string, turn = 1, extra?: { status?: number; message?: string; providerRetryAfterMs?: number; retryAfterMs?: number; retryAfter?: number }): unknown {
-  return {
-    type: 'turn/end',
+  return sessionEvent('turn/end', turn, {
     turn,
     reason: {
       kind: 'error',
@@ -133,7 +160,11 @@ function errorEvent(code: string, turn = 1, extra?: { status?: number; message?:
         retryAfter: extra?.retryAfter,
       },
     },
-  }
+  })
+}
+
+function turnStartEvent(turn: number): unknown {
+  return sessionEvent('turn/start', turn, { turn })
 }
 
 async function endTurn(h: Harness, code: string, turn = 1, extra?: { status?: number; message?: string; providerRetryAfterMs?: number; retryAfterMs?: number; retryAfter?: number }): Promise<void> {
@@ -225,7 +256,7 @@ describe('model switch state machine', () => {
     expect(written[0]!.sessions).toEqual([{ sessionId: CHILD, label: '执行者' }])
   })
 
-  it('回退只换模型、不改强度：select 显式带 medium，不让宿主按新模型重置成适配器默认', async () => {
+  it('候选支持 medium 时回退显式带 medium（不让宿主按新模型重置成适配器默认）', async () => {
     const h = await harness({
       sequence: [
         { provider: 'p', model: 'm1' },
@@ -245,11 +276,82 @@ describe('model switch state machine', () => {
     expect(h.runs.get(CHILD)?.phase).toBe('armed')
   })
 
+  it('回归：真实形状事件（{type, seq, time, data}）驱动完整换链——换模型 + 投递 + 写报告', async () => {
+    // 这条用例在「读扁平载荷（record.turn / record.reason）」的实现上应当红：
+    // 真实事件里轮次号与原因都在 data 层，扁平读法拿不到 → 不换模型、不投递、不写报告。
+    const h = await harness()
+    await endTurn(h, 'RATE_LIMIT', 3, { status: 429, message: '限流' })
+    expect(h.select).toHaveBeenCalledTimes(1)
+    expect(h.select).toHaveBeenCalledWith({ provider: 'openai', model: 'gpt-4.1', reasoningEffort: 'medium' })
+    expect(h.sendMessage).toHaveBeenCalledWith(
+      h.parent,
+      CHILD,
+      [{ type: 'text', text: '已从 deepseek/deepseek-chat 换到 openai/gpt-4.1，继续原任务。' }],
+      { signal: h.signal },
+    )
+    expect(h.runs.get(CHILD)?.index).toBe(1)
+    expect(h.runs.get(CHILD)?.phase).toBe('armed')
+    const written = await reports(h)
+    expect(written).toHaveLength(1)
+    expect(written[0]!.body).toContain('已从 deepseek/deepseek-chat 换到 openai/gpt-4.1')
+    expect(written[0]!.body).toContain('错误码：RATE_LIMIT')
+    // 熔断也记上了（真实事件不再被静默丢弃）。
+    expect(h.breakers.get(breakerKey('deepseek', 'deepseek-chat'))?.durationMs).toBe(5 * 60 * 60_000)
+  })
+
+  it('候选不支持 medium 时回退不带 reasoningEffort（不硬传一档它不认的强度）', async () => {
+    const h = await harness({
+      sequence: [
+        { provider: 'p', model: 'm1' },
+        { provider: 'p', model: 'm2' },
+      ],
+      // m1 支持 medium，m2 只有 low/high（不认 medium）。
+      efforts: (_provider, model) => (model === 'm1' ? ['medium'] : ['low', 'high']),
+    })
+    await endTurn(h, 'RATE_LIMIT', 1, { status: 429, message: '限流' })
+    expect(h.select).toHaveBeenCalledTimes(1)
+    expect(h.select).toHaveBeenCalledWith({ provider: 'p', model: 'm2' })
+    expect(Object.keys(h.select.mock.calls[0]![0] as object)).not.toContain('reasoningEffort')
+  })
+
+  it('目录读不到（模型元数据查不出）时回退不带 reasoningEffort', async () => {
+    const h = await harness({
+      sequence: [
+        { provider: 'p', model: 'm1' },
+        { provider: 'p', model: 'm2' },
+      ],
+      efforts: () => undefined,
+    })
+    await endTurn(h, 'RATE_LIMIT', 1, { status: 429, message: '限流' })
+    expect(h.select).toHaveBeenCalledTimes(1)
+    expect(h.select).toHaveBeenCalledWith({ provider: 'p', model: 'm2' })
+  })
+
+  it('llm 服务缺席时回退不带 reasoningEffort（判不了就不传）', async () => {
+    const h = await harness({
+      sequence: [
+        { provider: 'p', model: 'm1' },
+        { provider: 'p', model: 'm2' },
+      ],
+    })
+    const bare = createModelSwitch({
+      runs: h.runs,
+      records: h.records,
+      signal: h.signal,
+      getAgents: () => ({ get: (id) => (id === CHILD ? h.child : id === PARENT ? h.parent : undefined) }),
+      getSubagents: () => ({ sendMessage: h.sendMessage }),
+      getLlm: () => undefined,
+    })
+    await bare.onSessionEvent({ id: CHILD }, errorEvent('RATE_LIMIT', 1, { status: 429 }))
+    expect(h.select).toHaveBeenCalledTimes(1)
+    expect(h.select).toHaveBeenCalledWith({ provider: 'p', model: 'm2' })
+  })
+
   it('更新的 turn/start 放弃这次切换，下标不动', async () => {
     const h = await harness()
     h.setStatus('running')
     await endTurn(h, 'TIMEOUT', 1)
-    await h.switcher.onSessionEvent({ id: CHILD }, { type: 'turn/start', turn: 2 })
+    await h.switcher.onSessionEvent({ id: CHILD }, turnStartEvent(2))
     h.setStatus('idle')
     await h.switcher.onAgentStatus({ agent: { id: CHILD }, status: 'idle' })
     expect(h.select).not.toHaveBeenCalled()
@@ -260,8 +362,8 @@ describe('model switch state machine', () => {
 
   it('aborted 与 completed 不 select、不改标签', async () => {
     const h = await harness()
-    await h.switcher.onSessionEvent({ id: CHILD }, { type: 'turn/end', turn: 1, reason: { kind: 'aborted' } })
-    await h.switcher.onSessionEvent({ id: CHILD }, { type: 'turn/end', turn: 2, reason: { kind: 'completed' } })
+    await h.switcher.onSessionEvent({ id: CHILD }, sessionEvent('turn/end', 1, { turn: 1, reason: { kind: 'aborted' } }))
+    await h.switcher.onSessionEvent({ id: CHILD }, sessionEvent('turn/end', 2, { turn: 2, reason: { kind: 'completed' } }))
     expect(h.select).not.toHaveBeenCalled()
     expect(h.sendMessage).not.toHaveBeenCalled()
     expect(await taskLabel(h)).toBe('待处理')
@@ -379,7 +481,7 @@ describe('model switch state machine', () => {
     })
     const pending = h.switcher.onSessionEvent({ id: CHILD }, errorEvent('INVALID_REQUEST', 4))
     await Promise.resolve()
-    await h.switcher.onSessionEvent({ id: CHILD }, { type: 'turn/start', turn: 5 })
+    await h.switcher.onSessionEvent({ id: CHILD }, turnStartEvent(5))
     release([])
     await pending
     expect(h.select).not.toHaveBeenCalled()

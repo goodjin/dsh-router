@@ -15,6 +15,7 @@ import { buildDispatchTool, type RoleDutyBinder, type SubagentsFace } from './di
 import type { ChildModelRun } from './model-switch.ts'
 import type { BreakerTable } from './circuit-breaker.ts'
 import { buildCompactTool } from './compact.ts'
+import type { ModelCatalogLookup } from './reasoning-effort.ts'
 
 /** 面向模型的一个内容块（与宿主工具输出内容块同形）。 */
 export interface ToolContentBlock {
@@ -188,6 +189,8 @@ export function buildCollaborationTools(deps: {
   random?: () => number
   /** 模型熔断表（共享单实例）：派发时跳过熔断中的候选。 */
   modelBreakers?: BreakerTable
+  /** 宿主模型目录（可选）：派发时判定候选是否支持中等推理强度；读不到就不传强度。 */
+  llm?: ModelCatalogLookup
 }): ToolDefinition[] {
   const { records, roles } = deps
   // 写后刷新：失败只告警，绝不把一次成功的写入变成失败（缓存下一拍会自愈）。
@@ -209,6 +212,7 @@ export function buildCollaborationTools(deps: {
       roleDuties: deps.roleDuties,
       random: deps.random,
       breakers: deps.modelBreakers,
+      llm: deps.llm,
     }),
     {
       name: 'router_record_create',

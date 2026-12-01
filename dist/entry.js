@@ -2184,8 +2184,73 @@ function formatBreakerLine(provider, model, state) {
 }
 
 //#endregion
-//#region src/collaboration/model-switch.ts
+//#region src/collaboration/reasoning-effort.ts
+/** 派发/回退想要的那一档强度（用户口径：中等）。只有候选支持它时才真的传。 */
 const CHILD_REASONING_EFFORT = "medium";
+/** 查目录的超时（毫秒）：目录是辅助信息，不值得为它拖住派发。 */
+const LOOKUP_TIMEOUT_MS = 2e3;
+/**
+* 查一次确切路由元数据，带超时。超时/失败都算「读不到」（不抛给调用方）。
+* 竞速用的 promise 一律不 reject（错误先被吃掉再判），避免留下没人接的 rejection。
+*/
+async function lookupModelInfo(llm, provider, model, signal) {
+	const settled = llm.resolveModelInfo(provider, model, signal).then((value) => ({
+		ok: true,
+		value
+	}), (error) => ({
+		ok: false,
+		error
+	}));
+	let timer;
+	const expired = new Promise((resolve) => {
+		timer = setTimeout(() => resolve({
+			ok: false,
+			error: /* @__PURE__ */ new Error("model catalog lookup timed out")
+		}), LOOKUP_TIMEOUT_MS);
+		if (typeof timer.unref === "function") timer.unref();
+	});
+	try {
+		const result = await Promise.race([settled, expired]);
+		if (result.ok) return result.value;
+		throw result.error;
+	} finally {
+		if (timer !== void 0) clearTimeout(timer);
+	}
+}
+/**
+* 判定某个候选是否支持某一档推理强度。
+*
+* - `supported`：确切路由元数据里列出了这一档 id → 可以传。
+* - `unsupported`：元数据读到了、但没有这一档 → 不能传（传了会被宿主拒绝）。
+* - `unknown`：目录缺失/读不到/超时 → 判不了 → 按不支持处理（不传）。
+*/
+async function resolveEffortSupport(llm, provider, model, effort, signal) {
+	if (llm === void 0 || typeof llm.resolveModelInfo !== "function") return "unknown";
+	let info;
+	try {
+		info = await lookupModelInfo(llm, provider, model, signal);
+	} catch {
+		return "unknown";
+	}
+	if (typeof info !== "object" || info === null) return "unknown";
+	const reasoning = info.reasoning;
+	if (typeof reasoning !== "object" || reasoning === null) return "unknown";
+	const efforts = reasoning.efforts;
+	if (!Array.isArray(efforts)) return "unknown";
+	const ids = efforts.map((entry) => typeof entry === "object" && entry !== null ? entry.id : void 0).filter((id) => typeof id === "string");
+	if (ids.length === 0) return "unsupported";
+	return ids.includes(effort) ? "supported" : "unsupported";
+}
+/**
+* 派发/回退要用的强度选项：支持 → `'medium'`；不支持或判不了 → `undefined`
+* （调用方据此**不出现** `reasoningEffort` 键，按该模型/通道自己的默认走）。
+*/
+async function childReasoningEffortOption(llm, candidate, signal) {
+	return await resolveEffortSupport(llm, candidate.provider, candidate.model, CHILD_REASONING_EFFORT, signal) === "supported" ? CHILD_REASONING_EFFORT : void 0;
+}
+
+//#endregion
+//#region src/collaboration/model-switch.ts
 function warn(error) {
 	console.warn("[dsh-router] model switch failed:", error instanceof Error ? error.message : String(error));
 }
@@ -2418,10 +2483,11 @@ function createModelSwitch(deps) {
 					continue;
 				}
 				try {
+					const effort = await childReasoningEffortOption(deps.getLlm(), candidate, signal);
 					await modelApi.select({
 						provider: candidate.provider,
 						model: candidate.model,
-						reasoningEffort: CHILD_REASONING_EFFORT
+						...effort === void 0 ? {} : { reasoningEffort: effort }
 					});
 					chosen = index;
 					break;
@@ -2526,8 +2592,9 @@ function createModelSwitch(deps) {
 			if (run === void 0 || run.phase === "stopped" || signal.aborted) return;
 			if (typeof event !== "object" || event === null) return;
 			const record = event;
+			const data = typeof record.data === "object" && record.data !== null ? record.data : {};
 			if (record.type === "turn/start") {
-				if ((run.phase === "switching" || run.phase === "checking") && typeof record.turn === "number" && run.failedTurn !== void 0 && record.turn > run.failedTurn) {
+				if ((run.phase === "switching" || run.phase === "checking") && typeof data.turn === "number" && run.failedTurn !== void 0 && data.turn > run.failedTurn) {
 					run.phase = "armed";
 					run.pending = void 0;
 					run.failedTurn = void 0;
@@ -2535,7 +2602,7 @@ function createModelSwitch(deps) {
 				return;
 			}
 			if (record.type !== "turn/end" || run.phase !== "armed") return;
-			const reason = record.reason;
+			const reason = data.reason;
 			if (typeof reason !== "object" || reason === null) return;
 			if (reason.kind !== "error") return;
 			const error = reason.error;
@@ -2544,7 +2611,7 @@ function createModelSwitch(deps) {
 			const current = run.sequence[run.index];
 			if (current === void 0) return;
 			const kind = classifyTurnError(turnError);
-			const turn = typeof record.turn === "number" ? record.turn : 0;
+			const turn = typeof data.turn === "number" ? data.turn : 0;
 			const failure = toFailure(current, turnError);
 			if (kind === "invalid-request") {
 				run.phase = "checking";
@@ -2615,6 +2682,7 @@ function apply(ctx, rawConfig) {
 	const childModelRuns = /* @__PURE__ */ new Map();
 	const modelBreakers = /* @__PURE__ */ new Map();
 	const routerPrompt$1 = createRouterPromptService({ dataDir: runtime.dataDir });
+	let llmFace;
 	const face = {
 		records: runtime.records,
 		roles: runtime.roles,
@@ -2627,7 +2695,8 @@ function apply(ctx, rawConfig) {
 		}),
 		routerPrompt: routerPrompt$1,
 		childModelRuns,
-		modelBreakers
+		modelBreakers,
+		getLlm: () => llmFace
 	};
 	const released = (!!ctx.root?.provide ? ctx.root.provide.bind(ctx.root) : ctx.provide.bind(ctx))("routerCollaboration", face);
 	const disposeService = typeof released === "function" ? released : () => {};
@@ -2643,7 +2712,6 @@ function apply(ctx, rawConfig) {
 		console.warn("[dsh-router] router prompt file seed failed:", error instanceof Error ? error.message : String(error));
 	});
 	const watcher = new AbortController();
-	let llmFace;
 	let agentsFace;
 	let subagentsFace;
 	const switcher = createModelSwitch({
