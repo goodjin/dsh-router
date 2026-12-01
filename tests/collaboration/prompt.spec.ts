@@ -123,9 +123,9 @@ describe('routerPrompt — Router 视角的手册文本', () => {
   })
 })
 
-describe('routerPrompt — 业界协作纪律（2026-11-30 用户并入，一个字不许丢）', () => {
-  it('「吸收业界协作纪律（Claude Code / Cursor）」整节在 Router 手册里', () => {
-    expect(routerPrompt).toContain('## 吸收业界协作纪律（Claude Code / Cursor）')
+describe('routerPrompt — 协作纪律（2026-11-30 用户并入，一个字不许丢）', () => {
+  it('「协作纪律」整节在 Router 手册里', () => {
+    expect(routerPrompt).toContain('## 协作纪律')
   })
 
   it('七条纪律逐条在（来自 main 的 bb82231 / 4d37411）', () => {
@@ -142,7 +142,7 @@ describe('routerPrompt — 业界协作纪律（2026-11-30 用户并入，一个
   })
 
   it('纪律落在拷问式对齐之后、「对齐之后：判断、记录与组队」之前（与原公共底稿同位置）', () => {
-    const discipline = routerPrompt.indexOf('## 吸收业界协作纪律（Claude Code / Cursor）')
+    const discipline = routerPrompt.indexOf('## 协作纪律')
     const grilling = routerPrompt.indexOf('## 拷问式对齐')
     const align = routerPrompt.indexOf('## 对齐之后：判断、记录与组队')
     expect(grilling).toBeGreaterThan(-1)
