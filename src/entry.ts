@@ -191,11 +191,23 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
       llmFace = llm
     }
   }))
-  track(ctx.inject?.(['agents', 'subagents'], (child) => {
-    const got = child as { agents?: ModelSwitchAgents; subagents?: ModelSwitchSubagents }
-    agentsFace = got.agents
-    subagentsFace = got.subagents
-    void switcher.onAgentsAvailable().catch(warnSwitch)
+  // agents 与 subagents 分开注入：cordis 的 inject 只有**全部**依赖就绪时才回调，
+  // 把两者绑在一起时，缺 agents 会让 subagents 也永远拿不到——切换链路于是在取面这一步
+  // 无声停摆。分开注入后，各自就绪各自生效；两者都拿不到时切换链路自己有限等待并在
+  // 超时后写「模型切换受阻」报告（不再静默）。
+  track(ctx.inject?.(['agents'], (child) => {
+    const agents = (child as { agents?: ModelSwitchAgents }).agents
+    if (agents !== undefined && typeof agents.get === 'function') {
+      agentsFace = agents
+      void switcher.onAgentsAvailable().catch(warnSwitch)
+    }
+  }))
+  track(ctx.inject?.(['subagents'], (child) => {
+    const subagents = (child as { subagents?: ModelSwitchSubagents }).subagents
+    if (subagents !== undefined) {
+      subagentsFace = subagents
+      void switcher.onAgentsAvailable().catch(warnSwitch)
+    }
   }))
 
   const offs: Array<() => void> = []
