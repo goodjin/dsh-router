@@ -1,12 +1,13 @@
 /**
  * 协作工作台客户端 API（计划 Task 3，Layer 4）。
  *
- * 四条方法与宿主薄路由（/router/collaboration/*）逐字对齐：
+ * 方法与宿主薄路由（/router/collaboration/*）逐字对齐：
  *   listRecords(rootSessionId, query?) → WorkRecord[]
  *   readRecord(rootSessionId, taskId, recordId) → SavedRecord
  *   listRoles() → RoleTemplate[]
  *   saveRole({id?,name,description,models?}) → RoleTemplate（带 id 按 ID 更新；models 缺省不写入请求体）
  *   listModelCatalog() → 已注册模型清单（GET /models）
+ *   readRouterPrompt() / saveRouterPrompt(text) → Router 手册（GET/PUT /prompt）
  *
  * 浏览器半边纪律：fetch 可注入（缺省 globalThis.fetch，同源会话登录传输沿用宿主既有
  * transport，不自建传输层）；失败**不**变成空数组——抛 CollaborationApiError 并保留
@@ -21,6 +22,7 @@ export const COLLABORATION_API_RECORDS_PATH = '/router/collaboration/records'
 export const COLLABORATION_API_RECORD_PATH = '/router/collaboration/record'
 export const COLLABORATION_API_ROLES_PATH = '/router/collaboration/roles'
 export const COLLABORATION_API_MODELS_PATH = '/router/collaboration/models'
+export const COLLABORATION_API_PROMPT_PATH = '/router/collaboration/prompt'
 
 /** GET /models 的页面清单。只用 id 与 name。 */
 export interface CollaborationModelCatalog {
@@ -54,13 +56,15 @@ export interface CollaborationApiDeps {
   fetch?: FetchLike
 }
 
-/** 工作台四条 API 的封装面。失败一律抛 CollaborationApiError，绝不返回空数组冒充成功。 */
+/** 工作台 API 的封装面。失败一律抛 CollaborationApiError，绝不返回空数组冒充成功。 */
 export interface CollaborationApi {
   listRecords(rootSessionId: string, query?: RecordQuery): Promise<WorkRecord[]>
   readRecord(rootSessionId: string, taskId: string, recordId: string): Promise<SavedRecord>
   listRoles(): Promise<RoleTemplate[]>
   saveRole(input: { id?: string; name: string; description: string; models?: RoleModelCandidate[] }): Promise<RoleTemplate>
   listModelCatalog(): Promise<CollaborationModelCatalog>
+  readRouterPrompt(): Promise<string>
+  saveRouterPrompt(text: string): Promise<string>
 }
 
 /** 把响应体收成 JSON；解析失败给 null。 */
@@ -161,6 +165,26 @@ export function createCollaborationApi(deps: CollaborationApiDeps = {}): Collabo
         throw new CollaborationApiError('router: models response missing catalog')
       }
       return body as CollaborationModelCatalog
+    },
+
+    async readRouterPrompt(): Promise<string> {
+      const body = await request(COLLABORATION_API_PROMPT_PATH, { headers: { accept: 'application/json' } })
+      if (body === null || typeof body !== 'object' || typeof (body as { prompt?: unknown }).prompt !== 'string') {
+        throw new CollaborationApiError('router: prompt response missing prompt')
+      }
+      return (body as { prompt: string }).prompt
+    },
+
+    async saveRouterPrompt(text: string): Promise<string> {
+      const body = await request(COLLABORATION_API_PROMPT_PATH, {
+        method: 'PUT',
+        headers: { accept: 'application/json', 'content-type': 'application/json' },
+        body: JSON.stringify({ prompt: text }),
+      })
+      if (body === null || typeof body !== 'object' || typeof (body as { prompt?: unknown }).prompt !== 'string') {
+        throw new CollaborationApiError('router: prompt response missing prompt')
+      }
+      return (body as { prompt: string }).prompt
     },
   }
 }

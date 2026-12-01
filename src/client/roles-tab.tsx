@@ -228,6 +228,7 @@ const CATALOG_STATUS_STYLE: CSSProperties = {
 }
 
 const NEW_SELECTION = '__new__'
+const ROUTER_SELECTION = '__router__'
 
 interface CatalogOption {
   key: string
@@ -372,10 +373,23 @@ export function RolesTab(props: { store: CollaborationStore }): ReactNode {
   const [catalogSelection, setCatalogSelection] = useState<Set<string>>(() => new Set())
   const [catalogOpen, setCatalogOpen] = useState(false)
   const [editingIndex, setEditingIndex] = useState<number | undefined>(undefined)
+  // Router 手册（固定名文件）：单独一块编辑，不走 RoleStore。
+  const [promptDraft, setPromptDraft] = useState('')
+  const [editPrompt, setEditPrompt] = useState(false)
 
   useEffect(() => {
     void props.store.refreshModelCatalog()
   }, [props.store])
+
+  useEffect(() => {
+    if (selected !== ROUTER_SELECTION) return
+    void props.store.refreshRouterPrompt()
+  }, [selected, props.store])
+
+  useEffect(() => {
+    if (selected !== ROUTER_SELECTION || editPrompt) return
+    setPromptDraft(state.routerPrompt)
+  }, [selected, editPrompt, state.routerPrompt])
 
   /** 选中角色（按 ID）或新建草稿：三块都回到只读，缓冲对齐到已保存值。 */
   const select = (roleId: string | undefined, isDraft = false): void => {
@@ -387,6 +401,18 @@ export function RolesTab(props: { store: CollaborationStore }): ReactNode {
     setEditName(false)
     setEditDesc(false)
     setEditModels(false)
+    setEditPrompt(false)
+    if (roleId === ROUTER_SELECTION) {
+      setBaseId(undefined)
+      setBaseName('')
+      setBaseDesc('')
+      setBaseModels([])
+      setNameDraft('')
+      setDescDraft('')
+      setModelsDraft([])
+      setPromptDraft(props.store.get().routerPrompt)
+      return
+    }
     if (roleId === undefined || isDraft) {
       setBaseId(undefined)
       setBaseName('')
@@ -448,6 +474,7 @@ export function RolesTab(props: { store: CollaborationStore }): ReactNode {
   }
 
   const isNew = selected === NEW_SELECTION
+  const isRouter = selected === ROUTER_SELECTION
   const catalogOptions = collectCatalogOptions(state.modelCatalog)
   const catalogGroups = collectCatalogGroups(state.modelCatalog, catalogQuery)
   const totalFiltered = catalogGroups.reduce((sum, group) => sum + group.options.length, 0)
@@ -565,11 +592,38 @@ export function RolesTab(props: { store: CollaborationStore }): ReactNode {
     setEditModels(false)
   }
 
+  /** Router 手册保存：写固定名文件，不走 RoleStore。 */
+  const savePrompt = async (): Promise<void> => {
+    if (state.routerPromptError !== null) return
+    const ok = await props.store.saveRouterPrompt(promptDraft)
+    if (!ok) return
+    setPromptDraft(promptDraft)
+    setEditPrompt(false)
+  }
+
+  const cancelPrompt = (): void => {
+    setPromptDraft(state.routerPrompt)
+    setEditPrompt(false)
+    props.store.clearSaveRouterPromptError()
+  }
+
   const rows = editModels ? modelsDraft : baseModels
 
   return (
     <div data-router-collab-roles-tab style={LAYOUT_STYLE}>
       <aside data-router-collab-role-list style={LIST_STYLE}>
+        <button
+          type="button"
+          data-router-collab-role-item="Router"
+          data-router-collab-role-id={ROUTER_SELECTION}
+          style={isRouter ? ITEM_SELECTED_STYLE : ITEM_STYLE}
+          onClick={() => { select(ROUTER_SELECTION) }}
+        >
+          <span style={{ display: 'block', fontWeight: 500 }}>Router</span>
+          <span style={{ display: 'block', color: '#6b7078', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            Router 手册 · 可编辑
+          </span>
+        </button>
         {state.templates.map((role) => (
           <button
             key={role.id}
@@ -599,6 +653,64 @@ export function RolesTab(props: { store: CollaborationStore }): ReactNode {
       <section data-router-collab-role-editor style={EDITOR_STYLE}>
         {selected === undefined ? (
           <div style={{ fontSize: 12, color: '#6b7078' }}>在左侧选择一个角色查看，或新建角色。</div>
+        ) : isRouter ? (
+          <div data-router-collab-router-prompt-block style={BLOCK_STYLE}>
+            <div style={BLOCK_HEAD_STYLE}>
+              <span style={{ flex: 1 }}>Router 手册（固定名文件，可直接编辑）</span>
+              {editPrompt ? (
+                <>
+                  {promptDraft !== state.routerPrompt ? <span data-router-collab-router-prompt-dirty style={DIRTY_STYLE}>未保存</span> : null}
+                  <button
+                    type="button"
+                    data-router-collab-router-prompt-save
+                    style={PRIMARY_BUTTON_STYLE}
+                    disabled={state.routerPromptError !== null || promptDraft.trim() === ''}
+                    onClick={() => { void savePrompt() }}
+                  >
+                    保存
+                  </button>
+                  <button type="button" data-router-collab-router-prompt-cancel style={BUTTON_STYLE} onClick={cancelPrompt}>
+                    取消
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  data-router-collab-router-prompt-edit
+                  style={SMALL_BUTTON_STYLE}
+                  onClick={() => { setPromptDraft(state.routerPrompt); setEditPrompt(true); props.store.clearSaveRouterPromptError() }}
+                >
+                  编辑
+                </button>
+              )}
+            </div>
+            {editPrompt ? (
+              <textarea
+                data-router-collab-router-prompt
+                style={TEXTAREA_STYLE}
+                value={promptDraft}
+                onChange={(event) => { setPromptDraft(event.target.value) }}
+              />
+            ) : (
+              <div data-router-collab-router-prompt-text style={READONLY_TEXT_STYLE}>
+                {state.routerPrompt === '' ? '（未加载）' : state.routerPrompt}
+              </div>
+            )}
+            <div style={HINT_STYLE}>保存写回固定名文件，下一轮组装即生效。</div>
+            {state.routerPromptError !== null ? (
+              <div data-router-collab-router-prompt-error style={{ ...ERROR_STYLE, marginTop: 10 }} role="alert">
+                <span style={{ flex: 1 }}>{state.routerPromptError}</span>
+                <button type="button" data-router-collab-router-prompt-retry style={BUTTON_STYLE} onClick={() => { void props.store.refreshRouterPrompt() }}>
+                  重试
+                </button>
+              </div>
+            ) : null}
+            {state.saveRouterPromptError !== null ? (
+              <div data-router-collab-router-prompt-save-error style={{ ...ERROR_STYLE, marginTop: 10 }} role="alert">
+                {state.saveRouterPromptError}
+              </div>
+            ) : null}
+          </div>
         ) : (
           <>
             {/* ---- 名称块 ---- */}

@@ -18,6 +18,7 @@ import {
   ensureRouterPromptFile,
   loadRouterPrompt,
   routerPromptPath,
+  saveRouterPrompt,
 } from '../../src/collaboration/router-prompt.ts'
 import { routerPrompt } from '../../src/collaboration/prompt.ts'
 
@@ -131,5 +132,22 @@ describe('createRouterPromptService — 缓存 + TTL + 兜底', () => {
     const service = createRouterPromptService({ dataDir: dir })
     expect((await service.seed()).created).toBe(true)
     expect((await service.seed()).created).toBe(false)
+  })
+
+  it('save()：写盘并同步缓存', async () => {
+    const dir = await makeDir()
+    const service = createRouterPromptService({ dataDir: dir })
+    await service.save('新手册')
+    expect(await readFile(routerPromptPath(dir), 'utf8')).toBe('新手册')
+    expect(service.get()).toBe('新手册')
+    expect(service.source()).toBe('file')
+  })
+})
+
+describe('saveRouterPrompt — 原子写', () => {
+  it('目录缺失也能写入固定名文件', async () => {
+    const dir = await makeDir()
+    await saveRouterPrompt(dir, '手册 v3')
+    expect(await readFile(routerPromptPath(dir), 'utf8')).toBe('手册 v3')
   })
 })

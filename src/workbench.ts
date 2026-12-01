@@ -3,7 +3,7 @@
  *
  * 背景（2026-11-26 实测）：工作台「角色」列表走 GET /router/collaboration/roles，
  * 桌面宿主对这条路径返回 404（路由根本没挂上），而别家插件同款接口返回 401（路由在、
- * 只是未登录）。原因：这四条路由原先挂在根服务 src/entry.ts 的可选注入
+ * 只是未登录）。原因：这五条路由原先挂在根服务 src/entry.ts 的可选注入
  * `ctx.inject?.(['webServer','connection'], …)` 上——可选链号 + 零日志，走不通就静默
  * 跳过，宿主不报错、日志无痕。
  *
@@ -22,6 +22,7 @@ import {
   type CollaborationSessionController,
 } from './collaboration/routes.ts'
 import type { RecordStore, RoleStore } from './collaboration/types.ts'
+import type { RouterPromptService } from './collaboration/router-prompt.ts'
 
 /** 本入口的插件名（诊断显示用）。 */
 export const name = 'router-workbench'
@@ -40,12 +41,13 @@ interface WorkbenchContext {
   routerCollaboration: {
     records: RecordStore
     roles: RoleStore
+    routerPrompt: RouterPromptService
   }
   inject?(deps: string[], body: (child: unknown) => unknown): unknown
 }
 
 /**
- * 注册四条工作台路由（records / record / roles / models），与工具行共享同一
+ * 注册五条工作台路由（records / record / roles / models / prompt），与工具行共享同一
  * RecordStore/RoleStore 单实例。sessionController 可选注入（models 路由用）；取不到时
  * models 路由返回 unavailable:true。返回联合注销器交给宿主 effect 生命周期。
  */
@@ -81,15 +83,16 @@ export function apply(ctx: WorkbenchContext): () => void {
     }))
   }
 
-  // 注册四条路由；失败（例如宿主 webServer 契约不匹配）打警告日志——不再静默。
+  // 注册五条路由；失败（例如宿主 webServer 契约不匹配）打警告日志——不再静默。
   try {
     registerCollaborationRoutes(ctx, {
       records: ctx.routerCollaboration.records,
       roles: ctx.routerCollaboration.roles,
+      routerPrompt: ctx.routerCollaboration.routerPrompt,
       sessionController: () => scFace,
     })
     console.log(
-      '[dsh-router] workbench routes registered: /router/collaboration/records, /router/collaboration/record, /router/collaboration/roles, /router/collaboration/models',
+      '[dsh-router] workbench routes registered: /router/collaboration/records, /router/collaboration/record, /router/collaboration/roles, /router/collaboration/models, /router/collaboration/prompt',
     )
   } catch (error) {
     console.warn(

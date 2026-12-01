@@ -20,8 +20,9 @@ import { join } from 'node:path'
 import { createRecordStore } from '../../src/collaboration/records.ts'
 import { createRoleStore } from '../../src/collaboration/roles.ts'
 import { CollaborationError, type RecordStore, type RoleStore } from '../../src/collaboration/types.ts'
+import { createRouterPromptService, type RouterPromptService } from '../../src/collaboration/router-prompt.ts'
 import { registerCollaborationRoutes, type CollaborationRouteContext } from '../../src/collaboration/routes.ts'
-import { COLLABORATION_RECORDS_PATH, COLLABORATION_RECORD_PATH, COLLABORATION_ROLES_PATH, COLLABORATION_MODELS_PATH, type CollaborationSessionController } from '../../src/collaboration/routes.ts'
+import { COLLABORATION_RECORDS_PATH, COLLABORATION_RECORD_PATH, COLLABORATION_ROLES_PATH, COLLABORATION_MODELS_PATH, COLLABORATION_PROMPT_PATH, type CollaborationSessionController } from '../../src/collaboration/routes.ts'
 
 const scratch: string[] = []
 afterAll(async () => {
@@ -86,6 +87,7 @@ interface RegisteredRoute {
 function harness(opts: {
   records: RecordStore
   roles: RoleStore
+  routerPrompt?: RouterPromptService
   sessionController?: () => CollaborationSessionController | undefined
   admit?: (request: unknown) => { rejection: number } | { peer: unknown }
 }): {
@@ -106,7 +108,7 @@ function harness(opts: {
       admit: (request) => opts.admit?.(request) ?? { peer: {} },
     },
   }
-  registerCollaborationRoutes(ctx, { records: opts.records, roles: opts.roles, sessionController: opts.sessionController })
+  registerCollaborationRoutes(ctx, { records: opts.records, roles: opts.roles, routerPrompt: opts.routerPrompt, sessionController: opts.sessionController })
   const invoke = async (method: string, pathAndQuery: string, body?: string | Buffer[]) => {
     const [path, query] = pathAndQuery.split('?')
     const route = routes.find((r) => r.path === path)
@@ -123,15 +125,30 @@ function harness(opts: {
 }
 
 describe('routes_reuse_store — UI 模板保存与模型工具共享同一 RoleStore，控制路由不注册', () => {
-  it('注册恰好四条协作路由（records/record/roles/models），旧控制路由未注册', async () => {
+  it('注册恰好五条协作路由（records/record/roles/models/prompt），旧控制路由未注册', async () => {
     const dataDir = await freshDir()
     const { routes } = harness({ records: createRecordStore(dataDir), roles: createRoleStore(dataDir) })
     const paths = routes.map((r) => r.path).sort()
-    expect(paths).toEqual([COLLABORATION_RECORDS_PATH, COLLABORATION_RECORD_PATH, COLLABORATION_ROLES_PATH, COLLABORATION_MODELS_PATH].sort())
+    expect(paths).toEqual([COLLABORATION_RECORDS_PATH, COLLABORATION_RECORD_PATH, COLLABORATION_ROLES_PATH, COLLABORATION_MODELS_PATH, COLLABORATION_PROMPT_PATH].sort())
     // 旧事务协议控制路由一概不挂（首版工作台只读，记录修改由工具负责）。
     for (const legacy of ['/router/tasks/control', '/router/breaker/unfreeze', '/router/emergency-pause', '/router/state']) {
       expect(paths).not.toContain(legacy)
     }
+  })
+
+  it('GET/PUT /prompt 读写固定名 Router 手册', async () => {
+    const dataDir = await freshDir()
+    const routerPrompt = createRouterPromptService({ dataDir })
+    await routerPrompt.save('初始手册')
+    const { invoke } = harness({ records: createRecordStore(dataDir), roles: createRoleStore(dataDir), routerPrompt })
+    const first = await invoke('GET', COLLABORATION_PROMPT_PATH)
+    expect(first.status).toBe(200)
+    expect(JSON.parse(first.body)).toMatchObject({ prompt: '初始手册' })
+    const saved = await invoke('PUT', COLLABORATION_PROMPT_PATH, JSON.stringify({ prompt: '新手册' }))
+    expect(saved.status).toBe(200)
+    expect(JSON.parse(saved.body)).toMatchObject({ prompt: '新手册' })
+    const after = await invoke('GET', COLLABORATION_PROMPT_PATH)
+    expect(JSON.parse(after.body)).toMatchObject({ prompt: '新手册' })
   })
 
   it('POST /roles 走同一 RoleStore：保存后 GET /roles 与模型工具读到同一条', async () => {

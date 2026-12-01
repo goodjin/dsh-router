@@ -1836,6 +1836,24 @@ async function ensureRouterPromptFile(dataDir, defaultText = routerPrompt) {
 	}
 }
 /**
+* 写 Router 手册（原子写：先写同目录临时文件，再 rename 覆盖目标）。
+*
+* 只做「写文件」这一件事；调用方（HTTP 路由）负责准入与请求体校验。写成功后由
+* createRouterPromptService 的 save 同步更新缓存。
+*/
+async function saveRouterPrompt(dataDir, text) {
+	const path = routerPromptPath(dataDir);
+	const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
+	try {
+		await mkdir(join(dataDir, NAMESPACE, PROMPTS_DIR), { recursive: true });
+		await writeFile(tmp, text, { encoding: "utf8" });
+		await rename(tmp, path);
+	} catch (error) {
+		await rm(tmp, { force: true }).catch(() => {});
+		throw new CollaborationError("IO_ERROR", `写入 Router 手册失败: ${path}`, { cause: error });
+	}
+}
+/**
 * 读一次 Router 手册：读不到（文件缺失/权限/盘坏）或内容为空 → 用内置默认。
 * **只读不写**：渲染期读失败绝不改盘。
 */
@@ -1883,12 +1901,19 @@ function createRouterPromptService(deps) {
 		})();
 		return pending;
 	};
+	const save = async (text) => {
+		await saveRouterPrompt(deps.dataDir, text);
+		cache.text = text;
+		cache.source = "file";
+		cache.at = Date.now();
+	};
 	const service = {
 		path,
 		get: () => cache.text,
 		source: () => cache.source,
 		isStale: () => Date.now() - cache.at >= ttlMs,
 		refresh,
+		save,
 		seed: () => ensureRouterPromptFile(deps.dataDir, defaultText)
 	};
 	service.refresh().catch(() => {});

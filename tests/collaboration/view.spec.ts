@@ -77,6 +77,8 @@ function scriptedApi(overrides: {
     listRoles: async () => overrides.roles ?? [],
     saveRole: async (input) => ({ id: '55555555-5555-4555-8555-555555555555', name: input.name, description: input.description, createdAt: 1, updatedAt: 1 }),
     listModelCatalog: async () => ({ unavailable: true, providers: [] }),
+    readRouterPrompt: async () => '',
+    saveRouterPrompt: async (text) => text,
   }
   return { api, setRecords: (r) => { records = r } }
 }
@@ -194,6 +196,8 @@ function catalogApi(catalog: CollaborationModelCatalog, overrides?: Partial<Coll
       description: input.description,
       ...(input.models !== undefined ? { models: input.models } : {}),
     }),
+    readRouterPrompt: async () => '',
+    saveRouterPrompt: async (text) => text,
     ...overrides,
   }
 }
@@ -348,6 +352,8 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
         else roles.push(next)
         return next
       },
+      readRouterPrompt: async () => '',
+      saveRouterPrompt: async (text) => text,
     }
     return { api, posts, roles }
   }
@@ -366,6 +372,33 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
     }
     return { root, container }
   }
+
+  it('Router 手册条目：默认只读，编辑保存写回固定名文件', async () => {
+    let text = '旧手册'
+    const api = catalogApi({ unavailable: true, providers: [] }, {
+      readRouterPrompt: async () => text,
+      saveRouterPrompt: async (next) => { text = next; return next },
+    })
+    const store = startCollaborationStore({ api })
+    const props = baseProps(store)
+    const { root, container } = render(props)
+    await act(async () => { root.render(createElement(CollaborationView, props)) })
+    await flush()
+    click(container.querySelector('[data-router-collab-tab="roles"]')!)
+    await flush()
+    click(container.querySelector('[data-router-collab-role-item="Router"]')!)
+    await flush()
+    expect(container.querySelector('[data-router-collab-router-prompt-text]')!.textContent).toContain('旧手册')
+    click(container.querySelector('[data-router-collab-router-prompt-edit]')!)
+    await flush()
+    await act(async () => { setFieldValue(container.querySelector<HTMLTextAreaElement>('[data-router-collab-router-prompt]')!, '新手册') })
+    click(container.querySelector('[data-router-collab-router-prompt-save]')!)
+    await flush()
+    await flush()
+    expect(text).toBe('新手册')
+    expect(container.querySelector('[data-router-collab-router-prompt-text]')!.textContent).toContain('新手册')
+    await act(async () => { root.unmount() })
+  })
 
   it('三块默认只读：页面上没有可编辑输入，也没有统一保存按钮', async () => {
     const { api } = rolesApi([{ name: '测试工程师', description: '写测试用例并报告', models: [{ provider: 'deepseek', model: 'deepseek-chat' }] }])
@@ -453,11 +486,11 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
     // 请求体带 id（按 ID 更新，服务端文件路径不动）。
     expect(posts[0]!.id).toBe('id-主管')
     expect(posts[0]!.name).toBe('高级主管')
-    // 没有多出角色：还是一条，ID 不变。
+    // 没有多出普通角色：Router 虚拟条目 + 这一条 = 2，ID 不变。
     expect(roles).toHaveLength(1)
     expect(roles[0]!.id).toBe('id-主管')
     expect(roles[0]!.name).toBe('高级主管')
-    expect(container.querySelectorAll('[data-router-collab-role-item]')).toHaveLength(1)
+    expect(container.querySelectorAll('[data-router-collab-role-item]')).toHaveLength(2)
     // 列表项仍指向同一个 ID（改名不孤儿化）。
     expect(container.querySelector('[data-router-collab-role-id="id-主管"]')).toBeTruthy()
     await act(async () => { root.unmount() })
@@ -975,6 +1008,8 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
       listRoles: async () => { throw new Error('角色列表坏了') },
       listModelCatalog: async () => ({ unavailable: true, providers: [] }),
       saveRole: async (input) => { saves += 1; return { id: input.id ?? `id-${input.name}`, name: input.name, description: input.description } },
+      readRouterPrompt: async () => '',
+      saveRouterPrompt: async (text) => text,
     }
     const store = startCollaborationStore({ api })
     const props = baseProps(store)
@@ -1008,6 +1043,8 @@ describe('staleasyncresultsignored — 切换根后旧响应不落地', () => {
       listRoles: async () => [],
       saveRole: async (input) => ({ id: input.id ?? `id-${input.name}`, name: input.name, description: input.description }),
       listModelCatalog: async () => ({ unavailable: true, providers: [] }),
+      readRouterPrompt: async () => '',
+      saveRouterPrompt: async (text) => text,
     }
     const store = startCollaborationStore({ api })
     store.setCurrentSession('root-A')
