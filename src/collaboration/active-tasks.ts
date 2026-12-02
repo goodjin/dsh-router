@@ -47,7 +47,7 @@ export function createActiveTaskCache(
   async function refresh(rootSessionId: string): Promise<readonly ActiveTaskView[]> {
     const tasks = (await records.list(rootSessionId, { kind: 'task' }))
       .filter((task) => task.workLabel !== REPORTED)
-      .sort((left, right) => left.createdAt - right.createdAt)
+      .sort((left, right) => left.createdAt - right.createdAt || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
       .slice(0, maxTasks)
     const views: ActiveTaskView[] = []
     for (const task of tasks) {

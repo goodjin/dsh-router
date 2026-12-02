@@ -66,6 +66,27 @@ describe('cache_filters_and_shapes', () => {
   })
 })
 
+describe('sort tiebreaker — 同毫秒创建按 id 兜底（与 records.list 同款）', () => {
+  it('createdAt 相同（同一毫秒）时，视图按 id 升序稳定排列，不随创建顺序抖动', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'router-active-tasks-'))
+    roots.push(dir)
+    // 固定时钟：所有任务 createdAt 相同，制造「同一毫秒」场景。
+    const records = createRecordStore(dir, { now: () => 1700000000000 })
+    const cache = createActiveTaskCache(records)
+    const created = []
+    for (let i = 0; i < 5; i++) {
+      created.push(await records.create('root-1', { kind: 'task', title: `T${i}`, body: 'b' }))
+    }
+    const ids = created.map((r) => r.record.taskId)
+    // 断言兜底排序就是 id 升序（与 records.list 第 385 行同款比较）。
+    const sortedIds = [...ids].sort()
+    const view = await cache.refresh('root-1')
+    expect(view.map((t) => t.taskId)).toEqual(sortedIds)
+    // 重复刷新仍稳定（缓存里存的就是这个序，不受 fs.readdir 顺序影响）。
+    expect((await cache.refresh('root-1')).map((t) => t.taskId)).toEqual(sortedIds)
+  })
+})
+
 describe('cache_caps', () => {
   it(`超过 maxTasks（默认 ${DEFAULT_MAX_ACTIVE_TASKS}）截断`, async () => {
     const { records, cache } = await make()

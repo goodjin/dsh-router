@@ -2059,7 +2059,7 @@ function createActiveTaskCache(records, options = {}) {
 	const maxTasks = Number.isSafeInteger(options.maxTasks) && options.maxTasks > 0 ? options.maxTasks : DEFAULT_MAX_ACTIVE_TASKS;
 	const cache = /* @__PURE__ */ new Map();
 	async function refresh(rootSessionId) {
-		const tasks = (await records.list(rootSessionId, { kind: "task" })).filter((task) => task.workLabel !== REPORTED).sort((left, right) => left.createdAt - right.createdAt).slice(0, maxTasks);
+		const tasks = (await records.list(rootSessionId, { kind: "task" })).filter((task) => task.workLabel !== REPORTED).sort((left, right) => left.createdAt - right.createdAt || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0)).slice(0, maxTasks);
 		const views = [];
 		for (const task of tasks) {
 			const assignments = await records.list(rootSessionId, {
