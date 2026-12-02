@@ -443,6 +443,10 @@ function buildDispatchTool(deps) {
 			const role = await deps.roles.read(roleName);
 			const breakerView = filterTripped(resolveDispatchSequence(role.models, deps.random), deps.breakers);
 			const catalogView = await filterByCatalog(breakerView.sequence, deps.catalogLlm?.(), signal);
+			if (catalogView.allMissing) {
+				const listed = catalogView.skipped.map((row) => `${row.provider}/${row.model}`).join("、");
+				throw new CollaborationError("INVALID_INPUT", `派发已拒绝：角色 ${role.name} 的候选模型全部不在宿主模型目录里（${listed}），已无法创建子会话。请在角色设置里删掉这些候选，或换一个仍在目录里的模型后重试。`);
+			}
 			const sequence = catalogView.sequence;
 			let taskId;
 			let createdTask = false;
@@ -639,9 +643,11 @@ function withTimeout(query) {
 * `unreadable`（llm 缺席 / listProviders 抛错或非数组 / provider 不在名单 / listModels 抛错
 * 或非数组 / 查询挂起超时）→ **判不了 → 保留**，绝不因目录查询失败把候选剔光。
 *
-* 全部候选都 `missing` 时也**不过滤**：用户明确「不要用这个模型」，但若因此一个候选都不剩、派发
-* 彻底不能进行，比「照常派一个已被移除的模型」更糟——照常派并在返回值里注明「全部候选不在目录里，
-* 仍按轮转派出」，把决定权交回调用方（与熔断的「不堵死任务」同一口径）。
+* 全部候选都 `missing` 时：这是「用户明确不要用这些模型」（目录里已不存在），不是熔断那种
+* 临时冷却（熔断全中仍照常派，见 filterTripped）。一个候选都不剩就没法派发，**拒绝派发**、逼
+* 使用者去改角色配置（删掉这些候选或换一个还在目录里的模型）。这里只如实标记 allMissing；
+* 真正的拒绝（抛 CollaborationError、不建子会话、不落记录）由 execute 在**建任务之前**做，
+* 免得留下孤儿任务。
 *
 * 性能：listProviders 一次派发只查一次；各 provider 的 listModels 也只查一次（按 provider 缓存；
 * provider 不在名单则不再查清单，与 modelListed 的取数短路同一判定 providerListed）。
@@ -651,11 +657,13 @@ function withTimeout(query) {
 async function filterByCatalog(sequence, catalog, signal) {
 	if (sequence.length === 0) return {
 		sequence: [],
-		skipped: []
+		skipped: [],
+		allMissing: false
 	};
 	if (catalog === void 0 || typeof catalog.listProviders !== "function" || typeof catalog.listModels !== "function") return {
 		sequence: [...sequence],
-		skipped: []
+		skipped: [],
+		allMissing: false
 	};
 	const providers = await withTimeout(Promise.resolve(catalog.listProviders())).then((listed) => Array.isArray(listed) ? listed : void 0);
 	const modelCache = /* @__PURE__ */ new Map();
@@ -671,7 +679,8 @@ async function filterByCatalog(sequence, catalog, signal) {
 	for (const candidate of sequence) {
 		if (signal.aborted) return {
 			sequence: kept.length > 0 ? kept : [...sequence],
-			skipped
+			skipped,
+			allMissing: kept.length === 0
 		};
 		if (judgeListed(providers, await ensureModels(candidate.provider), candidate.provider, candidate.model) === "missing") skipped.push({
 			provider: candidate.provider,
@@ -679,17 +688,21 @@ async function filterByCatalog(sequence, catalog, signal) {
 		});
 		else kept.push(candidate);
 	}
+	const allMissing = kept.length === 0 && skipped.length === sequence.length;
 	if (skipped.length === 0) return {
 		sequence: [...sequence],
-		skipped
+		skipped,
+		allMissing: false
 	};
 	if (kept.length === 0) return {
 		sequence: [...sequence],
-		skipped
+		skipped,
+		allMissing
 	};
 	return {
 		sequence: kept,
-		skipped
+		skipped,
+		allMissing: false
 	};
 }
 function agentId(agent) {

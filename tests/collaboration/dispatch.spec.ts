@@ -1006,36 +1006,45 @@ describe('dispatch catalog filter', () => {
     expect(result).not.toHaveProperty('catalog')
   })
 
-  it('all candidates missing from catalog → no filtering (do not block the task), still dispatched by rotation, return carries catalog.skipped', async () => {
+  it('all candidates missing from catalog → dispatch rejected (INVALID_INPUT), no child session, no record, message names the candidates + points at role config', async () => {
     const { records, roles } = await makeDeps()
     await roles.save({
       name: '执行者',
       description: '职责',
       models: [{ provider: 'p1', model: 'm1' }, { provider: 'p2', model: 'm2' }],
     })
-    const taskId = await makeTask(records)
-    const runs = new Map<string, { sequence: Array<{ provider: string; model: string }> }>()
-    let agentOptions: AgentOptions | undefined
+    // 给一个自动新建任务前的既有任务：拒绝必须发生在建任务之前，所以这条也该保持不存在。
+    const before = await records.list('root-1')
+    let started = false
     const tool = buildDispatchTool({
       records,
       roles,
-      childModelRuns: runs as never,
       random: () => 0,
       catalogLlm: () => catalog({ providers: ['p1', 'p2'], models: () => [] }),
       subagents: {
-        async startActivation(input) {
-          agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
+        async startActivation() {
+          started = true
           return { childId: 'child-allmissing' }
         },
       },
     })
-    const result = (await run(tool, { ...BASE_ARGS, taskId })) as { model?: { provider: string; model: string }; catalog?: { skipped: Array<{ provider: string; model: string }> } }
-    expect(agentOptions).toEqual({ provider: 'p1', model: 'm1' })
-    expect(result.model).toEqual({ provider: 'p1', model: 'm1' })
-    expect(result.catalog?.skipped).toEqual([
-      { provider: 'p1', model: 'm1' },
-      { provider: 'p2', model: 'm2' },
-    ])
+    // 省略 taskId（走自动建任务路径）：若拒绝晚了，会留下孤儿任务。
+    let error: unknown
+    try {
+      await run(tool, BASE_ARGS)
+    } catch (e) {
+      error = e
+    }
+    expect(error).toMatchObject({ code: 'INVALID_INPUT' })
+    const message = (error as Error).message
+    // 点名了哪些候选不在目录里（provider/model）。
+    expect(message).toContain('p1/m1')
+    expect(message).toContain('p2/m2')
+    // 指引去改角色配置。
+    expect(message).toMatch(/角色设置|删掉|换一个/)
+    // 不创建子会话、不落任何记录（连自动建的任务都不留）。
+    expect(started).toBe(false)
+    expect(await records.list('root-1')).toEqual(before)
   })
 
   it('breaker and catalog stack: first drop tripped ones, then drop missing-from-catalog ones', async () => {
@@ -1226,4 +1235,44 @@ describe('dispatch catalog filter', () => {
       expect(agentOptions).toEqual({ provider: 'p1', model: 'm1' })
       expect(result).not.toHaveProperty('catalog')
   }, 10000)
+
+  it('one candidate missing, the other unreadable → not rejected: missing skipped, unreadable kept, dispatch proceeds', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({
+      name: '执行者',
+      description: '职责',
+      // p1/m1 不在目录里（missing）；p2 的 listModels 抛错（unreadable）→ 判不了 → 保留。不能据此拒绝。
+      models: [{ provider: 'p1', model: 'm1' }, { provider: 'p2', model: 'm2' }],
+    })
+    const taskId = await makeTask(records)
+    const runs = new Map<string, { sequence: Array<{ provider: string; model: string }> }>()
+    let agentOptions: AgentOptions | undefined
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      childModelRuns: runs as never,
+      random: () => 0,
+      catalogLlm: () => ({
+        async listProviders() {
+          return [{ id: 'p1' }, { id: 'p2' }]
+        },
+        async listModels(provider: string) {
+          if (provider === 'p2') throw new Error('models down')
+          return [] // p1 名单在、清单空 → p1/m1 = missing
+        },
+      }),
+      subagents: {
+        async startActivation(input) {
+          agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
+          return { childId: 'child-mixed' }
+        },
+      },
+    })
+    const result = (await run(tool, { ...BASE_ARGS, taskId })) as { model?: { provider: string; model: string }; catalog?: { skipped: unknown[] } }
+    // 判不了的 p2/m2 被保留、missing 的 p1/m1 被跳过 → 用剩下的 p2/m2 派，不拒绝。
+    expect(agentOptions).toEqual({ provider: 'p2', model: 'm2' })
+    expect(result.model).toEqual({ provider: 'p2', model: 'm2' })
+    expect(runs.get('child-mixed')?.sequence).toEqual([{ provider: 'p2', model: 'm2' }])
+    expect(result.catalog?.skipped).toEqual([{ provider: 'p1', model: 'm1' }])
+  })
 })
