@@ -37,6 +37,16 @@ export interface ModelCatalogFace {
  */
 export type ModelCatalogLookup = () => ModelCatalogFace | undefined
 
+/**
+ * 模型目录查询面（listProviders + listModels）：判定候选是否仍在目录里。
+ * 与 resolveModelInfo 分开，让需要目录清单的调用方（派发 / 模型切换）不必具备
+ * resolveModelInfo。host 侧 `listProviders`/`listModels` 返回 Promise 或同步数组都接受。
+ */
+export interface ModelListedLlm {
+  listProviders(): Promise<ReadonlyArray<{ id?: string }>> | ReadonlyArray<{ id?: string }>
+  listModels(provider: string): Promise<ReadonlyArray<{ id?: string }>> | ReadonlyArray<{ id?: string }>
+}
+
 /** 判定结果：支持 / 不支持 / 目录缺失（读不到，判不了）。 */
 export type EffortSupport = 'supported' | 'unsupported' | 'unknown'
 
