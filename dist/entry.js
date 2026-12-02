@@ -559,6 +559,72 @@ function serializeRoleFile(input) {
 		model: candidate.model
 	})).join("\n")}\n${MODEL_FENCE_END}\n`;
 }
+/**
+* 把多个数值熵源混合成一个 [0,1) 的归一化随机数。
+*
+* 单纯依赖 `Math.random()` 有一个真实缺陷：同一时刻、同一进程里对多个角色连续派发时，
+* 各次调用可能落到同一个起点——尤其当候选列表顺序一致时，不同角色会选到同一个模型。
+* 这里在调用方把「单调递增计数 + 时间戳 + Math.random」等多个源一起传进来，
+* 用整数哈希（基于 FNV-1a 的乘法混合，再揉进浮点尾数）打散，使起点在多次派发间充分分散。
+*
+* 纯函数、不读全局状态：所有熵由调用方（entry.ts 的实例级计数器）提供，
+* 因此测试仍可钉死随机源，行为可复现。
+*
+* 全部源缺失/为 NaN 时退回 0（即从第一个候选开始）——派发不能因为熵源坏了就不派。
+*/
+function mixEntropy(sources) {
+	let h = 2166136261;
+	let fed = false;
+	for (const source of sources) {
+		if (typeof source !== "number" || !Number.isFinite(source)) continue;
+		fed = true;
+		const int = Math.trunc(source) >>> 0;
+		h ^= int;
+		h = Math.imul(h, 16777619) >>> 0;
+		const frac = Math.round((source - Math.trunc(source)) * 1048576) >>> 0;
+		h ^= frac;
+		h = Math.imul(h, 16777619) >>> 0;
+	}
+	if (!fed) return 0;
+	h ^= h >>> 15;
+	h = Math.imul(h, 625341585) >>> 0;
+	h ^= h >>> 13;
+	return (h >>> 0) / 4294967296;
+}
+/**
+* 实例级的派发起点随机源：每次调用把「单调递增计数 + 时间戳 + Math.random」三个源
+* 一起喂进 mixEntropy，再归一化到 [0,1)。
+*
+* 为什么需要它：单靠 Math.random 在「同一时刻对多个角色连续派发」时仍可能落到同一
+* 起点（尤其各角色候选列表顺序一致时，会选到同一个模型）。单调计数保证每次调用的
+* 输入都不同，时间戳与 Math.random 再补足不可预测性——起点因此在多次派发间充分分散。
+*
+* 返回的函数就是 router_dispatch 的 deps.random；测试可注入自己的 random（钉死起点），
+* 所以这里只是生产侧的默认值，不影响既有测试。
+*/
+function createDispatchRandom() {
+	let counter = 0;
+	return () => {
+		counter = counter + 1 >>> 0;
+		let now = NaN;
+		try {
+			now = Date.now();
+		} catch {
+			now = NaN;
+		}
+		let rnd = NaN;
+		try {
+			rnd = Math.random();
+		} catch {
+			rnd = NaN;
+		}
+		return mixEntropy([
+			counter,
+			now,
+			rnd
+		]);
+	};
+}
 
 //#endregion
 //#region src/collaboration/preset-roles.ts
@@ -3389,6 +3455,7 @@ function apply(ctx, rawConfig) {
 	const runtime = createCollaborationRuntime({ dataDir: typeof config.dataDir === "string" ? config.dataDir : void 0 });
 	const childModelRuns = /* @__PURE__ */ new Map();
 	const modelBreakers = /* @__PURE__ */ new Map();
+	const nextDispatchRandom = createDispatchRandom();
 	const routerPrompt$1 = createRouterPromptService({ dataDir: runtime.dataDir });
 	let llmFace;
 	const face = {
@@ -3403,6 +3470,7 @@ function apply(ctx, rawConfig) {
 		}),
 		routerPrompt: routerPrompt$1,
 		childModelRuns,
+		nextDispatchRandom,
 		modelBreakers,
 		getLlm: () => llmFace
 	};

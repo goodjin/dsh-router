@@ -11,7 +11,7 @@ import { afterAll, describe, expect, it } from 'vitest'
 import { buildCollaborationContext } from '../../src/collaboration/context.ts'
 import { composeDispatchInstruction } from '../../src/collaboration/dispatch.ts'
 import { HISTORICAL_PRESET_DESCRIPTIONS, PRESET_ROLE_TEMPLATES, RETIRED_PRESET_ROLES } from '../../src/collaboration/preset-roles.ts'
-import { deriveRoleId, parseRoleDocument, pickRotationStart, resolveDispatchSequence, ROLE_FENCE_START, serializeRoleFile } from '../../src/collaboration/role-models.ts'
+import { deriveRoleId, parseRoleDocument, pickRotationStart, resolveDispatchSequence, ROLE_FENCE_START, serializeRoleFile, mixEntropy, createDispatchRandom } from '../../src/collaboration/role-models.ts'
 import { createRoleStore, seedPresetRoles } from '../../src/collaboration/roles.ts'
 import type { RoleStore, RoleTemplate } from '../../src/collaboration/types.ts'
 import { makeCollabFs } from './collab-test-fs.ts'
@@ -284,6 +284,66 @@ describe('派发候选序列：随机起点 + 环绕轮转', () => {
     expect(pickRotationStart(5, () => 0.4)).toBe(2)
     expect(pickRotationStart(1, () => 0.9)).toBe(0)
     expect(pickRotationStart(0, () => 0.9)).toBe(0)
+  })
+})
+
+
+describe('派发随机源：多熵混合分散连续派发的起点', () => {
+  const FIVE = [
+    { provider: 'p1', model: 'm1' },
+    { provider: 'p2', model: 'm2' },
+    { provider: 'p3', model: 'm3' },
+    { provider: 'p4', model: 'm4' },
+    { provider: 'p5', model: 'm5' },
+  ]
+
+  it('mixEntropy 对多组源给出 [0,1) 内的数；全坏源退回 0（不抛）', () => {
+    for (let i = 0; i < 50; i++) {
+      const v = mixEntropy([i, i * 1.7 + 3, (i * 0.37) % 1])
+      expect(v).toBeGreaterThanOrEqual(0)
+      expect(v).toBeLessThan(1)
+    }
+    // 全空 / 全 NaN → 退回 0（派发不失败）。
+    expect(mixEntropy([])).toBe(0)
+    expect(mixEntropy([undefined, Number.NaN, Number.POSITIVE_INFINITY])).toBe(0)
+  })
+
+  it('mixEntropy 让相邻计数映射到不同起点：连续 5 次派发的起点不塌成同一个', () => {
+    // 模拟「同一时刻、候选列表顺序一致」：只把单调计数作为变化的源。
+    const starts: number[] = []
+    for (let counter = 1; counter <= 5; counter++) {
+      starts.push(pickRotationStart(FIVE.length, () => mixEntropy([counter])))
+    }
+    // 5 次里至少出现 2 个不同的起点（真随机下几乎必然；这里钉死计数，结果确定）。
+    expect(new Set(starts).size).toBeGreaterThan(1)
+  })
+
+  it('createDispatchRandom 连续调用落在 [0,1)，且多次起点不全相同', () => {
+    const random = createDispatchRandom()
+    const values: number[] = []
+    const starts: number[] = []
+    for (let i = 0; i < 8; i++) {
+      const v = random()
+      expect(v).toBeGreaterThanOrEqual(0)
+      expect(v).toBeLessThan(1)
+      values.push(v)
+      starts.push(pickRotationStart(FIVE.length, () => v))
+    }
+    // 实例级单调计数让连续派发分散：8 次里起点至少出现 2 种。
+    expect(new Set(starts).size).toBeGreaterThan(1)
+    // 时间戳若同毫秒，单调计数仍保证返回值互不相同。
+    expect(new Set(values).size).toBeGreaterThan(1)
+  })
+
+  it('createDispatchRandom 每个实例独立计数：两个实例不共享序列', () => {
+    const a = createDispatchRandom()
+    const b = createDispatchRandom()
+    // 各自第一次调用都应是合法起点；两实例互不影响（不要求不同，但都合法即可）。
+    for (const random of [a, b]) {
+      const v = random()
+      expect(v).toBeGreaterThanOrEqual(0)
+      expect(v).toBeLessThan(1)
+    }
   })
 })
 

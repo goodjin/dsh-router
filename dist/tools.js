@@ -1442,7 +1442,8 @@ function apply(ctx) {
 		childModelRuns: ctx.routerCollaboration.childModelRuns,
 		roleDuties: ctx.routerCollaboration.roleDuties,
 		modelBreakers: ctx.routerCollaboration.modelBreakers,
-		llm: ctx.routerCollaboration.getLlm
+		llm: ctx.routerCollaboration.getLlm,
+		random: ctx.routerCollaboration.nextDispatchRandom
 	}).map((definition) => ctx.tools.register(definition));
 	return () => {
 		for (const dispose of disposers) dispose?.();

@@ -38,6 +38,8 @@ interface ToolsContext {
     activeTasks?: { refresh(rootSessionId: string): Promise<unknown> }
     /** 本次入口 apply 的子会话候选游标；缺席时派发不登记自动切换。 */
     childModelRuns?: Map<string, ChildModelRun>
+    /** 派发起点随机源（共享单实例）：混入单调计数 + 时间戳 + Math.random。 */
+    nextDispatchRandom?: () => number
     /** 模型熔断表（共享单实例）：派发时跳过熔断中的候选。 */
     modelBreakers?: BreakerTable
     /** 角色职责服务（共享单实例）：派发后预热缓存与落盘会话绑定。 */
@@ -67,6 +69,9 @@ export function apply(ctx: ToolsContext): () => void {
     roleDuties: ctx.routerCollaboration.roleDuties,
     modelBreakers: ctx.routerCollaboration.modelBreakers,
     llm: ctx.routerCollaboration.getLlm,
+    // 派发起点随机源：混入实例级单调计数 + 时间戳 + Math.random，让连续多次派发落到
+    // 不同起点（默认 Math.random 只是兜底；测试注入自己的 random 钉死起点）。
+    random: ctx.routerCollaboration.nextDispatchRandom,
   })
   const disposers = definitions.map((definition) => ctx.tools.register(definition))
   return () => {

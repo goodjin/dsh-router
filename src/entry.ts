@@ -20,6 +20,7 @@ import Schema from '@deepseek-ai/schemastery'
 
 import { createCollaborationRuntime } from './collaboration/runtime.ts'
 import type { CollaborationLlm } from './collaboration/routes.ts'
+import { createDispatchRandom } from './collaboration/role-models.ts'
 import { seedPresetRoles } from './collaboration/roles.ts'
 import { createActiveTaskCache, type ActiveTaskCache } from './collaboration/active-tasks.ts'
 import { createRoleDutyService, type RoleDutyService } from './collaboration/role-duty.ts'
@@ -75,6 +76,12 @@ export interface RouterCollaborationFace {
   /** 本次 apply 的子会话候选游标。不落盘，卸载后不重建。 */
   childModelRuns: Map<string, ChildModelRun>
   /**
+   * 派发起点随机源（共享单实例）：每次调用混入一个实例级单调计数 + 时间戳 + Math.random，
+   * 让连续多次派发落到不同起点——不再因「同一时刻 + 候选列表顺序一致」而选到同一个模型。
+   * 工具行经此覆盖 deps.random（默认 Math.random 只是兜底）。
+   */
+  nextDispatchRandom(): number
+  /**
    * 模型熔断表（共享单实例）：按提供方+模型逐个记出错后的熔断期。
    * 宿主进程内存，不落盘（重启即清空）；派发与回退共用这一份。
    */
@@ -104,6 +111,9 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
   const runtime = createCollaborationRuntime({ dataDir: typeof config.dataDir === 'string' ? config.dataDir : undefined })
   const childModelRuns = new Map<string, ChildModelRun>()
   const modelBreakers: BreakerTable = new Map()
+  // 派发起点随机源（共享单实例）：混入实例级单调计数 + 时间戳 + Math.random，
+  // 让连续多次派发落到不同起点，不再因同一时刻 + 候选顺序一致而选到同一个模型。
+  const nextDispatchRandom = createDispatchRandom()
   const routerPrompt = createRouterPromptService({ dataDir: runtime.dataDir })
   // 宿主 llm 面（机会式注入，可能晚于本行到达）：取用器形式，用时取值。
   let llmFace: EntryLlmFace | undefined
@@ -119,6 +129,7 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
     }),
     routerPrompt,
     childModelRuns,
+    nextDispatchRandom,
     modelBreakers,
     getLlm: () => llmFace,
   }
