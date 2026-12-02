@@ -83,6 +83,23 @@ async function childReasoningEffortOption(llm, candidate, signal) {
 }
 
 //#endregion
+//#region src/collaboration/model-catalog.ts
+/** provider 是否在目录名单里（判定的第一步；带缓存的取数方也用它决定要不要继续查该 provider 的清单）。 */
+function providerListed(providers, provider) {
+	return providers !== void 0 && providers.some((item) => item?.id === provider);
+}
+/**
+* 判定核心（唯一口径）：拿**预取到的** providers / models 判 present / missing / unreadable。
+* modelListed 取完数据走它；dispatch.ts 的 filterByCatalog 带缓存逐候选调它——两处共用同一份
+* 判定，不各写一份。undefined = 那份数据没取到（抛错 / 非数组 / 挂起超时）→ 判不了 → unreadable。
+*/
+function judgeListed(providers, models, provider, model) {
+	if (!providerListed(providers, provider)) return "unreadable";
+	if (models === void 0) return "unreadable";
+	return models.some((item) => item?.id === model) ? "present" : "missing";
+}
+
+//#endregion
 //#region src/collaboration/role-models.ts
 /**
 * 随机起点：返回 [0, length-1] 的下标。
@@ -595,20 +612,41 @@ function filterTripped(sequence, breakers) {
 		allTripped: false
 	};
 }
+/** 目录查询的超时（毫秒）：目录是辅助信息，不值得为它拖住派发。与 reasoning-effort.ts 的 LOOKUP_TIMEOUT_MS 同档。 */
+const CATALOG_TIMEOUT_MS = 2e3;
+/**
+* 给一次目录查询包超时：挂起超过 CATALOG_TIMEOUT_MS → 按「没取到」处理（undefined），
+* 判不了 → 候选保留，派发不被拖住。宿主的 listProviders / listModels 不收 AbortSignal
+* （宿主契约 llm-streaming.md），目录查询本身无法原生取消，超时是唯一的「不再等」手段
+* （写法与 reasoning-effort.ts 的 lookupModelInfo 同款：过期 promise 只 resolve 不 reject，
+* 查询 promise 的错误也先被吃掉再判，不留没人接的 rejection；timer 带 unref，结算即清）。
+*/
+function withTimeout(query) {
+	let timer;
+	const expired = new Promise((resolve) => {
+		timer = setTimeout(() => resolve(void 0), CATALOG_TIMEOUT_MS);
+		if (typeof timer.unref === "function") timer.unref();
+	});
+	return Promise.race([query.then((value) => value, () => void 0), expired]).finally(() => {
+		if (timer !== void 0) clearTimeout(timer);
+	});
+}
 /**
 * 目录过滤：把宿主模型目录里**已经不存在**的候选剔掉（不作为起点、不进回退链）。
 *
-* 复用 model-switch.ts 完全相同的 modelListed 口径——`missing`（provider 在名单、model 不在）才算
-* 「不在目录里」被剔除；`present` 保留；`unreadable`（llm 缺席 / listProviders 抛错 / provider 不在
-* 名单 / listModels 抛错 / 返回值非数组）→ **判不了 → 保留**，绝不因目录查询失败把候选剔光。
+* 判定只有一份：逐候选走 model-catalog.ts 的 judgeListed（modelListed 取完数据也走它）——
+* `missing`（provider 在名单、model 不在）才算「不在目录里」被剔除；`present` 保留；
+* `unreadable`（llm 缺席 / listProviders 抛错或非数组 / provider 不在名单 / listModels 抛错
+* 或非数组 / 查询挂起超时）→ **判不了 → 保留**，绝不因目录查询失败把候选剔光。
 *
 * 全部候选都 `missing` 时也**不过滤**：用户明确「不要用这个模型」，但若因此一个候选都不剩、派发
 * 彻底不能进行，比「照常派一个已被移除的模型」更糟——照常派并在返回值里注明「全部候选不在目录里，
 * 仍按轮转派出」，把决定权交回调用方（与熔断的「不堵死任务」同一口径）。
 *
-* 性能：一次派发对每个候选查一次目录；listProviders 只查一次（拿一次名单，后续按 provider 复用），
-* 各 provider 的 listModels 各查一次，不重复 listProviders。目录是异步的，带超时与取消（signal），
-* 不会把派发拖住。
+* 性能：listProviders 一次派发只查一次；各 provider 的 listModels 也只查一次（按 provider 缓存；
+* provider 不在名单则不再查清单，与 modelListed 的取数短路同一判定 providerListed）。
+* 每次目录查询带 CATALOG_TIMEOUT_MS 超时（见 withTimeout），挂起按「没取到」处理；循环里每候选
+* 先看 signal.aborted，取消即停（已判完的保留，剩余原样保留）。
 */
 async function filterByCatalog(sequence, catalog, signal) {
 	if (sequence.length === 0) return {
@@ -619,47 +657,27 @@ async function filterByCatalog(sequence, catalog, signal) {
 		sequence: [...sequence],
 		skipped: []
 	};
-	let providers;
-	try {
-		const listed = await catalog.listProviders();
-		if (Array.isArray(listed)) providers = listed;
-	} catch {
-		providers = void 0;
-	}
-	const kept = [];
-	const skipped = [];
+	const providers = await withTimeout(Promise.resolve(catalog.listProviders())).then((listed) => Array.isArray(listed) ? listed : void 0);
 	const modelCache = /* @__PURE__ */ new Map();
 	const ensureModels = (provider) => {
 		const cached = modelCache.get(provider);
 		if (cached !== void 0) return cached;
-		const p = (async () => {
-			if (providers === void 0 || !providers.some((item) => item?.id === provider)) return "unreadable";
-			try {
-				const models = await catalog.listModels(provider);
-				if (!Array.isArray(models)) return "unreadable";
-				return models;
-			} catch {
-				return "unreadable";
-			}
-		})();
-		modelCache.set(provider, p);
-		return p;
+		const pending = providerListed(providers, provider) ? withTimeout(Promise.resolve(catalog.listModels(provider))).then((listed) => Array.isArray(listed) ? listed : void 0) : Promise.resolve(void 0);
+		modelCache.set(provider, pending);
+		return pending;
 	};
+	const kept = [];
+	const skipped = [];
 	for (const candidate of sequence) {
 		if (signal.aborted) return {
 			sequence: kept.length > 0 ? kept : [...sequence],
 			skipped
 		};
-		const models = await ensureModels(candidate.provider);
-		if (models === "unreadable") {
-			kept.push(candidate);
-			continue;
-		}
-		if (models.some((item) => item?.id === candidate.model)) kept.push(candidate);
-		else skipped.push({
+		if (judgeListed(providers, await ensureModels(candidate.provider), candidate.provider, candidate.model) === "missing") skipped.push({
 			provider: candidate.provider,
 			model: candidate.model
 		});
+		else kept.push(candidate);
 	}
 	if (skipped.length === 0) return {
 		sequence: [...sequence],
