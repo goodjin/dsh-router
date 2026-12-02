@@ -337,6 +337,30 @@ function buildDispatchTool(deps) {
 								description: "人可读的一句话说明"
 							}
 						}
+					},
+					catalog: {
+						type: "object",
+						additionalProperties: false,
+						description: "本次派发的目录过滤情况（没有候选被跳过时不出现）：被跳过的「不在模型目录里」的候选",
+						properties: {
+							skipped: {
+								type: "array",
+								description: "因不在宿主模型目录里被跳过的候选（不作为起点、不进回退链）",
+								items: {
+									type: "object",
+									additionalProperties: false,
+									properties: {
+										provider: { type: "string" },
+										model: { type: "string" }
+									},
+									required: ["provider", "model"]
+								}
+							},
+							note: {
+								type: "string",
+								description: "人可读的一句话说明"
+							}
+						}
 					}
 				},
 				required: ["childId"]
@@ -401,7 +425,8 @@ function buildDispatchTool(deps) {
 			}
 			const role = await deps.roles.read(roleName);
 			const breakerView = filterTripped(resolveDispatchSequence(role.models, deps.random), deps.breakers);
-			const sequence = breakerView.sequence;
+			const catalogView = await filterByCatalog(breakerView.sequence, deps.catalogLlm?.(), signal);
+			const sequence = catalogView.sequence;
 			let taskId;
 			let createdTask = false;
 			if (a.taskId !== void 0) {
@@ -478,6 +503,13 @@ function buildDispatchTool(deps) {
 				allTripped: breakerView.allTripped,
 				note: breakerView.allTripped ? "全部候选处于熔断中，仍按轮转派出" : `跳过了 ${breakerView.skipped.length} 个熔断中的候选`
 			} };
+			const catalogInfo = catalogView.skipped.length === 0 ? {} : { catalog: {
+				skipped: catalogView.skipped.map((row) => ({
+					provider: row.provider,
+					model: row.model
+				})),
+				note: `跳过了 ${catalogView.skipped.length} 个不在模型目录里的候选`
+			} };
 			try {
 				const saved = await deps.records.create(rootSessionId, {
 					kind: "assignment",
@@ -501,7 +533,8 @@ function buildDispatchTool(deps) {
 						path: saved.path
 					},
 					...sentModel,
-					...breakerInfo
+					...breakerInfo,
+					...catalogInfo
 				};
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
@@ -511,7 +544,8 @@ function buildDispatchTool(deps) {
 					createdTask,
 					recordError: `子会话已创建（${childId}），但分工记录登记失败：${message}——请用 router_record_create 补记并关联该子会话`,
 					...sentModel,
-					...breakerInfo
+					...breakerInfo,
+					...catalogInfo
 				};
 			}
 		}
@@ -559,6 +593,85 @@ function filterTripped(sequence, breakers) {
 		sequence: kept,
 		skipped,
 		allTripped: false
+	};
+}
+/**
+* 目录过滤：把宿主模型目录里**已经不存在**的候选剔掉（不作为起点、不进回退链）。
+*
+* 复用 model-switch.ts 完全相同的 modelListed 口径——`missing`（provider 在名单、model 不在）才算
+* 「不在目录里」被剔除；`present` 保留；`unreadable`（llm 缺席 / listProviders 抛错 / provider 不在
+* 名单 / listModels 抛错 / 返回值非数组）→ **判不了 → 保留**，绝不因目录查询失败把候选剔光。
+*
+* 全部候选都 `missing` 时也**不过滤**：用户明确「不要用这个模型」，但若因此一个候选都不剩、派发
+* 彻底不能进行，比「照常派一个已被移除的模型」更糟——照常派并在返回值里注明「全部候选不在目录里，
+* 仍按轮转派出」，把决定权交回调用方（与熔断的「不堵死任务」同一口径）。
+*
+* 性能：一次派发对每个候选查一次目录；listProviders 只查一次（拿一次名单，后续按 provider 复用），
+* 各 provider 的 listModels 各查一次，不重复 listProviders。目录是异步的，带超时与取消（signal），
+* 不会把派发拖住。
+*/
+async function filterByCatalog(sequence, catalog, signal) {
+	if (sequence.length === 0) return {
+		sequence: [],
+		skipped: []
+	};
+	if (catalog === void 0 || typeof catalog.listProviders !== "function" || typeof catalog.listModels !== "function") return {
+		sequence: [...sequence],
+		skipped: []
+	};
+	let providers;
+	try {
+		const listed = await catalog.listProviders();
+		if (Array.isArray(listed)) providers = listed;
+	} catch {
+		providers = void 0;
+	}
+	const kept = [];
+	const skipped = [];
+	const modelCache = /* @__PURE__ */ new Map();
+	const ensureModels = (provider) => {
+		const cached = modelCache.get(provider);
+		if (cached !== void 0) return cached;
+		const p = (async () => {
+			if (providers === void 0 || !providers.some((item) => item?.id === provider)) return "unreadable";
+			try {
+				const models = await catalog.listModels(provider);
+				if (!Array.isArray(models)) return "unreadable";
+				return models;
+			} catch {
+				return "unreadable";
+			}
+		})();
+		modelCache.set(provider, p);
+		return p;
+	};
+	for (const candidate of sequence) {
+		if (signal.aborted) return {
+			sequence: kept.length > 0 ? kept : [...sequence],
+			skipped
+		};
+		const models = await ensureModels(candidate.provider);
+		if (models === "unreadable") {
+			kept.push(candidate);
+			continue;
+		}
+		if (models.some((item) => item?.id === candidate.model)) kept.push(candidate);
+		else skipped.push({
+			provider: candidate.provider,
+			model: candidate.model
+		});
+	}
+	if (skipped.length === 0) return {
+		sequence: [...sequence],
+		skipped
+	};
+	if (kept.length === 0) return {
+		sequence: [...sequence],
+		skipped
+	};
+	return {
+		sequence: kept,
+		skipped
 	};
 }
 function agentId(agent) {
@@ -1077,7 +1190,8 @@ function buildCollaborationTools(deps) {
 			roleDuties: deps.roleDuties,
 			random: deps.random,
 			breakers: deps.modelBreakers,
-			llm: deps.llm
+			llm: deps.llm,
+			catalogLlm: deps.catalogLlm
 		}),
 		{
 			name: "router_record_create",
@@ -1443,6 +1557,7 @@ function apply(ctx) {
 		roleDuties: ctx.routerCollaboration.roleDuties,
 		modelBreakers: ctx.routerCollaboration.modelBreakers,
 		llm: ctx.routerCollaboration.getLlm,
+		catalogLlm: ctx.routerCollaboration.catalogLlm,
 		random: ctx.routerCollaboration.nextDispatchRandom
 	}).map((definition) => ctx.tools.register(definition));
 	return () => {

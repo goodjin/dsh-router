@@ -33,6 +33,7 @@ import {
 } from './collaboration/model-switch.ts'
 import type { BreakerTable } from './collaboration/circuit-breaker.ts'
 import type { ModelCatalogFace, ModelCatalogLookup } from './collaboration/reasoning-effort.ts'
+import type { ModelListedLlm } from './collaboration/model-catalog.ts'
 
 /** Loader 行与诊断里看到的插件名（裸包名，与 cordis.patch.yml 的行一致）。 */
 export const name = '@goodjin2/dsh-router'
@@ -92,6 +93,11 @@ export interface RouterCollaborationFace {
    * （按模型/通道默认），绝不硬传一档模型不认的强度。
    */
   getLlm?: ModelCatalogLookup
+  /**
+   * 宿主模型目录（可选，机会式注入 llm）：派发时把「不在目录里」的候选剔掉。
+   * 取用器形式——调用时取值，llm 晚注入也能取到；缺席/读不到就照常派（判不了就不判）。
+   */
+  catalogLlm?: () => ModelListedLlm | undefined
 }
 
 /** apply 收到的 ctx 最小面：provide 必需；root 用于全局服务发布；inject 机会式。 */
@@ -132,6 +138,7 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
     nextDispatchRandom,
     modelBreakers,
     getLlm: () => llmFace,
+    catalogLlm: () => llmFace,
   }
   // 服务必须发布到根作用域：预设内部插件（tools/context 行）经 isolate 符号解析服务，
   // 只有根级 provide 才能让所有子上下文（含预设 realm）看见。ctx.provide 只发布到

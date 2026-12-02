@@ -32,46 +32,7 @@ import {
   type ChildReasoningEffort,
   type ModelCatalogFace,
 } from './reasoning-effort.ts'
-import type { ModelListedLlm } from './reasoning-effort.ts'
-
-/** 目录查询的三种结果：present / missing / unreadable（见 modelListed）。 */
-export type ModelListed = 'missing' | 'present' | 'unreadable'
-
-/**
- * 判定某个模型是否仍在宿主模型目录里（唯一口径，派发与失败回退共用）。
- *
- * - `present`：provider 与 model 都能在目录里读到 → 确认在目录里。
- * - `missing`：provider 在名单里、但 model 不在该 provider 的模型清单里 → 用户已取消勾选/移除。
- * - `unreadable`：llm 缺席 / listProviders 抛错 / provider 不在名单 / listModels 抛错
- *   / 返回值非数组 → 判不了（不是「不在目录里」）。调用方据此「判不了就不判」，
- *   不误把候选剔光（目录查询失败时派发照常进行）。
- *
- * 与 resolveModelInfo 是两回事：后者查单模型的确切路由元数据（强度支持），
- * 这里查 provider/model 是否在目录清单（用户是否还在用这个模型）。
- */
-export async function modelListed(
-  llm: ModelListedLlm | undefined,
-  provider: string,
-  model: string,
-): Promise<ModelListed> {
-  if (llm === undefined || typeof llm.listProviders !== 'function' || typeof llm.listModels !== 'function') return 'unreadable'
-  let providers: ReadonlyArray<{ id?: string }>
-  try {
-    const listed = await llm.listProviders()
-    if (!Array.isArray(listed)) return 'unreadable'
-    providers = listed
-  } catch {
-    return 'unreadable'
-  }
-  if (!providers.some((item) => item?.id === provider)) return 'unreadable'
-  try {
-    const models = await llm.listModels(provider)
-    if (!Array.isArray(models)) return 'unreadable'
-    return models.some((item) => item?.id === model) ? 'present' : 'missing'
-  } catch {
-    return 'unreadable'
-  }
-}
+import { modelListed } from './model-catalog.ts'
 
 export interface ChildModelFailure {
   provider: string
@@ -216,30 +177,6 @@ function formatSequence(sequence: readonly RoleModelCandidate[]): string {
 function formatFailure(failure: ChildModelFailure): string {
   const status = failure.status !== undefined ? ` status=${failure.status}` : ''
   return `- ${failure.provider}/${failure.model}：code=${failure.code}${status} message=${failure.message}`
-}
-
-async function modelListed(
-  llm: ModelSwitchLlm | undefined,
-  provider: string,
-  model: string,
-): Promise<'missing' | 'present' | 'unreadable'> {
-  if (llm === undefined || typeof llm.listProviders !== 'function' || typeof llm.listModels !== 'function') return 'unreadable'
-  let providers: ReadonlyArray<{ id?: string }>
-  try {
-    const listed = await llm.listProviders()
-    if (!Array.isArray(listed)) return 'unreadable'
-    providers = listed
-  } catch {
-    return 'unreadable'
-  }
-  if (!providers.some((item) => item?.id === provider)) return 'unreadable'
-  try {
-    const models = await llm.listModels(provider)
-    if (!Array.isArray(models)) return 'unreadable'
-    return models.some((item) => item?.id === model) ? 'present' : 'missing'
-  } catch {
-    return 'unreadable'
-  }
 }
 
 /**

@@ -842,3 +842,237 @@ describe('推理强度按候选能力给（不强传一档模型不认的强度�
     expect(agentOptions).toEqual({ provider: 'p', model: 'm' })
   })
 })
+
+
+// catalog listing face (listProviders + listModels), separate from resolveModelInfo.
+type CatalogFace = { listProviders(): Promise<Array<{ id: string }>>; listModels(provider: string): Promise<Array<{ id: string }>> }
+function catalog(opts?: Record<string, unknown>): CatalogFace {
+  const o = opts || {}
+  const providerSet = new Set<string>(Array.isArray(o.providers) ? (o.providers as string[]) : ['p1', 'p2'])
+  const modelsOf = (typeof o.models === 'function' ? (o.models as (p: string) => string[]) : ((p: string) => (p === 'p1' ? ['m1'] : ['m2'])))
+  return {
+    async listProviders() {
+      if (o.throwProviders) throw new Error('providers down')
+      if (o.emptyArray) return {} as never
+      return [...providerSet].map((id) => ({ id }))
+    },
+    async listModels(provider: string) {
+      if (o.throwModels) throw new Error('models down')
+      if (o.emptyArray) return {} as never
+      return modelsOf(provider).map((id) => ({ id }))
+    },
+  }
+}
+
+describe('dispatch catalog filter', () => {
+  it('missing candidate is skipped: not the start, not in the fallback chain, return value carries catalog.skipped', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({
+      name: '执行者',
+      description: '职责',
+      // random 0 → first item is p1/m1, which is gone from the catalog; should switch to p2/m2.
+      models: [{ provider: 'p1', model: 'm1' }, { provider: 'p2', model: 'm2' }],
+    })
+    const taskId = await makeTask(records)
+    const runs = new Map<string, { sequence: Array<{ provider: string; model: string }> }>()
+    let agentOptions: AgentOptions | undefined
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      childModelRuns: runs as never,
+      random: () => 0,
+      catalogLlm: () => catalog({ providers: ['p1', 'p2'], models: (p: string) => (p === 'p1' ? [] : ['m2']) }),
+      subagents: {
+        async startActivation(input) {
+          agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
+          return { childId: 'child-cat' }
+        },
+      },
+    })
+    const result = (await run(tool, { ...BASE_ARGS, taskId })) as { model?: { provider: string; model: string }; catalog?: { skipped: Array<{ provider: string; model: string }> } }
+    expect(agentOptions).toEqual({ provider: 'p2', model: 'm2' })
+    expect(result.model).toEqual({ provider: 'p2', model: 'm2' })
+    expect(runs.get('child-cat')?.sequence).toEqual([{ provider: 'p2', model: 'm2' }])
+    expect(result.catalog?.skipped).toEqual([{ provider: 'p1', model: 'm1' }])
+  })
+
+  it('provider present but model id absent → treated as missing and skipped', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({
+      name: '执行者',
+      description: '职责',
+      models: [{ provider: 'p1', model: 'gone' }, { provider: 'p1', model: 'here' }],
+    })
+    const taskId = await makeTask(records)
+    let agentOptions: AgentOptions | undefined
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      random: () => 0,
+      catalogLlm: () => catalog({ providers: ['p1'], models: () => ['here'] }),
+      subagents: {
+        async startActivation(input) {
+          agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
+          return { childId: 'child-m' }
+        },
+      },
+    })
+    const result = (await run(tool, { ...BASE_ARGS, taskId })) as { model?: { provider: string; model: string }; catalog?: { skipped: Array<{ provider: string; model: string }> } }
+    expect(agentOptions).toEqual({ provider: 'p1', model: 'here' })
+    expect(result.catalog?.skipped).toEqual([{ provider: 'p1', model: 'gone' }])
+  })
+
+  it('catalog unreadable (listProviders throws) → cannot judge, candidates not wrongly dropped, dispatch proceeds', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({
+      name: '执行者',
+      description: '职责',
+      models: [{ provider: 'p1', model: 'm1' }, { provider: 'p2', model: 'm2' }],
+    })
+    const taskId = await makeTask(records)
+    const runs = new Map<string, { sequence: Array<{ provider: string; model: string }> }>()
+    let agentOptions: AgentOptions | undefined
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      childModelRuns: runs as never,
+      random: () => 0,
+      catalogLlm: () => catalog({ throwProviders: true }),
+      subagents: {
+        async startActivation(input) {
+          agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
+          return { childId: 'child-unreadable' }
+        },
+      },
+    })
+    const result = (await run(tool, { ...BASE_ARGS, taskId })) as { model?: { provider: string; model: string }; catalog?: unknown }
+    expect(agentOptions).toEqual({ provider: 'p1', model: 'm1' })
+    expect(result.model).toEqual({ provider: 'p1', model: 'm1' })
+    expect(runs.get('child-unreadable')?.sequence).toEqual([
+      { provider: 'p1', model: 'm1' },
+      { provider: 'p2', model: 'm2' },
+    ])
+    expect(result).not.toHaveProperty('catalog')
+  })
+
+  it('catalog unreadable (listModels throws) → likewise not wrongly dropped', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({
+      name: '执行者',
+      description: '职责',
+      models: [{ provider: 'p1', model: 'm1' }],
+    })
+    const taskId = await makeTask(records)
+    let agentOptions: AgentOptions | undefined
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      random: () => 0,
+      catalogLlm: () => catalog({ providers: ['p1'], throwModels: true }),
+      subagents: {
+        async startActivation(input) {
+          agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
+          return { childId: 'child-throwmodels' }
+        },
+      },
+    })
+    const result = (await run(tool, { ...BASE_ARGS, taskId })) as { model?: { provider: string; model: string } }
+    expect(agentOptions).toEqual({ provider: 'p1', model: 'm1' })
+    expect(result.model).toEqual({ provider: 'p1', model: 'm1' })
+  })
+
+  it('catalogLlm absent (host did not inject) → not dropped, dispatch proceeds, no catalog field in return', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({
+      name: '执行者',
+      description: '职责',
+      models: [{ provider: 'p1', model: 'm1' }],
+    })
+    const taskId = await makeTask(records)
+    let agentOptions: AgentOptions | undefined
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      random: () => 0,
+      subagents: {
+        async startActivation(input) {
+          agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
+          return { childId: 'child-nocatalog' }
+        },
+      },
+    })
+    const result = (await run(tool, { ...BASE_ARGS, taskId })) as { model?: { provider: string; model: string }; catalog?: unknown }
+    expect(agentOptions).toEqual({ provider: 'p1', model: 'm1' })
+    expect(result).not.toHaveProperty('catalog')
+  })
+
+  it('all candidates missing from catalog → no filtering (do not block the task), still dispatched by rotation, return carries catalog.skipped', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({
+      name: '执行者',
+      description: '职责',
+      models: [{ provider: 'p1', model: 'm1' }, { provider: 'p2', model: 'm2' }],
+    })
+    const taskId = await makeTask(records)
+    const runs = new Map<string, { sequence: Array<{ provider: string; model: string }> }>()
+    let agentOptions: AgentOptions | undefined
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      childModelRuns: runs as never,
+      random: () => 0,
+      catalogLlm: () => catalog({ providers: ['p1', 'p2'], models: () => [] }),
+      subagents: {
+        async startActivation(input) {
+          agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
+          return { childId: 'child-allmissing' }
+        },
+      },
+    })
+    const result = (await run(tool, { ...BASE_ARGS, taskId })) as { model?: { provider: string; model: string }; catalog?: { skipped: Array<{ provider: string; model: string }> } }
+    expect(agentOptions).toEqual({ provider: 'p1', model: 'm1' })
+    expect(result.model).toEqual({ provider: 'p1', model: 'm1' })
+    expect(result.catalog?.skipped).toEqual([
+      { provider: 'p1', model: 'm1' },
+      { provider: 'p2', model: 'm2' },
+    ])
+  })
+
+  it('breaker and catalog stack: first drop tripped ones, then drop missing-from-catalog ones', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({
+      name: '执行者',
+      description: '职责',
+      // random 0 → p1/m1 starts but is tripped; p2/m2 also removed from catalog → only p3/m3 remains.
+      models: [
+        { provider: 'p1', model: 'm1' },
+        { provider: 'p2', model: 'm2' },
+        { provider: 'p3', model: 'm3' },
+      ],
+    })
+    const taskId = await makeTask(records)
+    const breakers: BreakerTable = new Map()
+    tripBreaker(breakers, 'p1', 'm1', { code: 'AUTH' })
+    const runs = new Map<string, { sequence: Array<{ provider: string; model: string }> }>()
+    let agentOptions: AgentOptions | undefined
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      childModelRuns: runs as never,
+      breakers,
+      random: () => 0,
+      catalogLlm: () => catalog({ providers: ['p1', 'p2', 'p3'], models: (p: string) => (p === 'p3' ? ['m3'] : []) }),
+      subagents: {
+        async startActivation(input) {
+          agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
+          return { childId: 'child-both' }
+        },
+      },
+    })
+    const result = (await run(tool, { ...BASE_ARGS, taskId })) as { model?: { provider: string; model: string }; breaker?: unknown; catalog?: unknown }
+    expect(agentOptions).toEqual({ provider: 'p3', model: 'm3' })
+    expect(result.model).toEqual({ provider: 'p3', model: 'm3' })
+    expect((result.breaker as { skipped: unknown[] })?.skipped).toEqual([{ provider: 'p1', model: 'm1' }])
+    expect((result.catalog as { skipped: unknown[] })?.skipped).toEqual([{ provider: 'p2', model: 'm2' }])
+  })
+})

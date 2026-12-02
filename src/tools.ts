@@ -14,6 +14,7 @@ import { buildCollaborationTools, type ToolDefinition } from './collaboration/to
 import type { ChildModelRun } from './collaboration/model-switch.ts'
 import type { BreakerTable } from './collaboration/circuit-breaker.ts'
 import type { ModelCatalogLookup } from './collaboration/reasoning-effort.ts'
+import type { ModelListedLlm } from './collaboration/model-catalog.ts'
 
 /** 本入口的插件名（诊断显示用；装载行的 name 是带子路径说明符）。 */
 export const name = 'router-tools'
@@ -49,6 +50,11 @@ interface ToolsContext {
      * 取用器形式——调用时取值，llm 晚注入也能取到；缺席/读不到就不传强度。
      */
     getLlm?: ModelCatalogLookup
+    /**
+     * 宿主模型目录清单查询面（可选）：派发时把「不在目录里」的候选剔掉；
+     * 缺席/读不到就照常派（判不了就不判）。
+     */
+    catalogLlm?: () => ModelListedLlm | undefined
   }
   subagents?: Parameters<typeof buildCollaborationTools>[0]['subagents']
 }
@@ -69,6 +75,7 @@ export function apply(ctx: ToolsContext): () => void {
     roleDuties: ctx.routerCollaboration.roleDuties,
     modelBreakers: ctx.routerCollaboration.modelBreakers,
     llm: ctx.routerCollaboration.getLlm,
+    catalogLlm: ctx.routerCollaboration.catalogLlm,
     // 派发起点随机源：混入实例级单调计数 + 时间戳 + Math.random，让连续多次派发落到
     // 不同起点（默认 Math.random 只是兜底；测试注入自己的 random 钉死起点）。
     random: ctx.routerCollaboration.nextDispatchRandom,
