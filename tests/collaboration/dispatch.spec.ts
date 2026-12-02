@@ -1075,4 +1075,155 @@ describe('dispatch catalog filter', () => {
     expect((result.breaker as { skipped: unknown[] })?.skipped).toEqual([{ provider: 'p1', model: 'm1' }])
     expect((result.catalog as { skipped: unknown[] })?.skipped).toEqual([{ provider: 'p2', model: 'm2' }])
   })
+
+  it('listProviders is queried once per dispatch; same-provider candidates share one listModels call', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({
+      name: '执行者',
+      description: '职责',
+      // p1 两个候选（同 provider 只查一次清单），p2 一个；全部在目录里 → 无剔除。
+      models: [{ provider: 'p1', model: 'm1' }, { provider: 'p1', model: 'm1b' }, { provider: 'p2', model: 'm2' }],
+    })
+    const taskId = await makeTask(records)
+    let providerQueries = 0
+    const modelQueries = new Map<string, number>()
+    const countingCatalog = {
+      async listProviders() {
+        providerQueries += 1
+        return [{ id: 'p1' }, { id: 'p2' }]
+      },
+      async listModels(provider: string) {
+        modelQueries.set(provider, (modelQueries.get(provider) ?? 0) + 1)
+        return provider === 'p1' ? [{ id: 'm1' }, { id: 'm1b' }] : [{ id: 'm2' }]
+      },
+    }
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      random: () => 0,
+      catalogLlm: () => countingCatalog,
+      subagents: {
+        async startActivation() {
+          return { childId: 'child-count' }
+        },
+      },
+    })
+    await run(tool, { ...BASE_ARGS, taskId })
+    expect(providerQueries).toBe(1)
+    expect(modelQueries.get('p1')).toBe(1)
+    expect(modelQueries.get('p2')).toBe(1)
+    expect(modelQueries.size).toBe(2)
+  })
+
+  it('provider not in the provider list → its listModels is never queried, candidate kept (same short-circuit as modelListed)', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({
+      name: '执行者',
+      description: '职责',
+      // p9 不在 provider 名单里 → 判不了 → 保留；它的清单不该被查。
+      models: [{ provider: 'p1', model: 'm1' }, { provider: 'p9', model: 'm9' }],
+    })
+    const taskId = await makeTask(records)
+    const runs = new Map<string, { sequence: Array<{ provider: string; model: string }> }>()
+    const modelProviders: string[] = []
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      childModelRuns: runs as never,
+      random: () => 0,
+      catalogLlm: () => ({
+        async listProviders() {
+          return [{ id: 'p1' }]
+        },
+        async listModels(provider: string) {
+          modelProviders.push(provider)
+          return [{ id: 'm1' }]
+        },
+      }),
+      subagents: {
+        async startActivation() {
+          return { childId: 'child-short' }
+        },
+      },
+    })
+    const result = (await run(tool, { ...BASE_ARGS, taskId })) as { catalog?: unknown }
+    expect(modelProviders).toEqual(['p1'])
+    // p9 判不了 → 保留（不误剔），派发照常，无 skipped。
+    expect(runs.get('child-short')?.sequence).toEqual([{ provider: 'p1', model: 'm1' }, { provider: 'p9', model: 'm9' }])
+    expect(result).not.toHaveProperty('catalog')
+  })
+
+  // 这两条用**真定时器**：派发链路里有真实 I/O（记录落盘），假时钟推进不会带动它们，
+  // 假定时器下这两条会挂到用例超时。真实等一次 CATALOG_TIMEOUT_MS（2s）即可，故给 10s 余量。
+  it('listModels hangs → catalog timeout treats it as unreadable, candidate kept, dispatch not stalled', async () => {
+      const { records, roles } = await makeDeps()
+      await roles.save({
+        name: '执行者',
+        description: '职责',
+        // p1 的清单永不结算（宿主目录挂起且 signal 不 abort）→ 超时判不了 → 保留，仍是起点。
+        models: [{ provider: 'p1', model: 'm1' }, { provider: 'p2', model: 'm2' }],
+      })
+      const taskId = await makeTask(records)
+      let agentOptions: AgentOptions | undefined
+      const tool = buildDispatchTool({
+        records,
+        roles,
+        random: () => 0,
+        catalogLlm: () => ({
+          async listProviders() {
+            return [{ id: 'p1' }, { id: 'p2' }]
+          },
+          listModels(provider: string): Promise<Array<{ id: string }>> {
+            if (provider === 'p1') return new Promise<never>(() => {})
+            return Promise.resolve([{ id: 'm2' }])
+          },
+        }),
+        subagents: {
+          async startActivation(input) {
+            agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
+            return { childId: 'child-hang' }
+          },
+        },
+      })
+      const pending = run(tool, { ...BASE_ARGS, taskId })
+      await new Promise((r) => setTimeout(r, 2100)) // 等真实超时到期
+      const result = (await pending) as { catalog?: unknown }
+      expect(agentOptions).toEqual({ provider: 'p1', model: 'm1' })
+      expect(result).not.toHaveProperty('catalog')
+  }, 10000)
+
+  it('listProviders hangs → catalog timeout likewise keeps every candidate, dispatch not stalled', async () => {
+      const { records, roles } = await makeDeps()
+      await roles.save({
+        name: '执行者',
+        description: '职责',
+        models: [{ provider: 'p1', model: 'm1' }],
+      })
+      const taskId = await makeTask(records)
+      let agentOptions: AgentOptions | undefined
+      const tool = buildDispatchTool({
+        records,
+        roles,
+        random: () => 0,
+        catalogLlm: () => ({
+          listProviders(): Promise<Array<{ id: string }>> {
+            return new Promise<never>(() => {}) // 名单查询挂起
+          },
+          async listModels() {
+            return [{ id: 'm1' }]
+          },
+        }),
+        subagents: {
+          async startActivation(input) {
+            agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
+            return { childId: 'child-phang' }
+          },
+        },
+      })
+      const pending = run(tool, { ...BASE_ARGS, taskId })
+      await new Promise((r) => setTimeout(r, 2100)) // 等真实超时到期
+      const result = (await pending) as { catalog?: unknown }
+      expect(agentOptions).toEqual({ provider: 'p1', model: 'm1' })
+      expect(result).not.toHaveProperty('catalog')
+  }, 10000)
 })

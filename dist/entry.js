@@ -2909,27 +2909,48 @@ async function childReasoningEffortOption(llm, candidate, signal) {
 
 //#endregion
 //#region src/collaboration/model-catalog.ts
+/** provider 是否在目录名单里（判定的第一步；带缓存的取数方也用它决定要不要继续查该 provider 的清单）。 */
+function providerListed(providers, provider) {
+	return providers !== void 0 && providers.some((item) => item?.id === provider);
+}
+/**
+* 判定核心（唯一口径）：拿**预取到的** providers / models 判 present / missing / unreadable。
+* modelListed 取完数据走它；dispatch.ts 的 filterByCatalog 带缓存逐候选调它——两处共用同一份
+* 判定，不各写一份。undefined = 那份数据没取到（抛错 / 非数组 / 挂起超时）→ 判不了 → unreadable。
+*/
+function judgeListed(providers, models, provider, model) {
+	if (!providerListed(providers, provider)) return "unreadable";
+	if (models === void 0) return "unreadable";
+	return models.some((item) => item?.id === model) ? "present" : "missing";
+}
+/** 取 provider 名单：抛错 / 非数组 → undefined（判不了）。 */
+async function fetchProviders(llm) {
+	try {
+		const listed = await llm.listProviders();
+		return Array.isArray(listed) ? listed : void 0;
+	} catch {
+		return;
+	}
+}
+/** 取某 provider 的模型清单：抛错 / 非数组 → undefined（判不了）。 */
+async function fetchModels(llm, provider) {
+	try {
+		const listed = await llm.listModels(provider);
+		return Array.isArray(listed) ? listed : void 0;
+	} catch {
+		return;
+	}
+}
 /**
 * 判定某个模型是否仍在宿主模型目录里。唯一口径，派发与失败回退共用。
+* 一次判一个、无缓存的调用方走这里；带缓存的调用方（dispatch.ts 的 filterByCatalog）
+* 预取 providers / models 后逐候选走 judgeListed——判定仍是这一份。
 */
 async function modelListed(llm, provider, model) {
 	if (llm === void 0 || typeof llm.listProviders !== "function" || typeof llm.listModels !== "function") return "unreadable";
-	let providers;
-	try {
-		const listed = await llm.listProviders();
-		if (!Array.isArray(listed)) return "unreadable";
-		providers = listed;
-	} catch {
-		return "unreadable";
-	}
-	if (!providers.some((item) => item?.id === provider)) return "unreadable";
-	try {
-		const models = await llm.listModels(provider);
-		if (!Array.isArray(models)) return "unreadable";
-		return models.some((item) => item?.id === model) ? "present" : "missing";
-	} catch {
-		return "unreadable";
-	}
+	const providers = await fetchProviders(llm);
+	if (!providerListed(providers, provider)) return "unreadable";
+	return judgeListed(providers, await fetchModels(llm, provider), provider, model);
 }
 
 //#endregion
