@@ -31,6 +31,7 @@ import { CollaborationError, type RecordStore, type RoleModelCandidate, type Rol
 import type { ToolDefinition } from './tools.ts'
 import type { ChildModelRun } from './model-switch.ts'
 import { childReasoningEffortOption, type ChildReasoningEffort, type ModelCatalogLookup } from './reasoning-effort.ts'
+import { modelListed, type ModelListedLlm } from './model-catalog.ts'
 import { resolveDispatchSequence } from './role-models.ts'
 import { isTripped, type BreakerTable } from './circuit-breaker.ts'
 
@@ -77,6 +78,12 @@ export interface DispatchDeps {
    * 缺席/读不到 → 不传 reasoningEffort（按模型/通道默认），绝不硬传一档它不认的强度。
    */
   llm?: ModelCatalogLookup
+  /**
+   * 宿主模型目录的清单查询面（可选，与 llm 同为 EntryLlmFace）：派发时把「目录里已经不存在」
+   * 的候选剔掉（不作为起点、不进回退链）。缺席（宿主没注入）/ 目录读不到 → 判不了 → 照常派，
+   * 不误剔候选。复用与 model-switch.ts 完全相同的 modelListed 口径，不另写判定逻辑。
+   */
+  catalogLlm?: () => ModelListedLlm | undefined
 }
 
 /** 派发侧用到的职责服务面（窄接口：预热 + 绑定）。 */
@@ -205,6 +212,24 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
               note: { type: 'string', description: '人可读的一句话说明' },
             },
           },
+          catalog: {
+            type: 'object',
+            additionalProperties: false,
+            description: '本次派发的目录过滤情况（没有候选被跳过时不出现）：被跳过的「不在模型目录里」的候选',
+            properties: {
+              skipped: {
+                type: 'array',
+                description: '因不在宿主模型目录里被跳过的候选（不作为起点、不进回退链）',
+                items: {
+                  type: 'object',
+                  additionalProperties: false,
+                  properties: { provider: { type: 'string' }, model: { type: 'string' } },
+                  required: ['provider', 'model'],
+                },
+              },
+              note: { type: 'string', description: '人可读的一句话说明' },
+            },
+          },
         },
         required: ['childId'],
       },
@@ -285,10 +310,15 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       // 先读角色（无副作用）：角色不存在就什么都不写，不会留下自动建的孤儿任务。
       const role = await deps.roles.read(roleName)
       // 候选序列：去重（先出现者保留）后按随机起点旋转。起点随机，往后走自然形成环绕。
+      const rotated = resolveDispatchSequence(role.models, deps.random)
       // 熔断：仍在熔断期的候选跳过（不作为本次起点，也不进本次回退链）；
       // 全都在熔断期则不过滤——熔断只是优化，不能把任务堵死。
-      const breakerView = filterTripped(resolveDispatchSequence(role.models, deps.random), deps.breakers)
-      const sequence = breakerView.sequence
+      const breakerView = filterTripped(rotated, deps.breakers)
+      // 目录过滤：宿主模型目录里已经不存在的候选跳过（不作为起点，也不进回退链）；
+      // 目录读不到（llm 缺席/抛错）则判不了、按原候选照常派。详见 filterByCatalog。
+      // 熔断 → 目录，两级都是「剔掉不合适的候选」，口径一致、互不重复。
+      const catalogView = await filterByCatalog(breakerView.sequence, deps.catalogLlm?.(), signal)
+      const sequence = catalogView.sequence
       // 解析归属任务：给了 taskId 用它；省略则自动新建（taskTitle 必填，parentTaskId 可选）。
       let taskId: string
       let createdTask = false
@@ -368,6 +398,14 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
             : `跳过了 ${breakerView.skipped.length} 个熔断中的候选`,
         },
       }
+      // 目录过滤情况随返回值带出去：跳过了哪些「不在目录里」的候选、是不是全部都不在目录里
+      // （全部不在目录里也照常派，别让人以为没派）。没剔任何候选时不出现。
+      const catalogInfo = catalogView.skipped.length === 0 ? {} : {
+        catalog: {
+          skipped: catalogView.skipped.map((row) => ({ provider: row.provider, model: row.model })),
+          note: `跳过了 ${catalogView.skipped.length} 个不在模型目录里的候选`,
+        },
+      }
       // 登记分工记录；失败不丢 childId（返回 recordError，让模型补记）。
       try {
         const saved = await deps.records.create(rootSessionId, {
@@ -379,7 +417,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           sessions: [{ sessionId: childId, label: role.name }],
         })
         await afterWrite()
-        return { childId, taskId, createdTask, record: { taskId: saved.record.taskId, recordId: saved.record.id, path: saved.path }, ...sentModel, ...breakerInfo }
+        return { childId, taskId, createdTask, record: { taskId: saved.record.taskId, recordId: saved.record.id, path: saved.path }, ...sentModel, ...breakerInfo, ...catalogInfo }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         return {
@@ -389,6 +427,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           recordError: `子会话已创建（${childId}），但分工记录登记失败：${message}——请用 router_record_create 补记并关联该子会话`,
           ...sentModel,
           ...breakerInfo,
+          ...catalogInfo,
         }
       }
     },
@@ -432,6 +471,85 @@ function filterTripped(
   if (skipped.length === 0) return { sequence, skipped, allTripped: false }
   if (kept.length === 0) return { sequence, skipped, allTripped: true }
   return { sequence: kept, skipped, allTripped: false }
+}
+
+/** 目录过滤的结果：本次实际用的序列 + 因「不在目录里」被跳过的候选。 */
+interface CatalogFilter {
+  sequence: RoleModelCandidate[]
+  skipped: RoleModelCandidate[]
+}
+
+/**
+ * 目录过滤：把宿主模型目录里**已经不存在**的候选剔掉（不作为起点、不进回退链）。
+ *
+ * 复用 model-switch.ts 完全相同的 modelListed 口径——`missing`（provider 在名单、model 不在）才算
+ * 「不在目录里」被剔除；`present` 保留；`unreadable`（llm 缺席 / listProviders 抛错 / provider 不在
+ * 名单 / listModels 抛错 / 返回值非数组）→ **判不了 → 保留**，绝不因目录查询失败把候选剔光。
+ *
+ * 全部候选都 `missing` 时也**不过滤**：用户明确「不要用这个模型」，但若因此一个候选都不剩、派发
+ * 彻底不能进行，比「照常派一个已被移除的模型」更糟——照常派并在返回值里注明「全部候选不在目录里，
+ * 仍按轮转派出」，把决定权交回调用方（与熔断的「不堵死任务」同一口径）。
+ *
+ * 性能：一次派发对每个候选查一次目录；listProviders 只查一次（拿一次名单，后续按 provider 复用），
+ * 各 provider 的 listModels 各查一次，不重复 listProviders。目录是异步的，带超时与取消（signal），
+ * 不会把派发拖住。
+ */
+async function filterByCatalog(
+  sequence: readonly RoleModelCandidate[],
+  catalog: ModelListedLlm | undefined,
+  signal: AbortSignal,
+): Promise<CatalogFilter> {
+  if (sequence.length === 0) return { sequence: [], skipped: [] }
+  // catalog 缺席（宿主没注入）→ 判不了 → 整条保留，不查目录。
+  if (catalog === undefined || typeof catalog.listProviders !== 'function' || typeof catalog.listModels !== 'function') {
+    return { sequence: [...sequence], skipped: [] }
+  }
+  // listProviders 只查一次：拿一次 provider 名单，后续按 provider 复用。
+  let providers: ReadonlyArray<{ id?: string }> | undefined
+  try {
+    const listed = await catalog.listProviders()
+    if (Array.isArray(listed)) providers = listed
+  } catch {
+    providers = undefined
+  }
+  const kept: RoleModelCandidate[] = []
+  const skipped: RoleModelCandidate[] = []
+  // 按 provider 缓存 listModels 结果：同 provider 的多个候选只查一次清单。
+  const modelCache = new Map<string, Promise<ReadonlyArray<{ id?: string }> | 'unreadable'>>()
+  const ensureModels = (provider: string): Promise<ReadonlyArray<{ id?: string }> | 'unreadable'> => {
+    const cached = modelCache.get(provider)
+    if (cached !== undefined) return cached
+    const p = (async (): Promise<ReadonlyArray<{ id?: string }> | 'unreadable'> => {
+      if (providers === undefined || !providers.some((item) => item?.id === provider)) return 'unreadable'
+      try {
+        const models = await catalog.listModels(provider)
+        if (!Array.isArray(models)) return 'unreadable'
+        return models
+      } catch {
+        return 'unreadable'
+      }
+    })()
+    modelCache.set(provider, p)
+    return p
+  }
+  for (const candidate of sequence) {
+    if (signal.aborted) return { sequence: kept.length > 0 ? kept : [...sequence], skipped }
+    const models = await ensureModels(candidate.provider)
+    // unreadable（provider 不在名单 / listModels 抛错 / 非数组）→ 判不了 → 保留。
+    if (models === 'unreadable') {
+      kept.push(candidate)
+      continue
+    }
+    // provider 在名单：比对 model id 是否在其中。
+    if (models.some((item) => item?.id === candidate.model)) {
+      kept.push(candidate)
+    } else {
+      skipped.push({ provider: candidate.provider, model: candidate.model })
+    }
+  }
+  if (skipped.length === 0) return { sequence: [...sequence], skipped }
+  if (kept.length === 0) return { sequence: [...sequence], skipped }
+  return { sequence: kept, skipped }
 }
 
 function agentId(agent: unknown): string {

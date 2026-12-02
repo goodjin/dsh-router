@@ -32,6 +32,7 @@ import {
   type ChildReasoningEffort,
   type ModelCatalogFace,
 } from './reasoning-effort.ts'
+import { modelListed } from './model-catalog.ts'
 
 export interface ChildModelFailure {
   provider: string
@@ -176,30 +177,6 @@ function formatSequence(sequence: readonly RoleModelCandidate[]): string {
 function formatFailure(failure: ChildModelFailure): string {
   const status = failure.status !== undefined ? ` status=${failure.status}` : ''
   return `- ${failure.provider}/${failure.model}：code=${failure.code}${status} message=${failure.message}`
-}
-
-async function modelListed(
-  llm: ModelSwitchLlm | undefined,
-  provider: string,
-  model: string,
-): Promise<'missing' | 'present' | 'unreadable'> {
-  if (llm === undefined || typeof llm.listProviders !== 'function' || typeof llm.listModels !== 'function') return 'unreadable'
-  let providers: ReadonlyArray<{ id?: string }>
-  try {
-    const listed = await llm.listProviders()
-    if (!Array.isArray(listed)) return 'unreadable'
-    providers = listed
-  } catch {
-    return 'unreadable'
-  }
-  if (!providers.some((item) => item?.id === provider)) return 'unreadable'
-  try {
-    const models = await llm.listModels(provider)
-    if (!Array.isArray(models)) return 'unreadable'
-    return models.some((item) => item?.id === model) ? 'present' : 'missing'
-  } catch {
-    return 'unreadable'
-  }
 }
 
 /**

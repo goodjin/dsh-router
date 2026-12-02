@@ -2908,6 +2908,31 @@ async function childReasoningEffortOption(llm, candidate, signal) {
 }
 
 //#endregion
+//#region src/collaboration/model-catalog.ts
+/**
+* 判定某个模型是否仍在宿主模型目录里。唯一口径，派发与失败回退共用。
+*/
+async function modelListed(llm, provider, model) {
+	if (llm === void 0 || typeof llm.listProviders !== "function" || typeof llm.listModels !== "function") return "unreadable";
+	let providers;
+	try {
+		const listed = await llm.listProviders();
+		if (!Array.isArray(listed)) return "unreadable";
+		providers = listed;
+	} catch {
+		return "unreadable";
+	}
+	if (!providers.some((item) => item?.id === provider)) return "unreadable";
+	try {
+		const models = await llm.listModels(provider);
+		if (!Array.isArray(models)) return "unreadable";
+		return models.some((item) => item?.id === model) ? "present" : "missing";
+	} catch {
+		return "unreadable";
+	}
+}
+
+//#endregion
 //#region src/collaboration/model-switch.ts
 function warn(error) {
 	console.warn("[dsh-router] model switch failed:", error instanceof Error ? error.message : String(error));
@@ -2956,25 +2981,6 @@ function formatSequence(sequence) {
 function formatFailure(failure) {
 	const status = failure.status !== void 0 ? ` status=${failure.status}` : "";
 	return `- ${failure.provider}/${failure.model}：code=${failure.code}${status} message=${failure.message}`;
-}
-async function modelListed(llm, provider, model) {
-	if (llm === void 0 || typeof llm.listProviders !== "function" || typeof llm.listModels !== "function") return "unreadable";
-	let providers;
-	try {
-		const listed = await llm.listProviders();
-		if (!Array.isArray(listed)) return "unreadable";
-		providers = listed;
-	} catch {
-		return "unreadable";
-	}
-	if (!providers.some((item) => item?.id === provider)) return "unreadable";
-	try {
-		const models = await llm.listModels(provider);
-		if (!Array.isArray(models)) return "unreadable";
-		return models.some((item) => item?.id === model) ? "present" : "missing";
-	} catch {
-		return "unreadable";
-	}
 }
 /**
 * 进入切换链路后「等 agents 面就绪 / 等子会话空闲」的上限与重试间隔。
@@ -3477,7 +3483,8 @@ function apply(ctx, rawConfig) {
 		childModelRuns,
 		nextDispatchRandom,
 		modelBreakers,
-		getLlm: () => llmFace
+		getLlm: () => llmFace,
+		catalogLlm: () => llmFace
 	};
 	const released = (!!ctx.root?.provide ? ctx.root.provide.bind(ctx.root) : ctx.provide.bind(ctx))("routerCollaboration", face);
 	const disposeService = typeof released === "function" ? released : () => {};
