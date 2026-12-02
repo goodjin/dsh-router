@@ -9,7 +9,8 @@
  *  - 归属靠分工记录反查（sessions[].label），盘上绑定让跨重启（换进程）仍能反查。
  */
 
-import { mkdtemp, rm } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
@@ -216,5 +217,52 @@ describe('会话种类 kind（判据＝盘上的会话绑定文件）', () => {
     expect(cold.get(childId)).toBeUndefined()
     expect(cold.kind(childId)).toBe('child')
     expect(cold.kind('root-never-dispatched')).toBe('root')
+  })
+})
+
+describe('rootSessionId()（同步取盘上绑定里的根会话 ID；宁缺勿错，绝不抛）', () => {
+  it('子会话：返回盘上绑定文件里的 rootSessionId；换服务实例（重启）同样同步读到', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'router-rootid-'))
+    roots.push(dir)
+    const records = createRecordStore(dir)
+    const roles = createRoleStore(dir)
+    await roles.save({ name: '执行者', description: '接受分工后独立完成具体工作。' })
+    const duties = createRoleDutyService({ dataDir: dir, records, roles })
+    const childId = await dispatchChild({ records, roles, roleDuties: duties, childId: 'child-rootid', role: '执行者' })
+
+    expect(duties.rootSessionId(childId)).toBe('root-1')
+    // 冷服务（内存缓存为空）：靠盘上绑定同步读到同一个值
+    const cold = createRoleDutyService({ dataDir: dir, records, roles })
+    expect(cold.rootSessionId(childId)).toBe('root-1')
+  })
+
+  it('根会话（绑定文件确认不在）：返回 undefined', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'router-rootid-root-'))
+    roots.push(dir)
+    const records = createRecordStore(dir)
+    const roles = createRoleStore(dir)
+    const duties = createRoleDutyService({ dataDir: dir, records, roles })
+    expect(duties.rootSessionId('never-dispatched')).toBeUndefined()
+    expect(duties.kind('never-dispatched')).toBe('root')
+  })
+
+  it('绑定文件坏了（非法 JSON / 形状不对）：返回 undefined，不抛', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'router-rootid-bad-'))
+    roots.push(dir)
+    const records = createRecordStore(dir)
+    const roles = createRoleStore(dir)
+    await roles.save({ name: '执行者', description: '接受分工后独立完成具体工作。' })
+    const duties = createRoleDutyService({ dataDir: dir, records, roles })
+    const childId = await dispatchChild({ records, roles, roleDuties: duties, childId: 'child-rootid-bad', role: '执行者' })
+    const binding = join(dir, 'collaboration', 'sessions', `${createHash('sha256').update(childId).digest('hex')}.json`)
+
+    await writeFile(binding, 'not-json{{', 'utf8')
+    expect(() => duties.rootSessionId(childId)).not.toThrow()
+    expect(duties.rootSessionId(childId)).toBeUndefined()
+
+    // 文件在但形状不对（缺 rootSessionId/taskId）：仍是 child，但取不到值（宁缺勿错）
+    await writeFile(binding, JSON.stringify({ sessionId: childId }), 'utf8')
+    expect(duties.rootSessionId(childId)).toBeUndefined()
+    expect(duties.kind(childId)).toBe('child')
   })
 })

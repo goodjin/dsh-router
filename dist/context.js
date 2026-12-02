@@ -226,13 +226,10 @@ function buildCollaborationContext(input) {
 	const toolList = COLLABORATION_TOOL_NAMES.join(", ");
 	return [
 		"当前会话 ID：" + sessionId,
-		"注意：这是当前会话的 ID，不是根会话（root）ID，不要把它当作 rootSessionId 使用。",
+		...renderRootSessionInfo(input),
 		"",
 		"协作记录目录：" + collaborationDir,
 		"所有工作记录与角色模板都存在该目录下的 JSON 文件里，文件是唯一事实源。",
-		"",
-		"根会话（rootSessionId）必须由父级会话随每次操作显式传入；",
-		"如果你拿不到 rootSessionId，请向上级会话询问，不要自行推断或猜测。",
 		"",
 		...renderRoleSection(input),
 		"可用的协作工具（共 " + String(COLLABORATION_TOOL_NAMES.length) + " 个）：" + toolList,
@@ -241,6 +238,24 @@ function buildCollaborationContext(input) {
 		...renderTasks(input.tasks),
 		...renderRoles(input.roles)
 	].join("\n");
+}
+/**
+* 根会话信息段（按会话种类，宁缺勿错，绝不臆造根）：
+*
+* - 'child' 且拿到 rootSessionId → 注入真值（子会话明确自己的根，不用再向上级问）；
+* - 'root' → 注入「你就是本任务树的根会话：rootSessionId = 本会话 ID」与用法
+*   （根会话没有上级，不再出现「向上级询问」的误导）；
+* - 'unknown' / 'child' 但 root 取不到 / 种类缺失 → 不注入根会话行；保留「必须由父级
+*   显式传入、拿不到就向上级询问」的纪律与一句轻提示「解析中，暂不可用」。
+*/
+function renderRootSessionInfo(input) {
+	if (input.sessionKind === "root") return [`你是本任务树的根会话：rootSessionId = 本会话 ID（${input.sessionId}）。保存工作记录时用它做 rootSessionId。`];
+	if (input.sessionKind === "child" && typeof input.rootSessionId === "string" && input.rootSessionId !== "") return [`根会话（rootSessionId）：${input.rootSessionId}（你的根；本会话 ID：${input.sessionId}）`];
+	return [
+		"根会话（rootSessionId）必须由父级会话随每次操作显式传入；",
+		"如果你拿不到 rootSessionId，请向上级会话询问，不要自行推断或猜测。",
+		"根会话身份解析中，暂不可用。"
+	];
 }
 /**
 * 角色段：按**会话种类**分三种情况。
@@ -698,6 +713,12 @@ function apply(ctx, config) {
 			} catch {
 				kind = "unknown";
 			}
+			let rootSessionId;
+			try {
+				rootSessionId = ctx.routerCollaboration.roleDuties?.rootSessionId?.(sessionId);
+			} catch {
+				rootSessionId = void 0;
+			}
 			const isRoot = kind === "root";
 			return buildCollaborationContext({
 				sessionId,
@@ -706,6 +727,7 @@ function apply(ctx, config) {
 				tasks,
 				duty,
 				sessionKind: kind,
+				rootSessionId,
 				routerPrompt: isRoot ? routerPrompt$1.get() : void 0,
 				routerPromptPath: isRoot ? routerPrompt$1.path : void 0
 			});

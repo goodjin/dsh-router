@@ -4,8 +4,9 @@
  * 纯函数：只依据 {sessionId, dataDir} 产出一段面向模型的文本，无任何 DB/文件系统/宿主
  * 访问，不含时间戳、动态账本或推断归属。dataDir 是插件数据根，按正常路径拼接一次
  * collaboration 子目录（仅 node:path，宿主侧）。报告的是当前会话 sessionId（不是推断的
- * root）；rootSessionId 须由父级会话显式提供，缺失时提示模型向上级询问。当前会话 ID
- * 不会被改写成（臆造的）root。不同子会话只改变所报告的当前会话，不改变 root 的缺省语义。
+ * root）；根会话信息按会话种类渲染：child 且拿到 rootSessionId 就注入真值（不再要子会话
+ * 向上级问）；root 注入「rootSessionId = 本会话 ID」；取不到时宁缺勿错，保留「向上级
+ * 询问」的纪律与一句轻提示。当前会话 ID 永不会被改写成（臆造的）root。
  */
 
 import { join } from 'node:path'
@@ -55,6 +56,12 @@ export interface CollaborationContextInput {
    * 子会话的缓存过期；用错判据会把根会话专属内容注进子会话。
    */
   sessionKind?: SessionKind
+  /**
+   * 当前会话的根会话 ID（子会话来自盘上绑定文件，见 role-duty.ts 的 rootSessionId()；
+   * 根会话没有绑定文件 → undefined）。只有 sessionKind === 'child' 且有值时注入根会话行；
+   * 'root' 由种类自己说明「rootSessionId = 本会话 ID」；取不到时宁缺勿错（不臆造根）。
+   */
+  rootSessionId?: string
 }
 
 /** 非空字符串校验（坏入参直接拒绝，不产出误导文本）。 */
@@ -80,13 +87,10 @@ export function buildCollaborationContext(input: CollaborationContextInput): str
 
   return [
     '当前会话 ID：' + sessionId,
-    '注意：这是当前会话的 ID，不是根会话（root）ID，不要把它当作 rootSessionId 使用。',
+    ...renderRootSessionInfo(input),
     '',
     '协作记录目录：' + collaborationDir,
     '所有工作记录与角色模板都存在该目录下的 JSON 文件里，文件是唯一事实源。',
-    '',
-    '根会话（rootSessionId）必须由父级会话随每次操作显式传入；',
-    '如果你拿不到 rootSessionId，请向上级会话询问，不要自行推断或猜测。',
     '',
     ...renderRoleSection(input),
     '可用的协作工具（共 ' + String(COLLABORATION_TOOL_NAMES.length) + ' 个）：' + toolList,
@@ -95,6 +99,31 @@ export function buildCollaborationContext(input: CollaborationContextInput): str
     ...renderTasks(input.tasks),
     ...renderRoles(input.roles),
   ].join('\n')
+}
+
+/**
+ * 根会话信息段（按会话种类，宁缺勿错，绝不臆造根）：
+ *
+ * - 'child' 且拿到 rootSessionId → 注入真值（子会话明确自己的根，不用再向上级问）；
+ * - 'root' → 注入「你就是本任务树的根会话：rootSessionId = 本会话 ID」与用法
+ *   （根会话没有上级，不再出现「向上级询问」的误导）；
+ * - 'unknown' / 'child' 但 root 取不到 / 种类缺失 → 不注入根会话行；保留「必须由父级
+ *   显式传入、拿不到就向上级询问」的纪律与一句轻提示「解析中，暂不可用」。
+ */
+function renderRootSessionInfo(input: CollaborationContextInput): string[] {
+  if (input.sessionKind === 'root') {
+    return [
+      `你是本任务树的根会话：rootSessionId = 本会话 ID（${input.sessionId}）。保存工作记录时用它做 rootSessionId。`,
+    ]
+  }
+  if (input.sessionKind === 'child' && typeof input.rootSessionId === 'string' && input.rootSessionId !== '') {
+    return [`根会话（rootSessionId）：${input.rootSessionId}（你的根；本会话 ID：${input.sessionId}）`]
+  }
+  return [
+    '根会话（rootSessionId）必须由父级会话随每次操作显式传入；',
+    '如果你拿不到 rootSessionId，请向上级会话询问，不要自行推断或猜测。',
+    '根会话身份解析中，暂不可用。',
+  ]
 }
 
 /**

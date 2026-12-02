@@ -11,6 +11,10 @@
  * 不再拼在派发初始指令里）。职责解析是异步的（盘上会话绑定 → 分工记录 → 角色模板），
  * text() 是同步回调：命中缓存即渲染，没有就后台解析一次、这一拍宁缺勿错（不渲染）。
  *
+ * 根会话 ID 同步取（roleDuties.rootSessionId，盘上绑定文件；与 kind() 同一条 lstat 路径）：
+ * 子会话注入真值（「你的根；本会话 ID」），根会话注入「rootSessionId = 本会话 ID」，
+ * 取不到宁缺勿错——交给纯构建器按会话种类渲染（见 collaboration/context.ts）。
+ *
  * 没有职责段的会话（根会话 / Router 会话）拿的是 **Router 手册**：内容来自固定名文件
  * `<dataDir>/collaboration/prompts/router.md`（用户可改，改完 TTL 内或重启后生效），
  * 读文件失败就用内存里的内置默认渲染、不改盘（见 collaboration/router-prompt.ts）。
@@ -87,6 +91,11 @@ interface RouterCollaborationFace {
     /** 会话种类（判据＝盘上的会话绑定文件）：child / root / unknown。 */
     kind(sessionId: string): SessionKind
     refreshKind?(sessionId: string): Promise<SessionKind>
+    /**
+     * 同步取根会话 ID（渲染期可用）：子会话读盘上绑定文件；根会话（绑定文件确认不在）、
+     * 读不了、坏文件 → undefined。与 kind() 同款语义：同步、宁缺勿错、绝不抛。
+     */
+    rootSessionId?(sessionId: string): string | undefined
   }
   /**
    * Router 手册服务（共享单实例）：固定名文件 collaboration/prompts/router.md 的内容
@@ -210,6 +219,15 @@ export function apply(ctx: ContextHost, config: RouterContextConfig): () => void
       } catch {
         kind = 'unknown'
       }
+      // 根会话 ID（同步读盘上绑定文件；只有子会话有绑定文件才有值）：根会话 / unknown /
+      // 读盘失败都取不到 → 传 undefined，由纯构建器按会话种类宁缺勿错渲染（root 注入
+      // 「rootSessionId = 本会话 ID」，取不到的不臆造根）。绝不穿透组装路径。
+      let rootSessionId: string | undefined
+      try {
+        rootSessionId = ctx.routerCollaboration.roleDuties?.rootSessionId?.(sessionId)
+      } catch {
+        rootSessionId = undefined
+      }
       const isRoot = kind === 'root'
       return buildCollaborationContext({
         sessionId,
@@ -218,6 +236,7 @@ export function apply(ctx: ContextHost, config: RouterContextConfig): () => void
         tasks,
         duty,
         sessionKind: kind,
+        rootSessionId,
         // Router 手册：**只有确认是根会话（kind === 'root'）才注入**。
         // 子会话（'child'）与还没查清的（'unknown'）一律不注入。
         routerPrompt: isRoot ? routerPrompt.get() : undefined,

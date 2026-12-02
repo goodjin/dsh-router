@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
-import { lstatSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 
 //#region src/collaboration/types.ts
 /** 协作域统一错误。 */
@@ -2155,6 +2155,24 @@ function syncBindingKind(dataDir, sessionId) {
 		return "unknown";
 	}
 }
+/**
+* 同步读绑定文件里的 rootSessionId（渲染期用）：先走 syncBindingKind 同款 lstat 判存在，
+* 在（子会话）才读盘 parseBinding 取值；确认不在（根会话）/读不了/坏文件 → undefined。
+* 与 syncBindingKind 同款语义：同步、宁缺勿错、绝不抛。
+*/
+function syncBindingRootSessionId(dataDir, sessionId) {
+	const path = bindingPath(dataDir, sessionId);
+	try {
+		lstatSync(path);
+	} catch {
+		return;
+	}
+	try {
+		return parseBinding(readFileSync(path, "utf8"))?.rootSessionId;
+	} catch {
+		return;
+	}
+}
 /** 写绑定文件：临时文件 + rename 原子替换（半截文件不算绑定）。 */
 async function writeBinding(dataDir, binding) {
 	const path = bindingPath(dataDir, binding.sessionId);
@@ -2281,6 +2299,9 @@ function createRoleDutyService(deps) {
 			const sync = syncBindingKind(deps.dataDir, sessionId);
 			if (sync !== "root") return sync;
 			return kinds.get(sessionId) === "child" ? "child" : "root";
+		},
+		rootSessionId(sessionId) {
+			return syncBindingRootSessionId(deps.dataDir, sessionId);
 		},
 		async refreshKind(sessionId) {
 			try {

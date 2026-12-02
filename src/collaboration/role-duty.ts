@@ -19,7 +19,7 @@
  */
 
 import { createHash } from 'node:crypto'
-import { lstatSync } from 'node:fs'
+import { lstatSync, readFileSync } from 'node:fs'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
@@ -68,6 +68,12 @@ export interface RoleDutyService {
    * 判据是绑定文件，不是职责缓存——职责缓存未命中既可能是根会话、也可能是子会话缓存过期。
    */
   kind(sessionId: string): SessionKind
+  /**
+   * 同步取根会话 ID（渲染期可用）：子会话（绑定文件在）读盘 parseBinding 取 rootSessionId；
+   * 根会话（确认不在）、读不了、坏文件 → undefined。与 kind() 同一条 lstat 路径，
+   * 同款语义：同步、宁缺勿错、绝不抛。
+   */
+  rootSessionId(sessionId: string): string | undefined
   /** 后台确认会话种类（读盘；失败返回 unknown）。同时刷新职责缓存。 */
   refreshKind(sessionId: string): Promise<SessionKind>
 }
@@ -145,6 +151,25 @@ function syncBindingKind(dataDir: string, sessionId: string): SessionKind {
   } catch (error) {
     if (isEnoent(error)) return 'root'
     return 'unknown'
+  }
+}
+
+/**
+ * 同步读绑定文件里的 rootSessionId（渲染期用）：先走 syncBindingKind 同款 lstat 判存在，
+ * 在（子会话）才读盘 parseBinding 取值；确认不在（根会话）/读不了/坏文件 → undefined。
+ * 与 syncBindingKind 同款语义：同步、宁缺勿错、绝不抛。
+ */
+function syncBindingRootSessionId(dataDir: string, sessionId: string): string | undefined {
+  const path = bindingPath(dataDir, sessionId)
+  try {
+    lstatSync(path)
+  } catch {
+    return undefined // 确认不在（root）或读不了（unknown）：没有可给的根
+  }
+  try {
+    return parseBinding(readFileSync(path, 'utf8'))?.rootSessionId
+  } catch {
+    return undefined // lstat 后文件被删 / 读失败：宁缺勿错
   }
 }
 
@@ -276,6 +301,11 @@ export function createRoleDutyService(deps: RoleDutyDeps): RoleDutyService {
       if (sync !== 'root') return sync
       // 3) 后台确认过是子会话的仍按子会话算（绑定写盘失败等异常路径的兜底）。
       return kinds.get(sessionId) === 'child' ? 'child' : 'root'
+    },
+    rootSessionId(sessionId: string): string | undefined {
+      // 与 kind() 同一条 lstat 路径：绑定文件在（子会话）才读盘取 rootSessionId；
+      // 确认不在（根会话）/读不了/坏文件 → undefined（宁缺勿错，绝不抛）。
+      return syncBindingRootSessionId(deps.dataDir, sessionId)
     },
     async refreshKind(sessionId: string): Promise<SessionKind> {
       try {

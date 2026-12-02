@@ -460,3 +460,130 @@ describe('context row apply — 根会话拿 Router 手册、子会话只拿职�
     expect(text).not.toContain('## Router 手册')
   })
 })
+
+describe('buildCollaborationContext — 根会话信息按会话种类注入（rootSessionId）', () => {
+  const MISLEADING = '不要把它当作 rootSessionId 使用'
+
+  it('误导行已删：child/root/unknown/缺种类都不再出现「不是根会话（root）ID」那句', () => {
+    for (const sessionKind of ['child', 'root', 'unknown', undefined] as const) {
+      const out = buildCollaborationContext({ sessionId: 'sid', dataDir: '/data/plugin', sessionKind })
+      expect(out).not.toContain(MISLEADING)
+    }
+  })
+
+  it('child + 有 rootSessionId：注入根会话真值（含值本身、「你的根」与本会话 ID）', () => {
+    const input = { sessionId: 'child-1', dataDir: '/data/plugin', sessionKind: 'child' as const, rootSessionId: 'root-abc-123' }
+    const out = buildCollaborationContext(input)
+    expect(out).toContain('根会话（rootSessionId）：root-abc-123（你的根；本会话 ID：child-1）')
+    // 纯函数确定性：相同入参恒等输出
+    expect(out).toBe(buildCollaborationContext(input))
+  })
+
+  it('root：注入「rootSessionId = 本会话 ID」与保存记录指引；不再让根会话「向上级询问」', () => {
+    const out = buildCollaborationContext({
+      sessionId: 'root-sess-9', dataDir: '/data/plugin',
+      sessionKind: 'root',
+    })
+    expect(out).toContain('rootSessionId = 本会话 ID（root-sess-9）')
+    expect(out).toContain('保存工作记录时用它做 rootSessionId')
+    expect(out).not.toContain('向上级会话询问')
+  })
+
+  it('unknown：不注入根会话行；保留向上级询问的纪律与一句轻提示', () => {
+    const out = buildCollaborationContext({
+      sessionId: 'sid', dataDir: '/data/plugin',
+      sessionKind: 'unknown',
+    })
+    expect(out).not.toContain('根会话（rootSessionId）：')
+    expect(out).not.toContain('你是本任务树的根会话')
+    expect(out).toContain('向上级会话询问')
+    expect(out).toContain('根会话身份解析中，暂不可用')
+  })
+
+  it('child 但 rootSessionId 取不到：宁缺勿错，不注入根会话行，不臆造根', () => {
+    const out = buildCollaborationContext({
+      sessionId: 'child-2', dataDir: '/data/plugin',
+      sessionKind: 'child',
+    })
+    expect(out).not.toContain('根会话（rootSessionId）：')
+    expect(out).not.toContain('你是本任务树的根会话')
+    expect(out).toContain('根会话身份解析中，暂不可用')
+    expect(out).toContain('向上级会话询问')
+    // 不把本会话 ID 冒充成根
+    expect(out).not.toContain('child-2（你的根')
+  })
+})
+
+describe('context row apply — 根会话 ID 接线（roleDuties.rootSessionId）', () => {
+  interface CapturedEntry { name: string; order: number; text(assembly?: unknown): string }
+
+  function registerRow(face: Record<string, unknown>): CapturedEntry {
+    let captured: CapturedEntry | undefined
+    contextApply(
+      { systemPrompt: { context: (e: CapturedEntry) => { captured = e } }, routerCollaboration: face as never },
+      { order: 100 } as never,
+    )
+    return captured!
+  }
+
+  it('子会话：text() 同步取 roleDuties.rootSessionId 并把值注入上下文', () => {
+    const entry = registerRow({
+      dataDir: '/tmp/router-rootid-child',
+      roles: { list: async () => [] },
+      roleDuties: {
+        get: () => undefined,
+        refresh: async () => undefined,
+        kind: () => 'child' as const,
+        rootSessionId: (sid: string) => (sid === 'child-1' ? 'root-e2e' : undefined),
+      },
+    })
+    const text = entry.text({ agent: { id: 'child-1' } })
+    expect(text).toContain('根会话（rootSessionId）：root-e2e（你的根；本会话 ID：child-1）')
+    expect(text).not.toContain('向上级会话询问')
+  })
+
+  it('根会话：无绑定文件取不到 rootSessionId，上下文注入「rootSessionId = 本会话 ID」', () => {
+    const entry = registerRow({
+      dataDir: '/tmp/router-rootid-root',
+      roles: { list: async () => [] },
+      roleDuties: {
+        get: () => undefined,
+        refresh: async () => undefined,
+        kind: () => 'root' as const,
+        rootSessionId: () => undefined,
+      },
+    })
+    const text = entry.text({ agent: { id: 'root-9' } })
+    expect(text).toContain('rootSessionId = 本会话 ID（root-9）')
+    expect(text).not.toContain('向上级会话询问')
+  })
+
+  it('roleDuties 面没有 rootSessionId 方法：不抛，按「取不到」渲染（宁缺勿错）', () => {
+    const entry = registerRow({
+      dataDir: '/tmp/router-rootid-absent',
+      roles: { list: async () => [] },
+      roleDuties: {
+        get: () => undefined,
+        refresh: async () => undefined,
+        kind: () => 'unknown' as const,
+      },
+    })
+    expect(() => entry.text({ agent: { id: 'sid' } })).not.toThrow()
+    expect(entry.text({ agent: { id: 'sid' } })).toContain('根会话身份解析中，暂不可用')
+  })
+
+  it('roleDuties.rootSessionId 抛错：吞掉不穿透组装路径', () => {
+    const entry = registerRow({
+      dataDir: '/tmp/router-rootid-throw',
+      roles: { list: async () => [] },
+      roleDuties: {
+        get: () => undefined,
+        refresh: async () => undefined,
+        kind: () => 'child' as const,
+        rootSessionId: () => { throw new Error('io') },
+      },
+    })
+    expect(() => entry.text({ agent: { id: 'child-x' } })).not.toThrow()
+    expect(entry.text({ agent: { id: 'child-x' } })).toContain('根会话身份解析中，暂不可用')
+  })
+})
