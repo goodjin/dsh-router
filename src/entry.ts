@@ -34,6 +34,10 @@ import {
 import type { BreakerTable } from './collaboration/circuit-breaker.ts'
 import type { ModelCatalogFace, ModelCatalogLookup } from './collaboration/reasoning-effort.ts'
 import type { ModelListedLlm } from './collaboration/model-catalog.ts'
+import { createQuotaService, startQuotaRefresher, type QuotaService } from './collaboration/quota.ts'
+
+/** 额度快照刷新 effect 的标签（host-entry 接线测试断言用）。 */
+export const QUOTA_REFRESH_EFFECT_LABEL = 'dsh-router quota snapshots'
 
 /** Loader 行与诊断里看到的插件名（裸包名，与 cordis.patch.yml 的行一致）。 */
 export const name = '@goodjin2/dsh-router'
@@ -88,6 +92,13 @@ export interface RouterCollaborationFace {
    */
   modelBreakers: BreakerTable
   /**
+   * 额度快照缓存（共享单实例）：读 ${DSH_HOME:-~/.dsh}/model-quota/ 下各模型行插件落盘的
+   * 额度快照，供派发前的额度预判取用（本分工只做读取与判定，派发接入是后续分工）。
+   * 目录缺失 / 文件坏 / 过期一律判不了 → 调用方放行；「读不到」与「额度为零」分开
+   * （见 quota.ts）。装载时立即读一次，后台每 5 分钟重读（effect 见 QUOTA_REFRESH_EFFECT_LABEL）。
+   */
+  modelQuotas: QuotaService
+  /**
    * 宿主模型目录（可选，机会式注入 llm）：判定候选是否支持某档推理强度。
    * 取用器形式——调用时取值，llm 晚注入也能取到；缺席/读不到就不传强度
    * （按模型/通道默认），绝不硬传一档模型不认的强度。
@@ -117,6 +128,9 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
   const runtime = createCollaborationRuntime({ dataDir: typeof config.dataDir === 'string' ? config.dataDir : undefined })
   const childModelRuns = new Map<string, ChildModelRun>()
   const modelBreakers: BreakerTable = new Map()
+  // 额度快照缓存（共享单实例，与熔断表同款接法）：目录缺省 DSH_HOME/model-quota。
+  // 读取失败只告警，绝不影响装载；派发接入由后续分工在 dispatch 侧完成。
+  const modelQuotas = createQuotaService()
   // 派发起点随机源（共享单实例）：混入实例级单调计数 + 时间戳 + Math.random，
   // 让连续多次派发落到不同起点，不再因同一时刻 + 候选顺序一致而选到同一个模型。
   const nextDispatchRandom = createDispatchRandom()
@@ -137,6 +151,7 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
     childModelRuns,
     nextDispatchRandom,
     modelBreakers,
+    modelQuotas,
     getLlm: () => llmFace,
     catalogLlm: () => llmFace,
   }
@@ -202,6 +217,17 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
   }
   const warnSwitch = (error: unknown): void => {
     console.warn('[dsh-router] model switch failed:', error instanceof Error ? error.message : String(error))
+  }
+
+  // 额度快照：装载时立即读一次（fire-and-forget 必须就地兜底）；后台每 5 分钟重读经
+  // ctx.effect 挂定时器，卸载随 fiber 清掉。ctx.effect 缺席（如测试壳）就不起定时器，
+  // 装载读一次仍成立——两者失败都只告警，不挡装载、不挡派发。
+  void modelQuotas.refresh().catch(warnSwitch)
+  try {
+    const effectDisposer = ctx.effect?.(() => startQuotaRefresher(modelQuotas), QUOTA_REFRESH_EFFECT_LABEL)
+    if (typeof effectDisposer === 'function') fibers.push({ dispose: effectDisposer as () => void })
+  } catch (error) {
+    warnSwitch(error)
   }
   track(ctx.inject?.(['llm'], (child) => {
     const llm = (child as { llm?: EntryLlmFace }).llm

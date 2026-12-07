@@ -100,6 +100,121 @@ function judgeListed(providers, models, provider, model) {
 }
 
 //#endregion
+//#region src/collaboration/model-tiers.ts
+/** 重模型族表：族名 → 该族的模型 id（大小写不敏感精确匹配，不做前缀/包含匹配）。 */
+const HEAVY_MODEL_FAMILIES = {
+	"glm-5.3": ["glm-5.3", "GLM-5.3"],
+	"glm-5.4": ["glm-5.4"],
+	"astra-6": ["gpt-6-astra"],
+	"minimax-4": ["minimax-m4", "MiniMax-M4"],
+	"kimi-3.1-pro": ["kimi-k3.1-pro"],
+	"grok-4.7": ["grok-4.7"]
+};
+/**
+* 行内别名 → 族（qoder 系上游定义；2026-12-07 对照 ~/.dsh/qodercn daily-catalog 核对）。
+* 显式排除项（同前缀但不是重模型）不在表内，见 NON_HEAVY_EXCLUSIONS。
+*/
+const HEAVY_ALIASES = {
+	gmodel: "glm-5.3",
+	gmodel_latest: "glm-5.4",
+	kmodel_latest: "kimi-3.1-pro",
+	mmodel_latest: "minimax-4"
+};
+/**
+* 同前缀但**不是**重模型的 id，必须显式排除，免得被误认成重候选：
+* mmodel = MiniMax-M3.1-Flash、qmodel_latest = Qwen4-Max、jmodel = Step-5、
+* gfmodel = GLM-5.3-Flash、kmodel = Kimi-K2.8-preview（全部轻档）。
+*/
+const NON_HEAVY_EXCLUSIONS = new Set([
+	"mmodel",
+	"qmodel_latest",
+	"jmodel",
+	"gfmodel",
+	"kmodel"
+]);
+/**
+* 已知轻模型 id（用于区分「混配告警」与「全未知告警」）：内置降级池 + 设计里四个
+* 轻档组的候选 id。命中与否只影响要不要告警，不影响档位（不进重族一律按轻处理）。
+*/
+const KNOWN_LIGHT_IDS = new Set([
+	"step-5",
+	"step-5-preview",
+	"iquest-q1",
+	"qwen4-max",
+	"mimo-v2.6-pro",
+	"hy4std",
+	"hy4free",
+	"hy4",
+	"gemini-4-argon",
+	...NON_HEAVY_EXCLUSIONS
+]);
+/** 模型 id 是否属于重模型池（别名优先 → 族表精确匹配，大小写不敏感；都不中 → 非重）。 */
+function isHeavyModel(modelId) {
+	const key = modelId.trim().toLowerCase();
+	if (key === "") return false;
+	if (NON_HEAVY_EXCLUSIONS.has(key)) return false;
+	if (HEAVY_ALIASES[key] !== void 0) return true;
+	return Object.values(HEAVY_MODEL_FAMILIES).some((ids) => ids.some((id) => id.toLowerCase() === key));
+}
+/** 已告警过的角色名（进程内记忆；同一角色只喊一次，避免每次派发刷屏）。 */
+const warnedRoles = /* @__PURE__ */ new Set();
+/**
+* 从候选列表推导角色档位。空候选 → 轻（不告警）；全重 → 重；重轻混配 → 轻 + 告警一次；
+* 全部未知 id → 轻 + 告警一次。提供方是否隐藏不参与判定。
+*/
+function roleTier(models, roleName) {
+	const candidates = models ?? [];
+	if (candidates.length === 0) return "light";
+	const heavyCount = candidates.filter((c) => isHeavyModel(c.model)).length;
+	if (heavyCount === candidates.length) return "heavy";
+	const unknownCount = candidates.filter((c) => !isKnownModelId(c.model)).length;
+	if (heavyCount > 0 || unknownCount === candidates.length) {
+		if (!warnedRoles.has(roleName)) {
+			warnedRoles.add(roleName);
+			const mixed = candidates.filter((c) => !isHeavyModel(c.model)).map((c) => `${c.provider}/${c.model}`).join("、");
+			console.warn(`[dsh-router] 角色候选档位异常（按轻档处理，派发不受影响）：角色=${roleName}` + (heavyCount > 0 ? ` 重轻混配，非重候选：${mixed}；重候选应只出现在重档角色` : ` 全部候选都不在档位表里（按轻档）：${mixed}；若确属重模型请补 model-tiers.ts 族表`));
+		}
+	}
+	return "light";
+}
+/** 模型 id 是否在档位表里能认出来（重族、别名或已知轻表）。 */
+function isKnownModelId(modelId) {
+	const key = modelId.trim().toLowerCase();
+	if (key === "") return false;
+	if (KNOWN_LIGHT_IDS.has(key) || NON_HEAVY_EXCLUSIONS.has(key)) return true;
+	if (HEAVY_ALIASES[key] !== void 0) return true;
+	return Object.values(HEAVY_MODEL_FAMILIES).some((ids) => ids.some((id) => id.toLowerCase() === key));
+}
+/**
+* 内置轻模型降级池（重档角色三道过滤后一个候选都不剩时的应急方案）：
+* 5 项、跨 4 家，opencode-global 恰 1 个（本机无法确认它的调用密钥是否已配，只给一个名额）。
+* 与角色模板候选的关系：模板候选永远优先，降级池只在全灭时启用；两者不共享列表、互不覆盖。
+* 池里每一项同样要过熔断 → 目录 → 额度三道过滤（dispatch.ts 统一走）。
+*/
+const DEGRADE_POOL = [
+	{
+		provider: "acp:opencode-global",
+		model: "step-5"
+	},
+	{
+		provider: "iquest",
+		model: "IQuest-Q1"
+	},
+	{
+		provider: "acp:acp-qwen-office",
+		model: "qwen4-max"
+	},
+	{
+		provider: "acp:acp-trae-cn",
+		model: "mimo-v2.6-pro"
+	},
+	{
+		provider: "acp:acp-workbuddy",
+		model: "hy4std"
+	}
+];
+
+//#endregion
 //#region src/collaboration/role-models.ts
 /**
 * 随机起点：返回 [0, length-1] 的下标。
@@ -222,6 +337,8 @@ const DISPATCH_MODES = ["spawn", "continue"];
 const dispatchLifetime = new AbortController();
 /** continue 追加要求时拼进任务描述的分隔标记（便于人读、也便于测试断言）。 */
 const APPEND_MARKER = "[追加要求]";
+/** 降级派发写进分工记录正文的首行说明（记录是用户真正读的地方，不能只靠返回值转述）。 */
+const DEGRADED_DISPATCH_MARKER = "【降级派发】重模型全部不可用，本次降级（轻模型）派发。";
 /** 拼装给子会话的初始指令：任务 + 任务/根会话 + 报告链要点（纯函数）。
 *
 *  职责与角色名**不在这里**：职责由上下文行按会话注入子会话的系统提示词（见 role-duty.ts），
@@ -243,7 +360,7 @@ function composeDispatchInstruction(input) {
 function buildDispatchTool(deps) {
 	return {
 		name: "router_dispatch",
-		description: "按角色派发子会话（职责由代码注入子会话的系统提示词，不在初始指令里）。传入角色名（须已存在于角色库）、任务内容与派发方式；创建成功自动登记一条分工记录（关联子会话、待处理标签）。归属任务两种给法：给 taskId → 在该任务下派发；省略 taskId → 自动新建一条任务（taskTitle 必填；parentTaskId 可选，新任务作为它的子任务，通常传主任务）。spawn=轻装新建（默认，材料自足，子会话不继承你的对话历史）；continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述）。子会话用哪个模型由角色自己决定：取该角色模板的候选模型（角色 md 候选围栏），随机挑一个起点排成轮转顺序（从这一位开始逐个试，到头回到开头，第一个真正跑通的就是它），没配候选则按宿主默认；熔断中的模型会被跳过（按提供方+模型逐个记，出错后一段时间内不参与轮转与回退）；全部候选都在熔断中时仍按轮转派出，不堵死任务；派发时不能指定模型（本工具不接受 provider/model）；推理强度按候选能力给：候选支持中等强度（medium）时才带 reasoningEffort，不支持或查不到就不带这一项（按该模型/通道自己的默认），避免子会话第一轮就被强度拒绝。rootSessionId 必须显式传入。",
+		description: "按角色派发子会话（职责由代码注入子会话的系统提示词，不在初始指令里）。传入角色名（须已存在于角色库）、任务内容与派发方式；创建成功自动登记一条分工记录（关联子会话、待处理标签）。归属任务两种给法：给 taskId → 在该任务下派发；省略 taskId → 自动新建一条任务（taskTitle 必填；parentTaskId 可选，新任务作为它的子任务，通常传主任务）。spawn=轻装新建（默认，材料自足，子会话不继承你的对话历史）；continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述）。子会话用哪个模型由角色自己决定：取该角色模板的候选模型（角色 md 候选围栏），随机挑一个起点排成轮转顺序（从这一位开始逐个试，到头回到开头，第一个真正跑通的就是它），没配候选则按宿主默认；熔断中的模型会被跳过（按提供方+模型逐个记，出错后一段时间内不参与轮转与回退）；全部候选都在熔断中时仍按轮转派出，不堵死任务；派发时把不在模型目录里、以及额度不足的候选自动跳过（都不作为起点、不进回退链）；读不到额度的候选照常参与，不误杀；额度不足的候选不进本次序列，quota.skipped 写明跳过了谁、为什么；轻档角色候选全部没额度时回退为不过滤、照常派（quota.allSkipped 注明）；重模型全部不可用时自动降级到内置轻模型池，并在 quota.degraded 与分工记录正文首行注明；目录里「整组无可用模型（可能已被隐藏）」的候选按 provider-empty 归因、照写不剔除，隐藏取消后自动恢复可用；派发时不能指定模型（本工具不接受 provider/model）；推理强度按候选能力给：候选支持中等强度（medium）时才带 reasoningEffort，不支持或查不到就不带这一项（按该模型/通道自己的默认），避免子会话第一轮就被强度拒绝。rootSessionId 必须显式传入。",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
@@ -362,16 +479,89 @@ function buildDispatchTool(deps) {
 						properties: {
 							skipped: {
 								type: "array",
-								description: "因不在宿主模型目录里被跳过的候选（不作为起点、不进回退链）",
+								description: "因不在宿主模型目录里被跳过的候选（不作为起点、不进回退链）；provider-empty=该提供方当前无可用模型（可能已被隐藏），missing=模型不在清单",
 								items: {
 									type: "object",
 									additionalProperties: false,
 									properties: {
 										provider: { type: "string" },
-										model: { type: "string" }
+										model: { type: "string" },
+										reason: {
+											type: "string",
+											enum: ["missing", "provider-empty"]
+										}
 									},
-									required: ["provider", "model"]
+									required: [
+										"provider",
+										"model",
+										"reason"
+									]
 								}
+							},
+							allHidden: {
+								type: "boolean",
+								description: "全部被跳过的候选都因提供方无可用模型（可能已被隐藏）"
+							},
+							note: {
+								type: "string",
+								description: "人可读的一句话说明"
+							}
+						}
+					},
+					quota: {
+						type: "object",
+						additionalProperties: false,
+						description: "本次派发的额度预判情况（没有候选被额度跳过、也未降级时不出现）",
+						properties: {
+							skipped: {
+								type: "array",
+								description: "因额度不足被跳过的候选（不作为起点、不进回退链）；reason 是哪一项不够，observed 是读到的观测值",
+								items: {
+									type: "object",
+									additionalProperties: false,
+									properties: {
+										provider: { type: "string" },
+										model: { type: "string" },
+										reason: {
+											type: "string",
+											enum: [
+												"ratio",
+												"balance",
+												"uses"
+											]
+										},
+										observed: {
+											type: "number",
+											description: "观测值：ratio=剩余比例 0..1，balance=credit 余额，uses=剩余次数"
+										}
+									},
+									required: [
+										"provider",
+										"model",
+										"reason",
+										"observed"
+									]
+								}
+							},
+							allSkipped: {
+								type: "boolean",
+								description: "轻档角色候选全部额度不足：已回退为不过滤、照常按轮转派"
+							},
+							degraded: {
+								type: "object",
+								additionalProperties: false,
+								description: "重档角色的重模型全部不可用，已降级到内置轻模型池（分工记录正文首行有同样说明）",
+								properties: {
+									reason: {
+										type: "string",
+										description: "all-heavy-unavailable"
+									},
+									from: {
+										type: "string",
+										description: "heavy"
+									}
+								},
+								required: ["reason", "from"]
 							},
 							note: {
 								type: "string",
@@ -442,12 +632,31 @@ function buildDispatchTool(deps) {
 			}
 			const role = await deps.roles.read(roleName);
 			const breakerView = filterTripped(resolveDispatchSequence(role.models, deps.random), deps.breakers);
-			const catalogView = await filterByCatalog(breakerView.sequence, deps.catalogLlm?.(), signal);
-			if (catalogView.allMissing) {
+			const catalogLlm = deps.catalogLlm?.();
+			const catalogView = await filterByCatalog(breakerView.sequence, catalogLlm, signal);
+			const tier = roleTier(role.models, role.name);
+			if (catalogView.allMissing && tier === "light") {
 				const listed = catalogView.skipped.map((row) => `${row.provider}/${row.model}`).join("、");
-				throw new CollaborationError("INVALID_INPUT", `派发已拒绝：角色 ${role.name} 的候选模型全部不在宿主模型目录里（${listed}），已无法创建子会话。请在角色设置里删掉这些候选，或换一个仍在目录里的模型后重试。`);
+				throw new CollaborationError("INVALID_INPUT", `派发已拒绝：角色 ${role.name} 的候选${catalogView.allHidden ? "所属提供方当前均无可用模型（可能已被隐藏）" : "模型全部不在宿主模型目录里"}（${listed}），已无法创建子会话。请在角色设置里删掉这些候选，或换一个仍在目录里的模型后重试。`);
 			}
-			const sequence = catalogView.sequence;
+			let sequence;
+			let quotaSkipped = [];
+			let quotaAllSkipped = false;
+			let degraded = false;
+			if (catalogView.allMissing) {
+				sequence = (await dispatchViaDegradePool(deps, catalogLlm, signal)).sequence;
+				degraded = true;
+			} else {
+				const quotaView = await filterByQuota(catalogView.sequence, deps.modelQuotas, signal);
+				quotaSkipped = quotaView.skipped;
+				if (quotaView.allSkipped && tier === "heavy") {
+					sequence = (await dispatchViaDegradePool(deps, catalogLlm, signal)).sequence;
+					degraded = true;
+				} else {
+					sequence = quotaView.allSkipped ? [...catalogView.sequence] : [...quotaView.sequence];
+					quotaAllSkipped = quotaView.allSkipped;
+				}
+			}
 			let taskId;
 			let createdTask = false;
 			if (a.taskId !== void 0) {
@@ -525,18 +734,25 @@ function buildDispatchTool(deps) {
 				note: breakerView.allTripped ? "全部候选处于熔断中，仍按轮转派出" : `跳过了 ${breakerView.skipped.length} 个熔断中的候选`
 			} };
 			const catalogInfo = catalogView.skipped.length === 0 ? {} : { catalog: {
-				skipped: catalogView.skipped.map((row) => ({
-					provider: row.provider,
-					model: row.model
-				})),
-				note: `跳过了 ${catalogView.skipped.length} 个不在模型目录里的候选`
+				skipped: catalogView.skipped,
+				...catalogView.allHidden ? { allHidden: true } : {},
+				note: catalogFilterNote(catalogView)
+			} };
+			const quotaInfo = quotaSkipped.length === 0 && !quotaAllSkipped && !degraded ? {} : { quota: {
+				...quotaSkipped.length > 0 ? { skipped: quotaSkipped } : {},
+				...quotaAllSkipped ? { allSkipped: true } : {},
+				...degraded ? { degraded: {
+					reason: "all-heavy-unavailable",
+					from: "heavy"
+				} } : {},
+				note: degraded ? `重模型全部不可用，本次降级（轻模型）派发${quotaSkipped.length > 0 ? `；额度预判跳过了 ${quotaSkipped.length} 个候选` : ""}` : quotaAllSkipped ? "全部候选额度不足，已回退为不过滤、照常按轮转派" : `额度预判跳过了 ${quotaSkipped.length} 个额度不足的候选`
 			} };
 			try {
 				const saved = await deps.records.create(rootSessionId, {
 					kind: "assignment",
 					taskId,
 					title: `${role.name}：${task.slice(0, 40)}`,
-					body: instruction,
+					body: degraded ? `${DEGRADED_DISPATCH_MARKER}\n\n${instruction}` : instruction,
 					workLabel: "待处理",
 					sessions: [{
 						sessionId: childId,
@@ -555,7 +771,8 @@ function buildDispatchTool(deps) {
 					},
 					...sentModel,
 					...breakerInfo,
-					...catalogInfo
+					...catalogInfo,
+					...quotaInfo
 				};
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
@@ -566,7 +783,8 @@ function buildDispatchTool(deps) {
 					recordError: `子会话已创建（${childId}），但分工记录登记失败：${message}——请用 router_record_create 补记并关联该子会话`,
 					...sentModel,
 					...breakerInfo,
-					...catalogInfo
+					...catalogInfo,
+					...quotaInfo
 				};
 			}
 		}
@@ -658,12 +876,14 @@ async function filterByCatalog(sequence, catalog, signal) {
 	if (sequence.length === 0) return {
 		sequence: [],
 		skipped: [],
-		allMissing: false
+		allMissing: false,
+		allHidden: false
 	};
 	if (catalog === void 0 || typeof catalog.listProviders !== "function" || typeof catalog.listModels !== "function") return {
 		sequence: [...sequence],
 		skipped: [],
-		allMissing: false
+		allMissing: false,
+		allHidden: false
 	};
 	const providers = await withTimeout(Promise.resolve(catalog.listProviders())).then((listed) => Array.isArray(listed) ? listed : void 0);
 	const modelCache = /* @__PURE__ */ new Map();
@@ -676,34 +896,131 @@ async function filterByCatalog(sequence, catalog, signal) {
 	};
 	const kept = [];
 	const skipped = [];
+	const allHiddenOf = () => skipped.length > 0 && skipped.every((row) => row.reason === "provider-empty");
 	for (const candidate of sequence) {
 		if (signal.aborted) return {
 			sequence: kept.length > 0 ? kept : [...sequence],
 			skipped,
-			allMissing: kept.length === 0
+			allMissing: kept.length === 0 && skipped.length === sequence.length,
+			allHidden: allHiddenOf()
 		};
-		if (judgeListed(providers, await ensureModels(candidate.provider), candidate.provider, candidate.model) === "missing") skipped.push({
-			provider: candidate.provider,
-			model: candidate.model
-		});
-		else kept.push(candidate);
+		const models = await ensureModels(candidate.provider);
+		if (judgeListed(providers, models, candidate.provider, candidate.model) === "missing") {
+			const reason = models !== void 0 && models.length === 0 ? "provider-empty" : "missing";
+			skipped.push({
+				provider: candidate.provider,
+				model: candidate.model,
+				reason
+			});
+			console.log(`[dsh-router] 派发跳过：provider=${candidate.provider} model=${candidate.model} reason=${reason}`);
+		} else kept.push(candidate);
 	}
 	const allMissing = kept.length === 0 && skipped.length === sequence.length;
 	if (skipped.length === 0) return {
 		sequence: [...sequence],
 		skipped,
-		allMissing: false
+		allMissing: false,
+		allHidden: false
 	};
 	if (kept.length === 0) return {
 		sequence: [...sequence],
 		skipped,
-		allMissing
+		allMissing,
+		allHidden: allHiddenOf()
 	};
 	return {
 		sequence: kept,
 		skipped,
-		allMissing: false
+		allMissing: false,
+		allHidden: false
 	};
+}
+/**
+* 额度过滤：额度不足的候选从本次序列里剔掉（不作为起点，也不进本次回退链）。
+*
+* 判定只有一份：走 quota.ts 的 judgeQuota（service.judge 先 ensure 再判）。
+* **读不到额度 ≠ 没额度**：无快照 / 快照过期 / state 非 ok / 组不命中 → unknown →
+* 照常参与，不误杀（默认放行是刻意的：额度是事前预判，可能过期或误判，误杀比放行更糟；
+* 删掉 model-quota 目录即整体回滚）。每个被跳过的候选写一行稳定字段日志。
+*
+* 额度过滤**不写熔断**：熔断只由真实调用错误触发（事后事实），额度只是事前预判，
+* 两本账互不影响。全部候选都被额度过滤时 sequence 仍原样返回（allSkipped 标记），
+* 由调用方按角色档位决定降级（重档）或回退为不过滤照常派（轻档）——不在这里堵死任务。
+*/
+async function filterByQuota(sequence, quotas, signal) {
+	if (sequence.length === 0) return {
+		sequence: [],
+		skipped: [],
+		allSkipped: false
+	};
+	if (quotas === void 0) return {
+		sequence: [...sequence],
+		skipped: [],
+		allSkipped: false
+	};
+	const kept = [];
+	const skipped = [];
+	for (const candidate of sequence) {
+		if (signal.aborted) return {
+			sequence: kept.length > 0 ? kept : [...sequence],
+			skipped,
+			allSkipped: kept.length === 0 && skipped.length === sequence.length
+		};
+		let verdict;
+		try {
+			verdict = await quotas.judge(candidate.provider, candidate.model);
+		} catch {
+			verdict = "unknown";
+		}
+		if (verdict !== "sufficient" && verdict !== "unknown") {
+			skipped.push({
+				provider: candidate.provider,
+				model: candidate.model,
+				reason: verdict.insufficient,
+				observed: verdict.observed
+			});
+			console.log(`[dsh-router] 派发跳过：provider=${candidate.provider} model=${candidate.model} reason=quota-${verdict.insufficient} observed=${verdict.observed}`);
+			continue;
+		}
+		kept.push(candidate);
+	}
+	const allSkipped = kept.length === 0 && skipped.length === sequence.length;
+	if (skipped.length === 0) return {
+		sequence: [...sequence],
+		skipped: [],
+		allSkipped: false
+	};
+	if (kept.length === 0) return {
+		sequence: [...sequence],
+		skipped,
+		allSkipped
+	};
+	return {
+		sequence: kept,
+		skipped,
+		allSkipped: false
+	};
+}
+/** 目录过滤的 note：分两段写「提供方无可用模型（可能已被隐藏）」与「模型不在目录」，不混成一句。 */
+function catalogFilterNote(view) {
+	const hidden = view.skipped.filter((row) => row.reason === "provider-empty");
+	const missingCount = view.skipped.length - hidden.length;
+	const families = [...new Set(hidden.map((row) => row.provider))].join("、");
+	if (hidden.length === 0) return `跳过了 ${view.skipped.length} 个不在模型目录里的候选`;
+	if (missingCount === 0) return `跳过了 ${view.skipped.length} 个候选：所属提供方当前无可用模型（可能已被隐藏），已自动忽略：${families}`;
+	return `跳过了 ${view.skipped.length} 个候选：其中 ${hidden.length} 个所属提供方当前无可用模型（可能已被隐藏），已自动忽略：${families}；另有 ${missingCount} 个模型不在目录里`;
+}
+/**
+* 重档角色降级池：候选全灭（熔断→目录→额度三道过滤后一个不剩，含目录全 missing）时，
+* 用内置轻模型池兜底。池里每一项同样过三道过滤，顺序与主链一致；池的目录也全灭才拒绝
+* 派发，池全被额度过滤则回退为不过滤照常派（降级池本身是轻模型，与轻档全灭同一口径：
+* 不堵死任务）。模板里的角色候选永远优先，降级池只在全灭时启用。
+*/
+async function dispatchViaDegradePool(deps, catalogLlm, signal) {
+	const poolCatalog = await filterByCatalog(filterTripped(DEGRADE_POOL, deps.breakers).sequence, catalogLlm, signal);
+	if (poolCatalog.allMissing) throw new CollaborationError("INVALID_INPUT", `派发已拒绝：重模型候选全部不可用，内置降级池也全部不在宿主模型目录里（${poolCatalog.skipped.map((row) => `${row.provider}/${row.model}`).join("、")}），已无法创建子会话。请检查模型启用设置或恢复被隐藏的提供方后重试。`);
+	const poolQuota = await filterByQuota(poolCatalog.sequence, deps.modelQuotas, signal);
+	return { sequence: poolQuota.sequence.length > 0 ? [...poolQuota.sequence] : [...poolCatalog.sequence] };
 }
 function agentId(agent) {
 	if (typeof agent === "object" && agent !== null && typeof agent.id === "string") return agent.id;
@@ -1222,7 +1539,8 @@ function buildCollaborationTools(deps) {
 			random: deps.random,
 			breakers: deps.modelBreakers,
 			llm: deps.llm,
-			catalogLlm: deps.catalogLlm
+			catalogLlm: deps.catalogLlm,
+			modelQuotas: deps.modelQuotas
 		}),
 		{
 			name: "router_record_create",
@@ -1589,6 +1907,7 @@ function apply(ctx) {
 		modelBreakers: ctx.routerCollaboration.modelBreakers,
 		llm: ctx.routerCollaboration.getLlm,
 		catalogLlm: ctx.routerCollaboration.catalogLlm,
+		modelQuotas: ctx.routerCollaboration.modelQuotas,
 		random: ctx.routerCollaboration.nextDispatchRandom
 	}).map((definition) => ctx.tools.register(definition));
 	return () => {

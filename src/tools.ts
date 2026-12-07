@@ -15,6 +15,7 @@ import type { ChildModelRun } from './collaboration/model-switch.ts'
 import type { BreakerTable } from './collaboration/circuit-breaker.ts'
 import type { ModelCatalogLookup } from './collaboration/reasoning-effort.ts'
 import type { ModelListedLlm } from './collaboration/model-catalog.ts'
+import type { QuotaService } from './collaboration/quota.ts'
 
 /** 本入口的插件名（诊断显示用；装载行的 name 是带子路径说明符）。 */
 export const name = 'router-tools'
@@ -55,6 +56,8 @@ interface ToolsContext {
      * 缺席/读不到就照常派（判不了就不判）。
      */
     catalogLlm?: () => ModelListedLlm | undefined
+    /** 额度快照服务（共享单实例，可选）：派发时把「额度不足」的候选剔掉；缺席就不做额度过滤。 */
+    modelQuotas?: QuotaService
   }
   subagents?: Parameters<typeof buildCollaborationTools>[0]['subagents']
 }
@@ -76,6 +79,7 @@ export function apply(ctx: ToolsContext): () => void {
     modelBreakers: ctx.routerCollaboration.modelBreakers,
     llm: ctx.routerCollaboration.getLlm,
     catalogLlm: ctx.routerCollaboration.catalogLlm,
+    modelQuotas: ctx.routerCollaboration.modelQuotas,
     // 派发起点随机源：混入实例级单调计数 + 时间戳 + Math.random，让连续多次派发落到
     // 不同起点（默认 Math.random 只是兜底；测试注入自己的 random 钉死起点）。
     random: ctx.routerCollaboration.nextDispatchRandom,

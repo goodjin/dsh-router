@@ -15,7 +15,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 
-import { apply as entryApply, name as entryName, inject as entryInject } from '../../src/entry.ts'
+import { apply as entryApply, name as entryName, inject as entryInject, QUOTA_REFRESH_EFFECT_LABEL } from '../../src/entry.ts'
 import { apply as toolsApply, name as toolsName, inject as toolsInject, Config as toolsConfig } from '../../src/tools.ts'
 import { apply as contextApply, name as contextName, inject as contextInject, Config as contextConfig } from '../../src/context.ts'
 import { COLLABORATION_TOOL_NAMES } from '../../src/collaboration/tools.ts'
@@ -133,14 +133,16 @@ describe('host root service — bare package name, provides routerCollaboration,
     const providedNames = provided.map(([n]) => n)
     expect(providedNames).toContain('routerCollaboration')
     const face = provided.find(([n]) => n === 'routerCollaboration')![1] as {
-      records: { create: unknown }; roles: { save: unknown }; dataDir: string
+      records: { create: unknown }; roles: { save: unknown }; dataDir: string; modelQuotas: { refresh: unknown }
     }
     expect(face.dataDir).toBe('/tmp/router-entry-test')
     expect(typeof face.records.create).toBe('function')
     expect(typeof face.roles.save).toBe('function')
+    expect(typeof face.modelQuotas.refresh).toBe('function')
     expect(typeof dispose).toBe('function')
-    // 不注册任何旧业务 effect（无 scheduler/adjudicator/adoption/快照补刷）
-    expect(effects).toEqual([])
+    // 唯一的业务 effect：额度快照定时刷新（quota.ts 的 5 分钟保温）。
+    // 旧业务 effect 依旧不注册（无 scheduler/adjudicator/adoption/旧快照补刷）。
+    expect(effects).toEqual([QUOTA_REFRESH_EFFECT_LABEL])
   })
 
   it('apply with no config resolves default dataDir under DSH_HOME/router', () => {
