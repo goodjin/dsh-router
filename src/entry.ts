@@ -218,16 +218,19 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
   const warnSwitch = (error: unknown): void => {
     console.warn('[dsh-router] model switch failed:', error instanceof Error ? error.message : String(error))
   }
+  const warnQuotaLoad = (error: unknown): void => {
+    console.warn('[dsh-router] quota snapshot load failed:', error instanceof Error ? error.message : String(error))
+  }
 
   // 额度快照：装载时立即读一次（fire-and-forget 必须就地兜底）；后台每 5 分钟重读经
   // ctx.effect 挂定时器，卸载随 fiber 清掉。ctx.effect 缺席（如测试壳）就不起定时器，
-  // 装载读一次仍成立——两者失败都只告警，不挡装载、不挡派发。
-  void modelQuotas.refresh().catch(warnSwitch)
+  // 装载读一次仍成立——两者失败都只告警（用额度自己的前缀，别误归因成模型切换），不挡装载、不挡派发。
+  void modelQuotas.refresh().catch(warnQuotaLoad)
   try {
     const effectDisposer = ctx.effect?.(() => startQuotaRefresher(modelQuotas), QUOTA_REFRESH_EFFECT_LABEL)
     if (typeof effectDisposer === 'function') fibers.push({ dispose: effectDisposer as () => void })
   } catch (error) {
-    warnSwitch(error)
+    warnQuotaLoad(error)
   }
   track(ctx.inject?.(['llm'], (child) => {
     const llm = (child as { llm?: EntryLlmFace }).llm

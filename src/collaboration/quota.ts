@@ -32,7 +32,6 @@ import {
   quotaDirectory as pkgQuotaDirectory,
   readQuotaSnapshots,
   resolveDshHome as pkgResolveDshHome,
-  QUOTA_DIR_NAME,
   QUOTA_SCHEMA_VERSION,
   type QuotaReadProblem,
   type QuotaSnapshot,
@@ -49,7 +48,7 @@ export type {
   QuotaState,
   QuotaWindow,
 } from '@goodjin2/dsh-model-quota'
-export { QUOTA_SCHEMA_VERSION, QUOTA_DIR_NAME }
+export { QUOTA_SCHEMA_VERSION }
 
 /** 额度阈值（集中一处，便于以后调）：剩余比例、余额（单位 credit）、剩余次数。 */
 export const QUOTA_THRESHOLDS = {
@@ -73,6 +72,8 @@ export const QUOTA_CACHE_TTL_MS = 5 * 60_000
 export const QUOTA_STALE_AFTER_MS = 15 * 60_000
 /** 冷启动同步读一次的上限（毫秒）：超时按判不了处理，绝不拖住派发。 */
 export const QUOTA_READ_TIMEOUT_MS = 500
+/** 「确认无快照」负缓存的 TTL（毫秒）：TTL 内同 provider 不再重复全目录扫描。 */
+export const QUOTA_NEGATIVE_TTL_MS = 30_000
 
 export type QuotaJudgementReason = 'ratio' | 'balance' | 'uses'
 
@@ -279,6 +280,8 @@ export interface QuotaServiceOptions {
   refreshMs?: number
   staleAfterMs?: number
   readTimeoutMs?: number
+  /** 「确认无快照」负缓存 TTL（毫秒）；0 = 关闭负缓存（每次都扫）。 */
+  negativeTtlMs?: number
   /** 告警出口（缺省 console.warn，带 [dsh-router] 前缀，与熔断日志同风格）。 */
   warn?: (message: string) => void
   /** 读器注入（生产 = 共享包 readQuotaSnapshots；测试注入假读器）。 */
@@ -293,7 +296,8 @@ export interface QuotaService {
   snapshot(provider: string): QuotaSnapshot | undefined
   /**
    * 取快照：有缓存条目直接用；**完全没有**该 provider 的条目时同步读一次
-   * （带 readTimeoutMs 超时，超时/失败 → undefined）。绝不 reject、绝不长时间阻塞。
+   * （带 readTimeoutMs 超时，超时/失败 → undefined）；「确认没有」后进短 TTL 负缓存，
+   * TTL 内同 provider 不再重复扫描。绝不 reject、绝不长时间阻塞。
    */
   ensure(provider: string): Promise<QuotaSnapshot | undefined>
   /** 判定某候选此刻额度够不够（先 ensure 再走 judgeQuota）。绝不 reject。 */
@@ -312,21 +316,27 @@ export function createQuotaService(options: QuotaServiceOptions = {}): QuotaServ
   const thresholds = options.thresholds ?? QUOTA_THRESHOLDS
   const staleAfterMs = options.staleAfterMs ?? QUOTA_STALE_AFTER_MS
   const readTimeoutMs = options.readTimeoutMs ?? QUOTA_READ_TIMEOUT_MS
+  const negativeTtlMs = options.negativeTtlMs ?? QUOTA_NEGATIVE_TTL_MS
   const warn = options.warn ?? ((message: string) => { console.warn(`[dsh-router] ${message}`) })
 
   const cache = new Map<string, QuotaSnapshot>()
+  const negativeUntil = new Map<string, number>()
   let latestProblems: QuotaReadProblem[] = []
+  let lastWarnKey = ''
   let refreshing: Promise<void> | undefined
 
   const refresh = async (): Promise<void> => {
     const result = await reader({ home: options.home ?? resolveDshHome() })
     cache.clear()
+    negativeUntil.clear() // 负缓存在每次真实扫描后重置：下一位无快照的 provider 按需重建。
     for (const [provider, snapshot] of result.snapshots) cache.set(provider, snapshot)
     latestProblems = [...result.problems]
-    if (latestProblems.length > 0) {
-      const text = latestProblems.map((p) => `${p.file}: ${p.reason}`).join('; ')
-      warn(`额度快照读取问题（只影响对应 provider，判不了 → 放行）: ${text}`)
+    // 告警按内容去重：同一批坏文件在后台刷新间只喊一次，内容变了才再喊。
+    const warnKey = latestProblems.map((p) => `${p.file}:${p.reason}`).join(';')
+    if (latestProblems.length > 0 && warnKey !== lastWarnKey) {
+      warn(`额度快照读取问题（只影响对应 provider，判不了 → 放行）: ${latestProblems.map((p) => `${p.file}: ${p.reason}`).join('; ')}`)
     }
+    lastWarnKey = warnKey
   }
 
   const service: QuotaService = {
@@ -342,11 +352,17 @@ export function createQuotaService(options: QuotaServiceOptions = {}): QuotaServ
     ensure: async (provider) => {
       const cached = cache.get(provider)
       if (cached !== undefined) return cached
+      // 负缓存：TTL 内已确认「没有该 provider 的快照」就不重复全目录扫描（高频派发下
+      // 省掉无谓 IO 与重复告警）。只影响要不要再扫盘，不影响判定——读不到依旧放行。
+      const until = negativeUntil.get(provider)
+      if (until !== undefined && until > now()) return undefined
       try {
         await withTimeout(service.refresh(), readTimeoutMs, timers)
       } catch {
         // refresh 内部已全兜底；这里再兜一层，确保 ensure 绝不 reject。
       }
+      if (cache.has(provider)) return cache.get(provider)
+      negativeUntil.set(provider, now() + negativeTtlMs)
       return cache.get(provider)
     },
     judge: async (provider, model, at) => {

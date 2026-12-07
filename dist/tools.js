@@ -134,7 +134,9 @@ const NON_HEAVY_EXCLUSIONS = new Set([
 ]);
 /**
 * 已知轻模型 id（用于区分「混配告警」与「全未知告警」）：内置降级池 + 设计里四个
-* 轻档组的候选 id。命中与否只影响要不要告警，不影响档位（不进重族一律按轻处理）。
+* 轻档组的候选 id，外加 workbuddy 的 hy4free（免费档 Hy4，不在设计轻档组、但同为
+* 已知轻模型，出现时不应触发「全未知」告警）。命中与否只影响要不要告警，
+* 不影响档位（不进重族一律按轻处理）。
 */
 const KNOWN_LIGHT_IDS = new Set([
 	"step-5",
@@ -360,7 +362,7 @@ function composeDispatchInstruction(input) {
 function buildDispatchTool(deps) {
 	return {
 		name: "router_dispatch",
-		description: "按角色派发子会话（职责由代码注入子会话的系统提示词，不在初始指令里）。传入角色名（须已存在于角色库）、任务内容与派发方式；创建成功自动登记一条分工记录（关联子会话、待处理标签）。归属任务两种给法：给 taskId → 在该任务下派发；省略 taskId → 自动新建一条任务（taskTitle 必填；parentTaskId 可选，新任务作为它的子任务，通常传主任务）。spawn=轻装新建（默认，材料自足，子会话不继承你的对话历史）；continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述）。子会话用哪个模型由角色自己决定：取该角色模板的候选模型（角色 md 候选围栏），随机挑一个起点排成轮转顺序（从这一位开始逐个试，到头回到开头，第一个真正跑通的就是它），没配候选则按宿主默认；熔断中的模型会被跳过（按提供方+模型逐个记，出错后一段时间内不参与轮转与回退）；全部候选都在熔断中时仍按轮转派出，不堵死任务；派发时把不在模型目录里、以及额度不足的候选自动跳过（都不作为起点、不进回退链）；读不到额度的候选照常参与，不误杀；额度不足的候选不进本次序列，quota.skipped 写明跳过了谁、为什么；轻档角色候选全部没额度时回退为不过滤、照常派（quota.allSkipped 注明）；重模型全部不可用时自动降级到内置轻模型池，并在 quota.degraded 与分工记录正文首行注明；目录里「整组无可用模型（可能已被隐藏）」的候选按 provider-empty 归因、照写不剔除，隐藏取消后自动恢复可用；派发时不能指定模型（本工具不接受 provider/model）；推理强度按候选能力给：候选支持中等强度（medium）时才带 reasoningEffort，不支持或查不到就不带这一项（按该模型/通道自己的默认），避免子会话第一轮就被强度拒绝。rootSessionId 必须显式传入。",
+		description: "按角色派发子会话（职责由代码注入子会话的系统提示词，不在初始指令里）。传入角色名（须已存在于角色库）、任务内容与派发方式；创建成功自动登记一条分工记录（关联子会话、待处理标签）。归属任务两种给法：给 taskId → 在该任务下派发；省略 taskId → 自动新建一条任务（taskTitle 必填；parentTaskId 可选，新任务作为它的子任务，通常传主任务）。spawn=轻装新建（默认，材料自足，子会话不继承你的对话历史）；continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述）。子会话用哪个模型由角色自己决定：取该角色模板的候选模型（角色 md 候选围栏），随机挑一个起点排成轮转顺序（从这一位开始逐个试，到头回到开头，第一个真正跑通的就是它），没配候选则按宿主默认；熔断中的模型会被跳过（按提供方+模型逐个记，出错后一段时间内不参与轮转与回退）；全部候选都在熔断中时仍按轮转派出，不堵死任务；派发时把不在模型目录里、以及额度不足的候选自动跳过（都不作为起点、不进回退链）；读不到额度的候选照常参与，不误杀；额度不足的候选不进本次序列，quota.skipped 写明跳过了谁、为什么；轻档角色候选全部没额度时回退为不过滤、照常派（quota.allSkipped 注明）；重模型全部不可用时自动降级到内置轻模型池，并在 quota.degraded 与分工记录正文首行注明；提供方当前无可用模型（可能已被隐藏）的候选按 provider-empty 归因：角色模板里照写不动，本次派发序列中跳过，隐藏取消后自动恢复可用；派发时不能指定模型（本工具不接受 provider/model）；推理强度按候选能力给：候选支持中等强度（medium）时才带 reasoningEffort，不支持或查不到就不带这一项（按该模型/通道自己的默认），避免子会话第一轮就被强度拒绝。rootSessionId 必须显式传入。",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
@@ -896,12 +898,13 @@ async function filterByCatalog(sequence, catalog, signal) {
 	};
 	const kept = [];
 	const skipped = [];
-	const allHiddenOf = () => skipped.length > 0 && skipped.every((row) => row.reason === "provider-empty");
+	const allMissingOf = () => kept.length === 0 && skipped.length === sequence.length;
+	const allHiddenOf = () => allMissingOf() && skipped.every((row) => row.reason === "provider-empty");
 	for (const candidate of sequence) {
 		if (signal.aborted) return {
 			sequence: kept.length > 0 ? kept : [...sequence],
 			skipped,
-			allMissing: kept.length === 0 && skipped.length === sequence.length,
+			allMissing: allMissingOf(),
 			allHidden: allHiddenOf()
 		};
 		const models = await ensureModels(candidate.provider);
@@ -915,7 +918,7 @@ async function filterByCatalog(sequence, catalog, signal) {
 			console.log(`[dsh-router] 派发跳过：provider=${candidate.provider} model=${candidate.model} reason=${reason}`);
 		} else kept.push(candidate);
 	}
-	const allMissing = kept.length === 0 && skipped.length === sequence.length;
+	const allMissing = allMissingOf();
 	if (skipped.length === 0) return {
 		sequence: [...sequence],
 		skipped,
