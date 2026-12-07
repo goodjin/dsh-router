@@ -4,6 +4,7 @@ import { dirname, join, sep } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { lstatSync, readFileSync } from "node:fs";
+import { clearInterval, clearTimeout as clearTimeout$1, setInterval, setTimeout as setTimeout$1 } from "node:timers";
 
 //#region src/collaboration/types.ts
 /** 协作域统一错误。 */
@@ -3487,7 +3488,285 @@ function createModelSwitch(deps) {
 }
 
 //#endregion
+//#region src/collaboration/quota.ts
+/** 额度阈值（集中一处，便于以后调）：剩余比例、余额（单位 credit）、剩余次数。 */
+const QUOTA_THRESHOLDS = {
+	remainingFraction: .05,
+	balanceCredits: 100,
+	usesRemaining: 3
+};
+/** 后台重读节奏（毫秒）。 */
+const QUOTA_CACHE_TTL_MS = 5 * 6e4;
+/** 数据年龄超过这个值判不了（毫秒）。 */
+const QUOTA_STALE_AFTER_MS = 15 * 6e4;
+/** 冷启动同步读一次的上限（毫秒）：超时按判不了处理，绝不拖住派发。 */
+const QUOTA_READ_TIMEOUT_MS = 500;
+/** 快照目录名（相对 DSH_HOME）。 */
+const QUOTA_DIR_NAME = "model-quota";
+/** 快照 schema 版本：≠ 此值的文件整份忽略。 */
+const QUOTA_SCHEMA_VERSION = 1;
+const defaultTimers = {
+	setInterval(callback, ms) {
+		const handle = setInterval(callback, ms);
+		handle.unref?.();
+		return handle;
+	},
+	clearInterval(handle) {
+		clearInterval(handle);
+	},
+	setTimeout(callback, ms) {
+		const handle = setTimeout$1(callback, ms);
+		handle.unref?.();
+		return handle;
+	},
+	clearTimeout(handle) {
+		clearTimeout$1(handle);
+	}
+};
+const defaultFs = {
+	readdir: (path) => readdir(path),
+	readFile: (path) => readFile(path, "utf8")
+};
+function isRecord(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function finiteNumber(value) {
+	return typeof value === "number" && Number.isFinite(value) ? value : void 0;
+}
+/** 合法的剩余比例：有限数且落在 [0, 1]（越界是写方换算错了，忽略该窗，不猜）。 */
+function finiteFraction(value) {
+	const n = finiteNumber(value);
+	return n !== void 0 && n >= 0 && n <= 1 ? n : void 0;
+}
+/** 余额只有 unit === 'credit' 才参与判定；remaining 非有限数视为没有。 */
+function balanceRemaining(balance) {
+	if (!isRecord(balance) || balance.unit !== "credit") return void 0;
+	return finiteNumber(balance.remaining);
+}
+/** 解析宿主数据根：DSH_HOME 优先（非空字符串），缺省 ~/.dsh。 */
+function resolveDshHome(env = process.env) {
+	const value = env.DSH_HOME;
+	return typeof value === "string" && value.trim() !== "" ? value : join(homedir(), ".dsh");
+}
+/** 额度快照目录：`<DSH_HOME>/model-quota/`。router 只读；目录由写方创建。 */
+function quotaDirectory(home = resolveDshHome()) {
+	return join(home, QUOTA_DIR_NAME);
+}
+/** 数据是否过期：fetchedAt ?? writtenAt 为准，两者都缺 = 判不了（按过期处理）。 */
+function isStaleQuota(snapshot, now, staleAfterMs = QUOTA_STALE_AFTER_MS) {
+	const at = finiteNumber(snapshot.fetchedAt) ?? finiteNumber(snapshot.writtenAt);
+	if (at === void 0) return true;
+	return now - at > staleAfterMs;
+}
+/**
+* 候选模型该看哪些窗口：
+* - 有 groups 且命中某组 → 只看命中的组（不拿别的组的余量误杀）；
+* - 有 groups 但一组都不命中 → undefined（调用方判 unknown）；
+* - 没有 groups → 顶层 windows（缺 = 空数组）。
+*/
+function windowsForModel(snapshot, model) {
+	const groups = snapshot.groups;
+	if (Array.isArray(groups) && groups.length > 0) {
+		const matched = [];
+		let hit = false;
+		for (const group of groups) {
+			if (!isRecord(group)) continue;
+			const models = group.models;
+			if (Array.isArray(models) && models.some((id) => id === model)) {
+				hit = true;
+				if (Array.isArray(group.windows)) matched.push(...group.windows);
+			}
+		}
+		return hit ? matched : void 0;
+	}
+	return Array.isArray(snapshot.windows) ? snapshot.windows : [];
+}
+/** 可判窗口的剩余比例集合：丢掉 unlimited 与已重置（resetAt ≤ now）的窗。 */
+function judgableFractions(windows, now) {
+	const fractions = [];
+	for (const window of windows) {
+		if (!isRecord(window)) continue;
+		if (window.unlimited === true) continue;
+		const resetAt = finiteNumber(window.resetAt);
+		if (resetAt !== void 0 && resetAt <= now) continue;
+		const fraction = finiteFraction(window.remainingFraction);
+		if (fraction !== void 0) fractions.push(fraction);
+	}
+	return fractions;
+}
+/**
+* 判定某个候选模型此刻额度够不够（纯函数，测试直接喂快照）。
+*
+* 规则（按设计 2.3）：
+* 1. 快照缺 / 版本不符 / state 非 ok / 过期 → unknown；
+* 2. groups 命中才看该组；一组都不命中 → unknown；
+* 3. 窗口：丢掉已重置与 unlimited 的，取 remainingFraction **最小值**（最紧的窗），
+*    < 阈值 → insufficient 'ratio'；有可判窗口即由窗口定论；
+* 4. 没有可判窗口才看 balance（unit='credit'，< 阈值 → 'balance'）；
+* 5. 再看 usesRemaining（≤ 阈值 → 'uses'）；
+* 6. 都判不了 → unknown。
+*
+* 「读不到」与「额度为零」必须分开：state ok 且 remainingFraction 为 0 是明确的零，
+* 判不够；文件缺 / 坏 / 过期才是读不到，放行。
+*/
+function judgeQuota(snapshot, model, now = Date.now(), thresholds = QUOTA_THRESHOLDS, staleAfterMs = QUOTA_STALE_AFTER_MS) {
+	if (snapshot === void 0) return "unknown";
+	if (snapshot.schemaVersion !== QUOTA_SCHEMA_VERSION) return "unknown";
+	if (snapshot.state !== "ok") return "unknown";
+	if (isStaleQuota(snapshot, now, staleAfterMs)) return "unknown";
+	const windows = windowsForModel(snapshot, model);
+	if (windows === void 0) return "unknown";
+	const fractions = judgableFractions(windows, now);
+	if (fractions.length > 0) {
+		const lowest = Math.min(...fractions);
+		return lowest < thresholds.remainingFraction ? {
+			insufficient: "ratio",
+			observed: lowest
+		} : "sufficient";
+	}
+	const balance = balanceRemaining(snapshot.balance);
+	if (balance !== void 0) return balance < thresholds.balanceCredits ? {
+		insufficient: "balance",
+		observed: balance
+	} : "sufficient";
+	const uses = finiteNumber(snapshot.usesRemaining);
+	if (uses !== void 0) return uses <= thresholds.usesRemaining ? {
+		insufficient: "uses",
+		observed: uses
+	} : "sufficient";
+	return "unknown";
+}
+/**
+* 读快照目录下全部 *.json，逐文件容错：
+* 目录不存在（还没任何写方落盘）是正常冷状态，不算问题；坏 JSON / 缺 provider /
+* 版本不符只记 problem、不影响同目录其它文件；**缓存键取文件里的 provider 字段**，
+* 同一 provider 多份文件时后写者胜（按文件名排序，确定性）。
+*/
+async function readQuotaDir(directory, fs) {
+	const result = {
+		snapshots: /* @__PURE__ */ new Map(),
+		problems: []
+	};
+	let names;
+	try {
+		names = await fs.readdir(directory);
+	} catch (error) {
+		const code = error?.code;
+		if (code !== "ENOENT") result.problems.push(`readdir ${directory} failed (${code ?? "unknown"})`);
+		return result;
+	}
+	const jsonNames = names.filter((name$1) => name$1.endsWith(".json")).sort();
+	for (const name$1 of jsonNames) {
+		let raw;
+		try {
+			raw = await fs.readFile(join(directory, name$1));
+		} catch (error) {
+			const code = error?.code;
+			result.problems.push(`${name$1}: read failed (${code ?? "unknown"})`);
+			continue;
+		}
+		let parsed;
+		try {
+			parsed = JSON.parse(raw);
+		} catch {
+			result.problems.push(`${name$1}: invalid JSON`);
+			continue;
+		}
+		if (!isRecord(parsed)) {
+			result.problems.push(`${name$1}: not an object`);
+			continue;
+		}
+		const provider = typeof parsed.provider === "string" ? parsed.provider.trim() : "";
+		if (provider === "") {
+			result.problems.push(`${name$1}: missing provider`);
+			continue;
+		}
+		if (parsed.schemaVersion !== QUOTA_SCHEMA_VERSION) {
+			result.problems.push(`${name$1}: schemaVersion ${String(parsed.schemaVersion)} ≠ ${QUOTA_SCHEMA_VERSION}`);
+			continue;
+		}
+		if (typeof parsed.state !== "string") {
+			result.problems.push(`${name$1}: missing state`);
+			continue;
+		}
+		result.snapshots.set(provider, parsed);
+	}
+	return result;
+}
+function createQuotaService(options = {}) {
+	const directory = quotaDirectory(options.home);
+	const fs = options.fs ?? defaultFs;
+	const timers = options.timers ?? defaultTimers;
+	const now = options.now ?? Date.now;
+	const thresholds = options.thresholds ?? QUOTA_THRESHOLDS;
+	const staleAfterMs = options.staleAfterMs ?? QUOTA_STALE_AFTER_MS;
+	const readTimeoutMs = options.readTimeoutMs ?? QUOTA_READ_TIMEOUT_MS;
+	const warn$1 = options.warn ?? ((message) => {
+		console.warn(`[dsh-router] ${message}`);
+	});
+	const cache = /* @__PURE__ */ new Map();
+	let latestProblems = [];
+	let refreshing;
+	const refresh = async () => {
+		const result = await readQuotaDir(directory, fs);
+		cache.clear();
+		for (const [provider, snapshot] of result.snapshots) cache.set(provider, snapshot);
+		latestProblems = result.problems;
+		if (result.problems.length > 0) warn$1(`额度快照读取问题（只影响对应 provider，判不了 → 放行）: ${result.problems.join("; ")}`);
+	};
+	const service = {
+		directory,
+		snapshot: (provider) => cache.get(provider),
+		refresh: () => {
+			if (refreshing === void 0) refreshing = refresh().finally(() => {
+				refreshing = void 0;
+			});
+			return refreshing;
+		},
+		ensure: async (provider) => {
+			const cached = cache.get(provider);
+			if (cached !== void 0) return cached;
+			try {
+				await withTimeout(service.refresh(), readTimeoutMs, timers);
+			} catch {}
+			return cache.get(provider);
+		},
+		judge: async (provider, model, at) => {
+			return judgeQuota(await service.ensure(provider), model, at ?? now(), thresholds, staleAfterMs);
+		},
+		problems: () => latestProblems
+	};
+	return service;
+}
+/** 给一次查询包超时：挂起超过 timeoutMs → undefined（判不了），查询错误同样 → undefined。 */
+function withTimeout(query, timeoutMs, timers) {
+	let timer;
+	const expired = new Promise((resolve) => {
+		timer = timers.setTimeout(() => resolve(void 0), timeoutMs);
+	});
+	return Promise.race([query.then((value) => value, () => void 0), expired]).finally(() => {
+		timers.clearTimeout(timer);
+	});
+}
+/**
+* 起 5 分钟保温定时器，返回注销器（entry.ts 经 ctx.effect 注册，卸载即清）。
+* 首拍（装载时立即读一次）由 entry.ts 在注册 effect 之外自己做，不在这里。
+*/
+function startQuotaRefresher(service, options = {}) {
+	const timers = options.timers ?? defaultTimers;
+	const refreshMs = options.refreshMs ?? QUOTA_CACHE_TTL_MS;
+	const handle = timers.setInterval(() => {
+		service.refresh().catch(() => {});
+	}, refreshMs);
+	return () => {
+		timers.clearInterval(handle);
+	};
+}
+
+//#endregion
 //#region src/entry.ts
+/** 额度快照刷新 effect 的标签（host-entry 接线测试断言用）。 */
+const QUOTA_REFRESH_EFFECT_LABEL = "dsh-router quota snapshots";
 /** Loader 行与诊断里看到的插件名（裸包名，与 cordis.patch.yml 的行一致）。 */
 const name = "@goodjin2/dsh-router";
 /**
@@ -3508,6 +3787,7 @@ function apply(ctx, rawConfig) {
 	const runtime = createCollaborationRuntime({ dataDir: typeof config.dataDir === "string" ? config.dataDir : void 0 });
 	const childModelRuns = /* @__PURE__ */ new Map();
 	const modelBreakers = /* @__PURE__ */ new Map();
+	const modelQuotas = createQuotaService();
 	const nextDispatchRandom = createDispatchRandom();
 	const routerPrompt$1 = createRouterPromptService({ dataDir: runtime.dataDir });
 	let llmFace;
@@ -3525,6 +3805,7 @@ function apply(ctx, rawConfig) {
 		childModelRuns,
 		nextDispatchRandom,
 		modelBreakers,
+		modelQuotas,
 		getLlm: () => llmFace,
 		catalogLlm: () => llmFace
 	};
@@ -3561,6 +3842,13 @@ function apply(ctx, rawConfig) {
 	const warnSwitch = (error) => {
 		console.warn("[dsh-router] model switch failed:", error instanceof Error ? error.message : String(error));
 	};
+	modelQuotas.refresh().catch(warnSwitch);
+	try {
+		const effectDisposer = ctx.effect?.(() => startQuotaRefresher(modelQuotas), QUOTA_REFRESH_EFFECT_LABEL);
+		if (typeof effectDisposer === "function") fibers.push({ dispose: effectDisposer });
+	} catch (error) {
+		warnSwitch(error);
+	}
 	track(ctx.inject?.(["llm"], (child) => {
 		const llm = child.llm;
 		if (llm !== void 0 && typeof llm.listProviders === "function" && typeof llm.listModels === "function") llmFace = llm;
@@ -3620,5 +3908,5 @@ function apply(ctx, rawConfig) {
 }
 
 //#endregion
-export { Config, apply, inject, name };
+export { Config, QUOTA_REFRESH_EFFECT_LABEL, apply, inject, name };
 //# sourceMappingURL=entry.js.map
