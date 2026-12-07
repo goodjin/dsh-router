@@ -17,6 +17,7 @@ import type { BreakerTable } from './circuit-breaker.ts'
 import { buildCompactTool } from './compact.ts'
 import type { ModelCatalogLookup } from './reasoning-effort.ts'
 import type { ModelListedLlm } from './model-catalog.ts'
+import type { QuotaService } from './quota.ts'
 
 /** 面向模型的一个内容块（与宿主工具输出内容块同形）。 */
 export interface ToolContentBlock {
@@ -194,6 +195,8 @@ export function buildCollaborationTools(deps: {
   llm?: ModelCatalogLookup
   /** 宿主模型目录清单查询面（可选）：派发时把「不在目录里」的候选剔掉；读不到就照常派。 */
   catalogLlm?: () => ModelListedLlm | undefined
+  /** 额度快照服务（共享单实例，可选）：派发时把「额度不足」的候选剔掉；缺席就不做额度过滤。 */
+  modelQuotas?: QuotaService
 }): ToolDefinition[] {
   const { records, roles } = deps
   // 写后刷新：失败只告警，绝不把一次成功的写入变成失败（缓存下一拍会自愈）。
@@ -217,6 +220,7 @@ export function buildCollaborationTools(deps: {
       breakers: deps.modelBreakers,
       llm: deps.llm,
       catalogLlm: deps.catalogLlm,
+      modelQuotas: deps.modelQuotas,
     }),
     {
       name: 'router_record_create',

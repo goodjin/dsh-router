@@ -19,6 +19,37 @@ var CollaborationError = class extends Error {
 };
 
 //#endregion
+//#region src/collaboration/model-tiers.ts
+/**
+* 同前缀但**不是**重模型的 id，必须显式排除，免得被误认成重候选：
+* mmodel = MiniMax-M3.1-Flash、qmodel_latest = Qwen4-Max、jmodel = Step-5、
+* gfmodel = GLM-5.3-Flash、kmodel = Kimi-K2.8-preview（全部轻档）。
+*/
+const NON_HEAVY_EXCLUSIONS = new Set([
+	"mmodel",
+	"qmodel_latest",
+	"jmodel",
+	"gfmodel",
+	"kmodel"
+]);
+/**
+* 已知轻模型 id（用于区分「混配告警」与「全未知告警」）：内置降级池 + 设计里四个
+* 轻档组的候选 id。命中与否只影响要不要告警，不影响档位（不进重族一律按轻处理）。
+*/
+const KNOWN_LIGHT_IDS = new Set([
+	"step-5",
+	"step-5-preview",
+	"iquest-q1",
+	"qwen4-max",
+	"mimo-v2.6-pro",
+	"hy4std",
+	"hy4free",
+	"hy4",
+	"gemini-4-argon",
+	...NON_HEAVY_EXCLUSIONS
+]);
+
+//#endregion
 //#region src/collaboration/circuit-breaker.ts
 /**
 * 模型熔断：某个模型出错后，在一段熔断期内把它从候选轮转与回退链里剔掉。

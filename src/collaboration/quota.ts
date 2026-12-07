@@ -1,41 +1,55 @@
 /**
- * 额度快照读取与判定（本模块只做「读取 + 缓存 + 判定」，不接入派发流程）。
+ * 额度快照读取与判定（router 侧）。判定本模块做；解析与归一化用共享包——契约只有一份真相源。
  *
  * 数据源：各模型行插件把额度快照落盘到 `${DSH_HOME:-~/.dsh}/model-quota/<slug>.json`
- * （契约见设计记录 45eb063e 1.2 节与补遗 f4c09d82 1.3 节：schemaVersion=1、provider、
- * state 四态 ok/no-credentials/no-data/error、windows[].remainingFraction 0..1、
+ * （写侧与格式契约见 @goodjin2/dsh-model-quota 的 README；provider、state 四态
+ * ok/no-credentials/no-data/error、windows[].remainingFraction 0..1、
  * balance{remaining,unit:'credit'}、usesRemaining、groups[]）。router 只读不写；
- * **只认文件里的 provider 字段，不信文件名**——provider id 带 `:` 不能当文件名，
- * 让 router 维护「文件名 ↔ provider」映射会把每家起名漂移变成 router 的 bug。
+ * 只认文件里的 provider 字段，不信文件名——这一条由共享包的 readQuotaSnapshots 保证。
+ *
+ * 读取与归一化（readQuotaSnapshots / normalizeSnapshot）来自共享包
+ * `@goodjin2/dsh-model-quota`（link: devDependency + 构建期内联，运行时零依赖）；
+ * 写侧与读侧过同一份 normalizeSnapshot，字段口径不会各写各的。router 自己的
+ * 额度缓存（内存 Map + 5 分钟保温 + 冷启动同步读）仍留在本仓——共享包无模块级
+ * 可变状态是硬约束，带状态的东西留在消费仓。
  *
  * 缓存：内存里一份 provider → 快照（与熔断表 modelBreakers 同款的共享单实例接法，
- * 挂根服务 face 供后续派发接入取用）。装载时立即读一次；后台每 5 分钟重读
+ * 挂根服务 face 供派发过滤链取用）。装载时立即读一次；后台每 5 分钟重读
  * （定时器由 entry.ts 经 ctx.effect 注册，返回注销器，卸载即清）。某 provider 完全
  * 没有缓存条目时，ensure() 同步读一次，带 500ms 超时（写法照 dispatch.ts 的 withTimeout：
  * 过期 promise 只 resolve 不 reject、查询错误先吃掉再判、timer unref、结算即清），
  * 超时按判不了处理，绝不阻塞调用方。数据年龄超过 15 分钟判不了（新鲜度按
  * fetchedAt ?? writtenAt，严格大于判定——贴线的快照如 grok 15 分钟节流不算过期）。
  *
- * 判定（judgeQuota，纯函数）：**「读不到」与「额度为零」必须分开**——只有明确读到
- * 余量低于阈值才算不够；state 非 ok / 版本不符 / 过期 / 文件缺 / 组不命中一律
- * unknown（放行）。默认放行是刻意的：额度是事前预判（可能过期、可能误判），
- * 误杀比放行更糟；删掉 model-quota 目录即整体回滚（行为等价没有本模块）。
- *
- * 与派发过滤链（dispatch.ts 的 filterTripped / filterByCatalog）互不调用；派发接入
- * 是后续分工。读侧解析目前自含；共享包 @goodjin2/dsh-model-quota 落地后，其
- * readQuotaSnapshots / normalizeSnapshot 可替换本文件的 readQuotaDir（契约单一真相源），
- * service 与 judgeQuota 的对外接口不变。
+ * 判定（judgeQuota，纯函数）：**「读不到」与「额度为零」必须分开**；口径是
+ * **逐项检查**——所有可判量（窗口比例 / 余额 / 剩余次数）逐项与阈值比，任一低于
+ * 阈值即判不够（带是哪一项、观测值多少）；state 非 ok / 版本不符 / 过期 / 文件缺 /
+ * 组不命中一律 unknown（放行）。默认放行是刻意的：额度是事前预判（可能过期、可能
+ * 误判），误杀比放行更糟；删掉 model-quota 目录即整体回滚（行为等价没有本模块）。
  */
 
-import { readFile as nodeReadFile, readdir as nodeReaddir } from 'node:fs/promises'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
 import {
-  clearInterval as nodeClearInterval,
-  clearTimeout as nodeClearTimeout,
-  setInterval as nodeSetInterval,
-  setTimeout as nodeSetTimeout,
-} from 'node:timers'
+  quotaDirectory as pkgQuotaDirectory,
+  readQuotaSnapshots,
+  resolveDshHome as pkgResolveDshHome,
+  QUOTA_DIR_NAME,
+  QUOTA_SCHEMA_VERSION,
+  type QuotaReadProblem,
+  type QuotaSnapshot,
+  type QuotaWindow,
+} from '@goodjin2/dsh-model-quota'
+import { clearInterval as nodeClearInterval, clearTimeout as nodeClearTimeout, setInterval as nodeSetInterval, setTimeout as nodeSetTimeout } from 'node:timers'
+
+/** 快照形状与常量以共享包为唯一契约来源，这里原样再出口类型，消费方不用直接 import 包。 */
+export type {
+  QuotaBalance,
+  QuotaGroup,
+  QuotaReadProblem,
+  QuotaSnapshot,
+  QuotaState,
+  QuotaWindow,
+} from '@goodjin2/dsh-model-quota'
+export { QUOTA_SCHEMA_VERSION, QUOTA_DIR_NAME }
 
 /** 额度阈值（集中一处，便于以后调）：剩余比例、余额（单位 credit）、剩余次数。 */
 export const QUOTA_THRESHOLDS = {
@@ -59,60 +73,14 @@ export const QUOTA_CACHE_TTL_MS = 5 * 60_000
 export const QUOTA_STALE_AFTER_MS = 15 * 60_000
 /** 冷启动同步读一次的上限（毫秒）：超时按判不了处理，绝不拖住派发。 */
 export const QUOTA_READ_TIMEOUT_MS = 500
-/** 快照目录名（相对 DSH_HOME）。 */
-export const QUOTA_DIR_NAME = 'model-quota'
-/** 快照 schema 版本：≠ 此值的文件整份忽略。 */
-export const QUOTA_SCHEMA_VERSION = 1
 
-/** 快照四态（与写方契约一致；未知状态按「非 ok」判不了处理）。 */
-export type QuotaState = 'ok' | 'no-credentials' | 'no-data' | 'error'
-
-/** 一个额度窗口。字段在判定处逐一校验，不信任盘上数据的形状。 */
-export interface QuotaWindow {
-  kind?: string
-  /** 0..1 的**剩余**比例（方向知识在写方）。 */
-  remainingFraction?: number
-  /** 重置时刻（epoch ms）；≤ now 视为已重置，整窗忽略。 */
-  resetAt?: number
-  /** true 表示该窗不限额，不参与判定。 */
-  unlimited?: boolean
-}
-
-/** 积分/余额。unit 本版只认 'credit'，未知单位不参与判定。 */
-export interface QuotaBalance {
-  remaining: number
-  unit: string
-}
-
-/** 按模型族分账的提供方（如 antigravity 的 gemini / 3p）才有。 */
-export interface QuotaGroup {
-  id?: string
-  models: string[]
-  windows?: QuotaWindow[]
-}
-
-/** 一份额度快照（盘上 JSON 的形状；字段有效性在判定处校验）。 */
-export interface QuotaSnapshot {
-  schemaVersion: number
-  provider: string
-  source?: string
-  state: QuotaState
-  stateDetail?: string
-  /** 数据取自上游的时刻（epoch ms）；新鲜度唯一依据。 */
-  fetchedAt?: number
-  /** 落盘时刻（epoch ms）；排障用，fetchedAt 缺失时兜底。 */
-  writtenAt?: number
-  windows?: QuotaWindow[]
-  balance?: QuotaBalance
-  usesRemaining?: number
-  groups?: QuotaGroup[]
-}
+export type QuotaJudgementReason = 'ratio' | 'balance' | 'uses'
 
 /** 判定结果：够 / 不够（带原因与观测值）/ 判不了。 */
 export type QuotaJudgement =
   | 'sufficient'
   | 'unknown'
-  | { insufficient: 'ratio' | 'balance' | 'uses'; observed: number }
+  | { insufficient: QuotaJudgementReason; observed: number }
 
 /** 定时器注入面（测试用假时钟；生产用 node:timers 且 unref）。 */
 export interface QuotaTimers {
@@ -122,11 +90,13 @@ export interface QuotaTimers {
   clearTimeout(handle: unknown): void
 }
 
-/** 文件系统注入面（测试用假 fs / 挂起 fs；生产用 node:fs/promises）。 */
-export interface QuotaFs {
-  readdir(path: string): Promise<string[]>
-  readFile(path: string): Promise<string>
-}
+/** 读快照目录的注入面：生产走共享包 readQuotaSnapshots，测试注入假读器（挂起 / 计数）。 */
+export type QuotaSnapshotReader = (options: { home: string }) => Promise<{
+  snapshots: Map<string, QuotaSnapshot>
+  problems: readonly QuotaReadProblem[]
+}>
+
+const defaultReader: QuotaSnapshotReader = ({ home }) => readQuotaSnapshots({ home })
 
 const defaultTimers: QuotaTimers = {
   setInterval(callback, ms) {
@@ -147,13 +117,9 @@ const defaultTimers: QuotaTimers = {
   },
 }
 
-const defaultFs: QuotaFs = {
-  readdir: (path) => nodeReaddir(path),
-  readFile: (path) => nodeReadFile(path, 'utf8'),
-}
-
 /* ------------------------------------------------------------------ */
-/* 小工具：不信任盘上数据，逐字段收窄。                                  */
+/* 小工具：不信任数据形状，逐字段收窄（共享包归一化后的快照字段可信，     */
+/* 纯函数 judgeQuota 也接受外部喂的任意对象，这里仍防御）。               */
 /* ------------------------------------------------------------------ */
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -180,15 +146,18 @@ function balanceRemaining(balance: unknown): number | undefined {
 /* 路径                                                                 */
 /* ------------------------------------------------------------------ */
 
-/** 解析宿主数据根：DSH_HOME 优先（非空字符串），缺省 ~/.dsh。 */
+/** 解析宿主数据根：DSH_HOME 优先（非空字符串），缺省 ~/.dsh。实现在共享包（单一来源）。 */
 export function resolveDshHome(env: { DSH_HOME?: unknown } = process.env): string {
-  const value = env.DSH_HOME
-  return typeof value === 'string' && value.trim() !== '' ? value : join(homedir(), '.dsh')
+  const normalized: Record<string, string> = {}
+  for (const [key, value] of Object.entries(env)) {
+    if (typeof value === 'string') normalized[key] = value
+  }
+  return pkgResolveDshHome(normalized)
 }
 
 /** 额度快照目录：`<DSH_HOME>/model-quota/`。router 只读；目录由写方创建。 */
 export function quotaDirectory(home: string = resolveDshHome()): string {
-  return join(home, QUOTA_DIR_NAME)
+  return pkgQuotaDirectory({ home })
 }
 
 /* ------------------------------------------------------------------ */
@@ -237,12 +206,12 @@ function windowsForModel(
 /** 可判窗口的剩余比例集合：丢掉 unlimited 与已重置（resetAt ≤ now）的窗。 */
 function judgableFractions(windows: ReadonlyArray<QuotaWindow>, now: number): number[] {
   const fractions: number[] = []
-  for (const window of windows) {
-    if (!isRecord(window)) continue
-    if (window.unlimited === true) continue
-    const resetAt = finiteNumber(window.resetAt)
+  for (const quotaWindow of windows) {
+    if (!isRecord(quotaWindow)) continue
+    if (quotaWindow.unlimited === true) continue
+    const resetAt = finiteNumber(quotaWindow.resetAt)
     if (resetAt !== undefined && resetAt <= now) continue
-    const fraction = finiteFraction(window.remainingFraction)
+    const fraction = finiteFraction(quotaWindow.remainingFraction)
     if (fraction !== undefined) fractions.push(fraction)
   }
   return fractions
@@ -251,17 +220,18 @@ function judgableFractions(windows: ReadonlyArray<QuotaWindow>, now: number): nu
 /**
  * 判定某个候选模型此刻额度够不够（纯函数，测试直接喂快照）。
  *
- * 规则（按设计 2.3）：
+ * 规则（逐项检查，任一可判量低于阈值即判不够）：
  * 1. 快照缺 / 版本不符 / state 非 ok / 过期 → unknown；
  * 2. groups 命中才看该组；一组都不命中 → unknown；
- * 3. 窗口：丢掉已重置与 unlimited 的，取 remainingFraction **最小值**（最紧的窗），
- *    < 阈值 → insufficient 'ratio'；有可判窗口即由窗口定论；
- * 4. 没有可判窗口才看 balance（unit='credit'，< 阈值 → 'balance'）；
- * 5. 再看 usesRemaining（≤ 阈值 → 'uses'）；
- * 6. 都判不了 → unknown。
+ * 3. 窗口比例：丢掉已重置与 unlimited 的，取 remainingFraction **最小值**，
+ *    < 阈值 → { insufficient: 'ratio', observed }；
+ * 4. 余额（unit='credit'）：< 阈值 → { insufficient: 'balance', observed }；
+ * 5. 剩余次数：≤ 阈值 → { insufficient: 'uses', observed }；
+ * 6. 三项都过线且至少一项可判 → sufficient；一项可判量都没有 → unknown。
  *
- * 「读不到」与「额度为零」必须分开：state ok 且 remainingFraction 为 0 是明确的零，
- * 判不够；文件缺 / 坏 / 过期才是读不到，放行。
+ * 「读不到」与「额度为零」必须分开：state ok 且余量为 0 是明确的零，判不够；
+ * 文件缺 / 坏 / 过期才是读不到，放行。逐项检查的理由：一家同时有窗口和余额时，
+ * 窗口够用但余额见底也该换——只看第一项会漏。
  */
 export function judgeQuota(
   snapshot: QuotaSnapshot | undefined,
@@ -277,92 +247,23 @@ export function judgeQuota(
   const windows = windowsForModel(snapshot, model)
   if (windows === undefined) return 'unknown'
   const fractions = judgableFractions(windows, now)
+  let judgable = false
   if (fractions.length > 0) {
+    judgable = true
     const lowest = Math.min(...fractions)
-    return lowest < thresholds.remainingFraction
-      ? { insufficient: 'ratio', observed: lowest }
-      : 'sufficient'
+    if (lowest < thresholds.remainingFraction) return { insufficient: 'ratio', observed: lowest }
   }
   const balance = balanceRemaining(snapshot.balance)
   if (balance !== undefined) {
-    return balance < thresholds.balanceCredits
-      ? { insufficient: 'balance', observed: balance }
-      : 'sufficient'
+    judgable = true
+    if (balance < thresholds.balanceCredits) return { insufficient: 'balance', observed: balance }
   }
   const uses = finiteNumber(snapshot.usesRemaining)
   if (uses !== undefined) {
-    return uses <= thresholds.usesRemaining
-      ? { insufficient: 'uses', observed: uses }
-      : 'sufficient'
+    judgable = true
+    if (uses <= thresholds.usesRemaining) return { insufficient: 'uses', observed: uses }
   }
-  return 'unknown'
-}
-
-/* ------------------------------------------------------------------ */
-/* 目录读取                                                             */
-/* ------------------------------------------------------------------ */
-
-interface ReadResult {
-  snapshots: Map<string, QuotaSnapshot>
-  problems: string[]
-}
-
-/**
- * 读快照目录下全部 *.json，逐文件容错：
- * 目录不存在（还没任何写方落盘）是正常冷状态，不算问题；坏 JSON / 缺 provider /
- * 版本不符只记 problem、不影响同目录其它文件；**缓存键取文件里的 provider 字段**，
- * 同一 provider 多份文件时后写者胜（按文件名排序，确定性）。
- */
-async function readQuotaDir(directory: string, fs: QuotaFs): Promise<ReadResult> {
-  const result: ReadResult = { snapshots: new Map(), problems: [] }
-  let names: string[]
-  try {
-    names = await fs.readdir(directory)
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException | undefined)?.code
-    if (code !== 'ENOENT') {
-      // 读不了目录（权限等）≠ 没有数据：记一条 problem；无论哪种，本轮都判不了 → 放行。
-      result.problems.push(`readdir ${directory} failed (${code ?? 'unknown'})`)
-    }
-    return result
-  }
-  const jsonNames = names.filter((name) => name.endsWith('.json')).sort()
-  for (const name of jsonNames) {
-    let raw: string
-    try {
-      raw = await fs.readFile(join(directory, name))
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException | undefined)?.code
-      result.problems.push(`${name}: read failed (${code ?? 'unknown'})`)
-      continue
-    }
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(raw)
-    } catch {
-      result.problems.push(`${name}: invalid JSON`)
-      continue
-    }
-    if (!isRecord(parsed)) {
-      result.problems.push(`${name}: not an object`)
-      continue
-    }
-    const provider = typeof parsed.provider === 'string' ? parsed.provider.trim() : ''
-    if (provider === '') {
-      result.problems.push(`${name}: missing provider`)
-      continue
-    }
-    if (parsed.schemaVersion !== QUOTA_SCHEMA_VERSION) {
-      result.problems.push(`${name}: schemaVersion ${String(parsed.schemaVersion)} ≠ ${QUOTA_SCHEMA_VERSION}`)
-      continue
-    }
-    if (typeof parsed.state !== 'string') {
-      result.problems.push(`${name}: missing state`)
-      continue
-    }
-    result.snapshots.set(provider, parsed as unknown as QuotaSnapshot)
-  }
-  return result
+  return judgable ? 'sufficient' : 'unknown'
 }
 
 /* ------------------------------------------------------------------ */
@@ -380,7 +281,8 @@ export interface QuotaServiceOptions {
   readTimeoutMs?: number
   /** 告警出口（缺省 console.warn，带 [dsh-router] 前缀，与熔断日志同风格）。 */
   warn?: (message: string) => void
-  fs?: QuotaFs
+  /** 读器注入（生产 = 共享包 readQuotaSnapshots；测试注入假读器）。 */
+  reader?: QuotaSnapshotReader
   timers?: QuotaTimers
 }
 
@@ -398,13 +300,13 @@ export interface QuotaService {
   judge(provider: string, model: string, now?: number): Promise<QuotaJudgement>
   /** 重读快照目录（后台定时器与测试用）。绝不 reject；失败只告警。 */
   refresh(): Promise<void>
-  /** 最近一次 refresh 发现的问题（只含文件名与原因，不含文件内容）。 */
-  problems(): readonly string[]
+  /** 最近一次 refresh 发现的问题（只含文件名/归因/脱敏说明，不含文件内容）。 */
+  problems(): readonly QuotaReadProblem[]
 }
 
 export function createQuotaService(options: QuotaServiceOptions = {}): QuotaService {
   const directory = quotaDirectory(options.home)
-  const fs = options.fs ?? defaultFs
+  const reader = options.reader ?? defaultReader
   const timers = options.timers ?? defaultTimers
   const now = options.now ?? Date.now
   const thresholds = options.thresholds ?? QUOTA_THRESHOLDS
@@ -413,16 +315,17 @@ export function createQuotaService(options: QuotaServiceOptions = {}): QuotaServ
   const warn = options.warn ?? ((message: string) => { console.warn(`[dsh-router] ${message}`) })
 
   const cache = new Map<string, QuotaSnapshot>()
-  let latestProblems: string[] = []
+  let latestProblems: QuotaReadProblem[] = []
   let refreshing: Promise<void> | undefined
 
   const refresh = async (): Promise<void> => {
-    const result = await readQuotaDir(directory, fs)
+    const result = await reader({ home: options.home ?? resolveDshHome() })
     cache.clear()
     for (const [provider, snapshot] of result.snapshots) cache.set(provider, snapshot)
-    latestProblems = result.problems
-    if (result.problems.length > 0) {
-      warn(`额度快照读取问题（只影响对应 provider，判不了 → 放行）: ${result.problems.join('; ')}`)
+    latestProblems = [...result.problems]
+    if (latestProblems.length > 0) {
+      const text = latestProblems.map((p) => `${p.file}: ${p.reason}`).join('; ')
+      warn(`额度快照读取问题（只影响对应 provider，判不了 → 放行）: ${text}`)
     }
   }
 

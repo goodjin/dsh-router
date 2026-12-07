@@ -477,6 +477,12 @@ export function createModelSwitch(deps: ModelSwitchDeps): ModelSwitchController 
       let chosen = -1
       let selectError: unknown
       const skipped: RoleModelCandidate[] = []
+      // 运行中回退链**不做额度快照过滤**（有意保持现状）：回退发生在子会话已经跑起来之后，
+      // 目的是「别让任务停」。额度快照可能过期或误判（方向未确认的家就是现实例子），误杀会把
+      // 可用候选剔掉、直接落进「受阻」——比留在原模型更糟。真没额度时上游会返回 QUOTA 错误，
+      // 那是事后事实，tripBreaker 会按错误自带的重置时间记入熔断，后续回退自然跳过。
+      // 分工：事前预判（dispatch.ts 的 filterByQuota）只管派发起点与本次序列的起点选择；
+      // 事后事实（熔断）管运行中回退。
       for (let index = run.index + 1; index < run.sequence.length; index++) {
         if (signal.aborted || run.phase !== 'switching') return
         const candidate = run.sequence[index]!
