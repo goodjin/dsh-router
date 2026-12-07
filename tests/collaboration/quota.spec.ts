@@ -3,8 +3,9 @@
  *
  * 覆盖两条线：
  *  - judgeQuota（纯函数）：「读不到」一律 unknown（缺文件 / 版本不符 / state 非 ok / 过期 /
- *    组不命中），「额度为零」才判不够；判定口径为**逐项检查**（比例 / 余额 / 次数各自与阈值
- *    比，任一低于阈值即判不够，带原因与观测值）；阈值边界（0.05 / 100 / 3）；多窗口取最小；
+ *    组不命中），「额度为零」才判不够；判定口径为**窗口优先**（有可判窗口时以窗口定论、
+ *    balance / uses 不参与；一个可判窗口都没有才看 balance / uses；任一低于阈值即判不够，
+ *    带原因与观测值）；阈值边界（0.05 / 100 / 3）；多窗口取最小；
  *    已重置与 unlimited 的窗口忽略；groups 命中只看该组。
  *  - 服务（createQuotaService / startQuotaRefresher）：读侧走共享包 readQuotaSnapshots
  *    （测试注入假读器），目录缺失不抛、坏文件问题列表、认文件里的 provider、冷缓存同步读
@@ -96,15 +97,39 @@ describe('judgeQuota 判定（纯函数）', () => {
     expect(judgeQuota(snapshot({ windows: [], usesRemaining: 4 }), 'm', NOW)).toBe('sufficient')
   })
 
-  it('逐项检查：窗口过线但余额见底 → 判不够（balance）；窗口不足优先报 ratio', () => {
-    // 窗口够用但余额见底也该换（用户的口径：余量很少就提前换）。
-    expect(judgeQuota(snapshot({ windows: [{ kind: 'five-hour', remainingFraction: 0.5 }], balance: { remaining: 1, unit: 'credit' } }), 'm', NOW)).toEqual({ insufficient: 'balance', observed: 1 })
-    // 次数见底同样单独判。
-    expect(judgeQuota(snapshot({ windows: [{ kind: 'five-hour', remainingFraction: 0.5 }], usesRemaining: 1 }), 'm', NOW)).toEqual({ insufficient: 'uses', observed: 1 })
-    // 比例不足优先报告（观测的是最紧的窗）。
+  it('窗口优先：有可判窗口即由窗口定论，balance / uses 不参与；窗口不足报 ratio', () => {
+    // 窗口过线 → sufficient，尽管余额见底：余额可能是与窗口无关的预付池（minimax 真实例子），
+    // 拿它剔掉窗口健康的提供方是误杀；真没额度时上游会返 QUOTA 错误、由熔断处理。
+    expect(judgeQuota(snapshot({ windows: [{ kind: 'five-hour', remainingFraction: 0.5 }], balance: { remaining: 1, unit: 'credit' } }), 'm', NOW)).toBe('sufficient')
+    expect(judgeQuota(snapshot({ windows: [{ kind: 'five-hour', remainingFraction: 0.5 }], usesRemaining: 1 }), 'm', NOW)).toBe('sufficient')
+    // 窗口不足 → insufficient ratio（观测最紧的窗），即便余额同样见底。
     expect(judgeQuota(snapshot({ windows: [{ kind: 'five-hour', remainingFraction: 0.02 }], balance: { remaining: 1, unit: 'credit' } }), 'm', NOW)).toEqual({ insufficient: 'ratio', observed: 0.02 })
     // 三项都过线且可判 → sufficient。
     expect(judgeQuota(snapshot({ windows: [{ kind: 'five-hour', remainingFraction: 0.5 }], balance: { remaining: 1000, unit: 'credit' }, usesRemaining: 10 }), 'm', NOW)).toBe('sufficient')
+  })
+
+  it('minimax 真实落盘形状：窗口 13%/45% 健康 + 积分余额 0（预付池）→ sufficient，不误杀', () => {
+    // ~/.dsh/model-quota/minimax.json 的真实形状（2026-12-07）：「任一低于阈值即不够」的
+    // 旧口径会把窗口还很健康的这家整个剔掉；窗口优先口径下判定放行。
+    const minimax = snapshot({
+      provider: 'acp:acp-minimax',
+      windows: [
+        { kind: 'five-hour', remainingFraction: 0.13 },
+        { kind: 'weekly', remainingFraction: 0.45 },
+      ],
+      balance: { remaining: 0, unit: 'credit' },
+    })
+    expect(judgeQuota(minimax, 'MiniMax-M4', NOW)).toBe('sufficient')
+    // 同形状、窗口真的见底时仍判不够（窗口优先 ≠ 无视窗口）。
+    const drained = snapshot({
+      provider: 'acp:acp-minimax',
+      windows: [
+        { kind: 'five-hour', remainingFraction: 0.13 },
+        { kind: 'weekly', remainingFraction: 0.02 },
+      ],
+      balance: { remaining: 0, unit: 'credit' },
+    })
+    expect(judgeQuota(drained, 'MiniMax-M4', NOW)).toEqual({ insufficient: 'ratio', observed: 0.02 })
   })
 
   it('多窗口取最小值（最紧的窗定论）', () => {
