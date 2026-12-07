@@ -163,7 +163,8 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       '读不到额度的候选照常参与，不误杀；额度不足的候选不进本次序列，quota.skipped 写明跳过了谁、为什么；' +
       '轻档角色候选全部没额度时回退为不过滤、照常派（quota.allSkipped 注明）；' +
       '重模型全部不可用时自动降级到内置轻模型池，并在 quota.degraded 与分工记录正文首行注明；' +
-      '目录里「整组无可用模型（可能已被隐藏）」的候选按 provider-empty 归因、照写不剔除，隐藏取消后自动恢复可用；' +
+      '提供方当前无可用模型（可能已被隐藏）的候选按 provider-empty 归因：角色模板里照写不动，' +
+      '本次派发序列中跳过，隐藏取消后自动恢复可用；' +
       '派发时不能指定模型（本工具不接受 provider/model）；推理强度按候选能力给：候选支持中等强度（medium）时才带 reasoningEffort，' +
       '不支持或查不到就不带这一项（按该模型/通道自己的默认），避免子会话第一轮就被强度拒绝。' +
       'rootSessionId 必须显式传入。',
@@ -668,10 +669,13 @@ async function filterByCatalog(
   }
   const kept: RoleModelCandidate[] = []
   const skipped: Array<{ provider: string; model: string; reason: CatalogSkipReason }> = []
-  const allHiddenOf = (): boolean => skipped.length > 0 && skipped.every((row) => row.reason === 'provider-empty')
+  // allHidden 与 allMissing 同一口径（中止路径与正常收尾共用）：只有「全部候选都被跳过
+  // 且跳过原因全是提供方无可用模型」才为真；kept 还有候选时一律 false。
+  const allMissingOf = (): boolean => kept.length === 0 && skipped.length === sequence.length
+  const allHiddenOf = (): boolean => allMissingOf() && skipped.every((row) => row.reason === 'provider-empty')
   for (const candidate of sequence) {
     if (signal.aborted) {
-      return { sequence: kept.length > 0 ? kept : [...sequence], skipped, allMissing: kept.length === 0 && skipped.length === sequence.length, allHidden: allHiddenOf() }
+      return { sequence: kept.length > 0 ? kept : [...sequence], skipped, allMissing: allMissingOf(), allHidden: allHiddenOf() }
     }
     // 判定走唯一口径（judgeListed）：missing 剔除；present / unreadable 保留。
     const models = await ensureModels(candidate.provider)
@@ -688,7 +692,7 @@ async function filterByCatalog(
     }
   }
   // 全部候选被跳过 = 一个都不剩 = allMissing。skipped 覆盖全体候选（含判不了不会被跳）。
-  const allMissing = kept.length === 0 && skipped.length === sequence.length
+  const allMissing = allMissingOf()
   if (skipped.length === 0) return { sequence: [...sequence], skipped, allMissing: false, allHidden: false }
   if (kept.length === 0) return { sequence: [...sequence], skipped, allMissing, allHidden: allHiddenOf() }
   return { sequence: kept, skipped, allMissing: false, allHidden: false }

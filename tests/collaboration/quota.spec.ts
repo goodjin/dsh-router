@@ -345,3 +345,86 @@ describe('路径与常量（阈值集中一处的回归 tripwire）', () => {
     expect(QUOTA_SCHEMA_VERSION).toBe(1)
   })
 })
+
+describe('负缓存与告警去重（评审修复）', () => {
+  it('确认无快照后 TTL 内不再扫描；TTL 过后重扫（读器计数）', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'router-quota-neg-'))
+    try {
+      let current = NOW
+      let reads = 0
+      const service = createQuotaService({
+        home,
+        now: () => current,
+        reader: async () => {
+          reads += 1
+          return { snapshots: new Map(), problems: [] }
+        },
+      })
+      expect(await service.ensure('acp:missing')).toBeUndefined()
+      expect(reads).toBe(1)
+      // TTL 内：不重扫（读不到依旧放行——判定语义不变）。
+      expect(await service.ensure('acp:missing')).toBeUndefined()
+      expect(await service.judge('acp:missing', 'm')).toBe('unknown')
+      expect(reads).toBe(1)
+      // TTL 过后：重新扫一次。
+      current = NOW + 31_000
+      expect(await service.ensure('acp:missing')).toBeUndefined()
+      expect(reads).toBe(2)
+    } finally {
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
+  it('provider 拿到快照后不进负缓存；refresh 重扫后负缓存清空、新快照立即可见', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'router-quota-neg2-'))
+    try {
+      let current = NOW
+      const snap = snapshot({ provider: 'acp:late', windows: [{ kind: 'five-hour', remainingFraction: 0.9 }] })
+      let present = false
+      const service = createQuotaService({
+        home,
+        now: () => current,
+        reader: async () => ({
+          snapshots: present ? new Map([['acp:late', snap]]) : new Map(),
+          problems: [],
+        }),
+      })
+      expect(await service.ensure('acp:late')).toBeUndefined()
+      // 写方开始落盘：下一次扫描（负缓存过期后）立即可见。
+      present = true
+      current = NOW + 31_000
+      expect(await service.ensure('acp:late')).toBeDefined()
+      // 有快照的 provider 不进负缓存：反复 ensure 不受 TTL 影响。
+      current += 100_000
+      expect(await service.ensure('acp:late')).toBeDefined()
+    } finally {
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
+  it('同一批 problems 只告警一次；内容变化才再告警（去重去的是刷屏，不是问题本身）', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'router-quota-warn-'))
+    try {
+      const warns: string[] = []
+      const problems: QuotaReadProblem[] = [{ file: 'bad.json', reason: 'invalid-json' }]
+      let calls = 0
+      const service = createQuotaService({
+        home,
+        now: () => NOW,
+        reader: async () => {
+          calls += 1
+          return { snapshots: new Map(), problems: calls <= 2 ? problems : [{ file: 'other.json', reason: 'invalid-schema' }] }
+        },
+        warn: (m) => warns.push(m),
+      })
+      await service.refresh()
+      await service.refresh()
+      expect(warns).toHaveLength(1)
+      await service.refresh()
+      expect(warns).toHaveLength(2)
+      expect(warns[1]).toContain('other.json')
+    } finally {
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+})

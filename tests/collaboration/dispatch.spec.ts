@@ -1517,3 +1517,85 @@ describe('dispatch quota filter — 派发前额度预判（W2）', () => {
     expect(result.quota?.skipped).toEqual([{ provider: 'p2', model: 'm2', reason: 'balance', observed: 10 }])
   })
 })
+
+describe('dispatch degrade pool — 降级池两条保底分支（评审修复）', () => {
+  /** 最小额度服务（dispatch 只用 judge；缺表项 = unknown）。 */
+  function quotaService(table: Record<string, 'sufficient' | 'unknown' | { insufficient: 'ratio' | 'balance' | 'uses'; observed: number }>): QuotaService {
+    return {
+      judge: async (provider: string, model: string) => table[`${provider}/${model}`] ?? 'unknown',
+    } as unknown as QuotaService
+  }
+
+  it('池目录全灭 → 拒绝派发，文案点名降级池（不建子会话、不落分工记录）', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({
+      name: '架构设计工程师',
+      description: '职责',
+      models: [{ provider: 'acp:acp-zcode', model: 'GLM-5.3' }],
+    })
+    const taskId = await makeTask(records)
+    let started = false
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      random: () => 0,
+      catalogLlm: () => catalog({
+        providers: ['acp:acp-zcode', 'acp:opencode-global', 'iquest', 'acp:acp-qwen-office', 'acp:acp-trae-cn', 'acp:acp-workbuddy'],
+        models: () => [],
+      }),
+      subagents: {
+        async startActivation() {
+          started = true
+          return { childId: 'child-pool-reject' }
+        },
+      },
+    })
+    let error: unknown
+    try {
+      await run(tool, { ...BASE_ARGS, role: '架构设计工程师', taskId })
+    } catch (e) {
+      error = e
+    }
+    expect(error).toMatchObject({ code: 'INVALID_INPUT' })
+    expect((error as Error).message).toContain('降级池')
+    expect(started).toBe(false)
+    expect(await records.list('root-1', { kind: 'assignment' })).toHaveLength(0)
+  })
+
+  it('池全被额度过滤 → 回退为不过滤、照常按轮转派降级池第一项（不堵死任务）', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({
+      name: '评审员',
+      description: '职责',
+      models: [{ provider: 'acp:acp-zcode', model: 'GLM-5.3' }],
+    })
+    const taskId = await makeTask(records)
+    const insufficient = { insufficient: 'balance' as const, observed: 1 }
+    let agentOptions: AgentOptions | undefined
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      random: () => 0,
+      modelQuotas: quotaService({
+        'acp:acp-zcode/GLM-5.3': insufficient,
+        'acp:opencode-global/step-5': insufficient,
+        'iquest/IQuest-Q1': insufficient,
+        'acp:acp-qwen-office/qwen4-max': insufficient,
+        'acp:acp-trae-cn/mimo-v2.6-pro': insufficient,
+        'acp:acp-workbuddy/hy4std': insufficient,
+      }),
+      subagents: {
+        async startActivation(input) {
+          agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
+          return { childId: 'child-pool-allskipped' }
+        },
+      },
+    })
+    const result = (await run(tool, { ...BASE_ARGS, role: '评审员', taskId })) as { model?: { provider: string; model: string }; quota?: { degraded?: { reason: string; from: string }; note?: string } }
+    // 池也全没额度 → 不拒绝、照常派降级池第一项（轻模型回退与轻档同一口径）。
+    expect(agentOptions).toEqual({ provider: 'acp:opencode-global', model: 'step-5' })
+    expect(result.model).toEqual({ provider: 'acp:opencode-global', model: 'step-5' })
+    expect(result.quota?.degraded).toEqual({ reason: 'all-heavy-unavailable', from: 'heavy' })
+    expect(result.quota?.note).toContain('降级')
+  })
+})

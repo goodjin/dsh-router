@@ -3488,7 +3488,7 @@ function createModelSwitch(deps) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/constants.js
+//#region ../../../dsh-model-quota/lib/constants.js
 /**
 * 额度快照契约的常量。
 *
@@ -3520,7 +3520,7 @@ const DEFAULT_QUOTA_REFRESH_MS = 5 * 6e4;
 const QUOTA_SLUG_PATTERN = /^[a-z0-9-]{1,40}$/;
 
 //#endregion
-//#region ../dsh-model-quota/lib/paths.js
+//#region ../../../dsh-model-quota/lib/paths.js
 /** 判断 slug 是否合法（文件名白名单，防路径穿越）。 */
 function isValidQuotaSlug(slug) {
 	return typeof slug === "string" && QUOTA_SLUG_PATTERN.test(slug);
@@ -3541,7 +3541,62 @@ function quotaDirectory(options = {}) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/normalize.js
+//#region ../../../dsh-model-quota/lib/scrub.js
+/**
+* 脱敏工具：契约不允许出现绝对路径。
+*
+* 契约的隐私边界（见 README）：快照与问题描述里只允许出现数额、时间戳、枚举与插件名；
+* **禁止**绝对路径、token、账号、上游原始应答。
+*
+* 为什么要放在包里而不是让各家自己小心：`node:fs` 的错误 message **一定带绝对路径**
+* （`ENOENT: no such file or directory, open '/Users/good/.dsh/model-quota/x.json'`），
+* 只要有人把 `error.message` 直接拼进返回值，泄漏就发生了。
+* 共享包是十家共用的契约，所以边界由包自己兜住。
+*/
+/**
+* POSIX 绝对路径：一个 `/` 出现在「边界位置」（串首、空白、引号、括号、逗号、冒号之后），
+* 且后面紧跟 ASCII 路径字符。
+*
+* 为什么要这么挑：
+* - `open '/Users/good/x.json'` → `/` 在引号后 → 命中；
+* - `acp:/Users/good/x` → `/` 在冒号后 → 命中；
+* - `已用/总量` → `/` 前面是中文，**不在边界集合里** → 不命中（中文里用斜杠是正常表达）；
+* - `vendor/model-x` → 相对路径，前面是字母 → 不命中；
+* - `https://example.com/a` → `//` 后面不是 ASCII 路径字符 → 不命中（URL 不是本机路径）。
+*/
+const POSIX_ABSOLUTE_PATH = /(?:^|[\s'"`([{,;:])(\/[A-Za-z0-9._~-])/;
+/** Windows 盘符路径：`C:\` / `c:/`。 */
+const WINDOWS_DRIVE_PATH = /(?:^|[\s'"`([{,;:])([A-Za-z]:[\\/])/;
+/** Windows UNC 路径：`\\server\share`。 */
+const UNC_PATH = /(?:^|[\s'"`([{,;])(\\\\)/;
+/**
+* 文本里是否含有绝对路径。
+*
+* 判据（保守，避免误伤正常文本）：
+* - POSIX 绝对路径：以 `/` 开头的路径段；
+* - Windows 盘符路径：`C:\` / `C:/` 开头；
+* - Windows UNC：`\\` 开头。
+*/
+function containsAbsolutePath(text) {
+	if (typeof text !== "string" || text === "") return false;
+	return POSIX_ABSOLUTE_PATH.test(text) || WINDOWS_DRIVE_PATH.test(text) || UNC_PATH.test(text);
+}
+/**
+* 把一个错误压成**不含绝对路径**的短描述。
+*
+* 优先用错误码（`EACCES` / `ENOENT` …）：机器可读、稳定、不带路径。
+* 没有错误码时用 message，但若 message 含绝对路径就退化成「未知错误」。
+*/
+function describeError(error) {
+	const code = error?.code;
+	if (typeof code === "string" && /^[A-Z][A-Z0-9_]*$/.test(code)) return code;
+	const message = error instanceof Error ? error.message : String(error ?? "");
+	if (containsAbsolutePath(message)) return "未知错误";
+	return message.slice(0, 200);
+}
+
+//#endregion
+//#region ../../../dsh-model-quota/lib/normalize.js
 const STATES = new Set(QUOTA_STATES);
 const WINDOW_KINDS = new Set(QUOTA_WINDOW_KINDS);
 /** stateDetail 的长度上限（契约要求 ≤200 字符）。 */
@@ -3580,8 +3635,10 @@ function normalizeGroup(raw) {
 	if (!isRecord$1(raw)) return void 0;
 	const id = raw["id"];
 	if (typeof id !== "string" || id === "") return void 0;
+	if (containsAbsolutePath(id)) return void 0;
 	const models = raw["models"];
 	if (!Array.isArray(models) || models.some((item) => typeof item !== "string")) return void 0;
+	if (models.some((item) => containsAbsolutePath(item))) return void 0;
 	const windowsRaw = raw["windows"];
 	if (!Array.isArray(windowsRaw)) return void 0;
 	const windows = [];
@@ -3631,6 +3688,7 @@ function normalizeSnapshot(raw) {
 	if (raw["schemaVersion"] !== QUOTA_SCHEMA_VERSION) return void 0;
 	const provider = raw["provider"];
 	if (typeof provider !== "string" || provider === "") return void 0;
+	if (containsAbsolutePath(provider)) return void 0;
 	const state = raw["state"];
 	if (typeof state !== "string" || !STATES.has(state)) return void 0;
 	const snapshot = {
@@ -3641,9 +3699,14 @@ function normalizeSnapshot(raw) {
 		groups: []
 	};
 	const source = raw["source"];
-	if (typeof source === "string" && source !== "") snapshot.source = source;
+	if (typeof source === "string" && source !== "") {
+		if (containsAbsolutePath(source)) return void 0;
+		snapshot.source = source;
+	}
 	const stateDetail = raw["stateDetail"];
-	if (typeof stateDetail === "string" && stateDetail !== "") snapshot.stateDetail = stateDetail.slice(0, STATE_DETAIL_MAX);
+	if (typeof stateDetail === "string" && stateDetail !== "") {
+		if (!containsAbsolutePath(stateDetail)) snapshot.stateDetail = stateDetail.slice(0, STATE_DETAIL_MAX);
+	}
 	const fetchedAt = raw["fetchedAt"];
 	if (fetchedAt !== void 0 && fetchedAt !== null) {
 		if (!isFiniteNumber(fetchedAt)) return void 0;
@@ -3690,7 +3753,7 @@ function normalizeSnapshot(raw) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/read.js
+//#region ../../../dsh-model-quota/lib/read.js
 /**
 * 读 `model-quota/` 目录下全部 `*.json` 快照。
 *
@@ -3720,19 +3783,19 @@ async function readQuotaSnapshots(options = {}) {
 		} catch (error) {
 			problems.push({
 				file: entry,
-				reason: "invalid-json",
-				detail: error.message
+				reason: "unreadable",
+				detail: `读取失败（${describeError(error)}）`
 			});
 			continue;
 		}
 		let parsed;
 		try {
 			parsed = JSON.parse(text);
-		} catch (error) {
+		} catch {
 			problems.push({
 				file: entry,
 				reason: "invalid-json",
-				detail: error.message
+				detail: "JSON 解析失败"
 			});
 			continue;
 		}
@@ -3767,6 +3830,8 @@ const QUOTA_CACHE_TTL_MS = 5 * 6e4;
 const QUOTA_STALE_AFTER_MS = 15 * 6e4;
 /** 冷启动同步读一次的上限（毫秒）：超时按判不了处理，绝不拖住派发。 */
 const QUOTA_READ_TIMEOUT_MS = 500;
+/** 「确认无快照」负缓存的 TTL（毫秒）：TTL 内同 provider 不再重复全目录扫描。 */
+const QUOTA_NEGATIVE_TTL_MS = 3e4;
 const defaultReader = ({ home }) => readQuotaSnapshots({ home });
 const defaultTimers = {
 	setInterval(callback, ms) {
@@ -3913,18 +3978,24 @@ function createQuotaService(options = {}) {
 	const thresholds = options.thresholds ?? QUOTA_THRESHOLDS;
 	const staleAfterMs = options.staleAfterMs ?? QUOTA_STALE_AFTER_MS;
 	const readTimeoutMs = options.readTimeoutMs ?? QUOTA_READ_TIMEOUT_MS;
+	const negativeTtlMs = options.negativeTtlMs ?? QUOTA_NEGATIVE_TTL_MS;
 	const warn$1 = options.warn ?? ((message) => {
 		console.warn(`[dsh-router] ${message}`);
 	});
 	const cache = /* @__PURE__ */ new Map();
+	const negativeUntil = /* @__PURE__ */ new Map();
 	let latestProblems = [];
+	let lastWarnKey = "";
 	let refreshing;
 	const refresh = async () => {
 		const result = await reader({ home: options.home ?? resolveDshHome$1() });
 		cache.clear();
+		negativeUntil.clear();
 		for (const [provider, snapshot] of result.snapshots) cache.set(provider, snapshot);
 		latestProblems = [...result.problems];
-		if (latestProblems.length > 0) warn$1(`额度快照读取问题（只影响对应 provider，判不了 → 放行）: ${latestProblems.map((p) => `${p.file}: ${p.reason}`).join("; ")}`);
+		const warnKey = latestProblems.map((p) => `${p.file}:${p.reason}`).join(";");
+		if (latestProblems.length > 0 && warnKey !== lastWarnKey) warn$1(`额度快照读取问题（只影响对应 provider，判不了 → 放行）: ${latestProblems.map((p) => `${p.file}: ${p.reason}`).join("; ")}`);
+		lastWarnKey = warnKey;
 	};
 	const service = {
 		directory,
@@ -3938,9 +4009,13 @@ function createQuotaService(options = {}) {
 		ensure: async (provider) => {
 			const cached = cache.get(provider);
 			if (cached !== void 0) return cached;
+			const until = negativeUntil.get(provider);
+			if (until !== void 0 && until > now()) return void 0;
 			try {
 				await withTimeout(service.refresh(), readTimeoutMs, timers);
 			} catch {}
+			if (cache.has(provider)) return cache.get(provider);
+			negativeUntil.set(provider, now() + negativeTtlMs);
 			return cache.get(provider);
 		},
 		judge: async (provider, model, at) => {
@@ -4054,12 +4129,15 @@ function apply(ctx, rawConfig) {
 	const warnSwitch = (error) => {
 		console.warn("[dsh-router] model switch failed:", error instanceof Error ? error.message : String(error));
 	};
-	modelQuotas.refresh().catch(warnSwitch);
+	const warnQuotaLoad = (error) => {
+		console.warn("[dsh-router] quota snapshot load failed:", error instanceof Error ? error.message : String(error));
+	};
+	modelQuotas.refresh().catch(warnQuotaLoad);
 	try {
 		const effectDisposer = ctx.effect?.(() => startQuotaRefresher(modelQuotas), QUOTA_REFRESH_EFFECT_LABEL);
 		if (typeof effectDisposer === "function") fibers.push({ dispose: effectDisposer });
 	} catch (error) {
-		warnSwitch(error);
+		warnQuotaLoad(error);
 	}
 	track(ctx.inject?.(["llm"], (child) => {
 		const llm = child.llm;
