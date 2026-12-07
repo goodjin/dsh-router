@@ -22,10 +22,14 @@
  * fetchedAt ?? writtenAt，严格大于判定——贴线的快照如 grok 15 分钟节流不算过期）。
  *
  * 判定（judgeQuota，纯函数）：**「读不到」与「额度为零」必须分开**；口径是
- * **逐项检查**——所有可判量（窗口比例 / 余额 / 剩余次数）逐项与阈值比，任一低于
- * 阈值即判不够（带是哪一项、观测值多少）；state 非 ok / 版本不符 / 过期 / 文件缺 /
- * 组不命中一律 unknown（放行）。默认放行是刻意的：额度是事前预判（可能过期、可能
- * 误判），误杀比放行更糟；删掉 model-quota 目录即整体回滚（行为等价没有本模块）。
+ * **窗口优先**——有可判窗口时只看窗口（取最小 remainingFraction 与阈值比），
+ * 一个可判窗口都没有才看 balance / uses，都判不了 → unknown；state 非 ok /
+ * 版本不符 / 过期 / 文件缺 / 组不命中一律 unknown（放行）。窗口优先的理由（真实例子：
+ * ~/.dsh/model-quota/minimax.json 的 5 小时窗剩余 13%、周窗 45%、积分余额 remaining=0）：
+ * 余额可能是与窗口无关的预付池，不是调用闸门，拿它剔掉窗口还很健康的提供方就是误杀；
+ * 宁可放过——真没额度时上游会返 QUOTA 错误，由熔断按重置时间处理。默认放行是刻意的：
+ * 额度是事前预判（可能过期、可能误判），误杀比放行更糟；删掉 model-quota 目录即
+ * 整体回滚（行为等价没有本模块）。
  */
 
 import {
@@ -221,18 +225,21 @@ function judgableFractions(windows: ReadonlyArray<QuotaWindow>, now: number): nu
 /**
  * 判定某个候选模型此刻额度够不够（纯函数，测试直接喂快照）。
  *
- * 规则（逐项检查，任一可判量低于阈值即判不够）：
+ * 规则（窗口优先）：
  * 1. 快照缺 / 版本不符 / state 非 ok / 过期 → unknown；
  * 2. groups 命中才看该组；一组都不命中 → unknown；
- * 3. 窗口比例：丢掉已重置与 unlimited 的，取 remainingFraction **最小值**，
- *    < 阈值 → { insufficient: 'ratio', observed }；
- * 4. 余额（unit='credit'）：< 阈值 → { insufficient: 'balance', observed }；
- * 5. 剩余次数：≤ 阈值 → { insufficient: 'uses', observed }；
- * 6. 三项都过线且至少一项可判 → sufficient；一项可判量都没有 → unknown。
+ * 3. 窗口比例：丢掉已重置与 unlimited 的，取 remainingFraction **最小值**（最紧的窗），
+ *    < 阈值 → { insufficient: 'ratio', observed }；**有可判窗口即由窗口定论**——
+ *    balance / uses 不再参与；
+ * 4. 一个可判窗口都没有才看 balance（unit='credit'，< 阈值 → 'balance'）；
+ * 5. 再看 usesRemaining（≤ 阈值 → 'uses'）；
+ * 6. 都判不了 → unknown。
  *
  * 「读不到」与「额度为零」必须分开：state ok 且余量为 0 是明确的零，判不够；
- * 文件缺 / 坏 / 过期才是读不到，放行。逐项检查的理由：一家同时有窗口和余额时，
- * 窗口够用但余额见底也该换——只看第一项会漏。
+ * 文件缺 / 坏 / 过期才是读不到，放行。
+ * 窗口优先的理由（真实例子：minimax 落盘快照 5 小时窗剩 13%、周窗剩 45%，但积分余额
+ * remaining=0）：余额可能是与窗口无关的预付池，不是调用闸门——拿它剔掉窗口还很健康的
+ * 提供方就是误杀；宁可放过，真没额度时上游会返 QUOTA 错误、由熔断按重置时间处理。
  */
 export function judgeQuota(
   snapshot: QuotaSnapshot | undefined,
@@ -248,23 +255,27 @@ export function judgeQuota(
   const windows = windowsForModel(snapshot, model)
   if (windows === undefined) return 'unknown'
   const fractions = judgableFractions(windows, now)
-  let judgable = false
   if (fractions.length > 0) {
-    judgable = true
+    // 有可判窗口即由窗口定论（窗口优先）：余额/次数不参与。理由见函数头注释
+    // （余额可能是与窗口无关的预付池，minimax 真实例子：窗口 13%/45% 健康、余额 0）。
     const lowest = Math.min(...fractions)
-    if (lowest < thresholds.remainingFraction) return { insufficient: 'ratio', observed: lowest }
+    return lowest < thresholds.remainingFraction
+      ? { insufficient: 'ratio', observed: lowest }
+      : 'sufficient'
   }
   const balance = balanceRemaining(snapshot.balance)
   if (balance !== undefined) {
-    judgable = true
-    if (balance < thresholds.balanceCredits) return { insufficient: 'balance', observed: balance }
+    return balance < thresholds.balanceCredits
+      ? { insufficient: 'balance', observed: balance }
+      : 'sufficient'
   }
   const uses = finiteNumber(snapshot.usesRemaining)
   if (uses !== undefined) {
-    judgable = true
-    if (uses <= thresholds.usesRemaining) return { insufficient: 'uses', observed: uses }
+    return uses <= thresholds.usesRemaining
+      ? { insufficient: 'uses', observed: uses }
+      : 'sufficient'
   }
-  return judgable ? 'sufficient' : 'unknown'
+  return 'unknown'
 }
 
 /* ------------------------------------------------------------------ */
