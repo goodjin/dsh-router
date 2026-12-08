@@ -85,15 +85,22 @@ node /Users/good/github/dsh-plugins/scripts/check-host-rows.mjs dsh-router   # �
 ```
 
 patch 现含：裸包名根服务行（`@goodjin2/dsh-router`）+ 独立工作台行（`@goodjin2/dsh-router/workbench`，
-模块级必需 inject ['webServer','connection','routerCollaboration'] 挂四条协作 HTTP 路由
-（/router/collaboration/{records,record,roles,models}），与工具行共享同一 RecordStore/RoleStore 单实例，
+模块级必需 inject ['webServer','connection','routerCollaboration'] 挂协作 HTTP 路由
+（/router/collaboration/{records,record,roles,models}，以及能力级别读写与角色坏文件清单
+/router/collaboration/{model-levels,role-problems}），与工具行共享同一 RecordStore/RoleStore 单实例，
 工作台行捕获宿主 sessionController（可选能力），/router/collaboration/models 取 sessionController.modelCatalog() 的可路由分组（与界面模型选择器同源），failures 不进清单；拿不到目录时 models 路由返回 unavailable:true，绝不退回全量枚举）+ 一条静态「Router」预设行（`dsh-router`/`Router`，
 persona `complete:true`，prefix 只是**一句中性兜底身份**（`personaPrompt` 单一来源）——**Router 手册不在 persona 里**，它是固定名文件 `collaboration/prompts/router.md` 的内容，由协作上下文行按会话注入）+ 九条协作工具行（含派发工具
-`router_dispatch`：职责注入由代码完成（注入被派发子会话的**系统提示词**，初始指令里不再带角色名与职责正文），内部经 subagents 服务选 spawn/continue（**fork 已删除**：只有 spawn 新建与 continue 追加两种），自动登记分工记录；**推理强度按候选能力给
-（2026-12-01 起不再一律中等）：先查宿主模型目录的确切路由元数据（`ctx.llm.resolveModelInfo`），
-候选支持 `medium` 才带 `reasoningEffort: 'medium'`，不支持或目录读不到就**不出现该键**（按该模型/通道自己的默认）——
-硬传一档模型不认的强度会让子会话第一轮就死（`UNSUPPORTED_REASONING_EFFORT`）；判定与降级口径集中在
-`src/collaboration/reasoning-effort.ts`，派发与失败回退两处调用点共用；没配候选时不传 `agentOptions`、不单独补强度）；
+`router_dispatch`：职责注入由代码完成（注入被派发子会话的**系统提示词**，初始指令里不再带角色名与职责正文），内部经 subagents 服务选 spawn/continue（**fork 已删除**：只有 spawn 新建与 continue 追加两种），自动登记分工记录；
+**派发按「能力级别」选模型（高/中/低，缺省中；2026-12-08 起）**：`level` 参数可选（`high|medium|low`，只对 spawn 生效，
+continue 忽略不报错）；生效级别 = 显式标签 > 内置预填 > 默认 medium，身份按「提供方 + 模型」逐字精确，在该级别可路由候选里
+均匀洗牌后随机取首位。**级别退让（高级别无可路由候选时退到低级别）、退让原因的结构化回报、相关输出 schema、模型目录
+读取、以及共享 UI 的逐行保存契约**当前正处独立评审、尚未定稿（评审发现目录捕获、退让、schema、共享 UI 保存等阻断项）：
+在评审闭环前，不要把上述任一行为当作已可用，派发实际表现以修复后的代码与测试为准。
+**推理强度取中间档（2026-12-08 起取代旧的「一律 medium / 只认 medium」口径）**：查宿主模型目录该模型的声明档位
+（`resolveModelInfo(...).reasoning.efforts`），按档名去空白、小写后排序（none/off < minimal < low/light < medium < high <
+xhigh/extra_high < max，未知档排末尾），取排序后中间一档（偶数档取靠下那档）作为 `reasoningEffort`；查不到目录 / 空档位就
+不带该键（按该模型/通道自己的默认），派发与运行中失败回退两处共用；判定集中在 `src/collaboration/reasoning-effort.ts` 的
+`pickMidReasoningEffort`，传出的用模型自己声明的原档名（不改大小写）；没配候选时不传 `agentOptions`、不单独补强度）；
 `taskId` 可选，省略即自动建任务；含压缩工具 `router_compact`：只压上次检查点以来的已闭合回合、原位取代成
 任务列表检查点，走 `session.append(surfaceOp:replace)` 公开 API，**不自动压**）+ 协作上下文行（角色清单 + **活跃任务完整描述**注入）+ DSH 原生
 执行/用户提问/项目指令/默认压缩/子代理控制（仅 `tool-subagent-control`；原生 spawn 工具行已删，

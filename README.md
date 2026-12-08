@@ -30,6 +30,18 @@ DSH 管会话、通信、执行工具、持久化与宿主权限，插件只保�
   建任务（挂主任务下）；分工记录把子会话挂到任务上，追加需求时 `router_record_list` 查得到该发给谁，
   `mode=continue` 只投递并把追加要求拼进任务描述。派发只有两种方式：`spawn`（新建）与
   `continue`（追加）；`fork` 已删除。
+- **按能力级别选模型（高/中/低，缺省中）**：`router_dispatch` 的 `level` 参数可选。生效级别 =
+  显式标签 > 内置预填 > 默认 medium（身份按「提供方 + 模型」逐字精确），在该级别可路由候选里均匀洗牌后
+  随机取首位。级别依赖宿主 `sessionController`（模型目录服务，由 `@deepseek-ai/dsh-web-app` 提供、dsh-base
+  不含），所以按级别派发只在装了 web-app 类宿主的桌面版 / web 版可用，没装的宿主里 `router_dispatch` 会被
+  拒绝并点名「需要 web-app 类宿主」。各模型行设置页每行有「能力级别」下拉（逐行选择即保存），「模型」页底部
+  有跨提供方的能力级别面板；标签存 `collaboration/model-levels.json`。**注意：级别退让（高级别不可用时退低
+  级别）、退让原因的结构化回报、相关输出 schema、目录读取以及共享 UI 的逐行保存契约当前正处独立评审、尚未
+  定稿（评审发现目录捕获、退让、schema、共享 UI 保存等阻断项）；评审闭环前不要把上述任一行为当作已可用，
+  派发实际表现以修复后的代码与测试为准。**
+- **推理强度取中间档（已合入）**：派发与运行中失败切换都查宿主模型目录该模型的声明档位（`reasoning.efforts`），
+  按档名排序后取中间一档（偶数档取靠下那档）作为 `reasoningEffort`，查不到 / 空档位就不带；判定集中在
+  `src/collaboration/reasoning-effort.ts` 的 `pickMidReasoningEffort`。
 - **压缩由模型决定**：`router_compact` 工具只压「上一次压缩以来」的已闭合回合（当前轮不动、工具
   调用/结果不切开），原位取代成一份**任务列表检查点**（记录生成的任务列表 + 模型附的关键决策，不花
   一次模型调用）；行为规则引导何时压、压之前先把决策写进任务描述。不自动压。
@@ -58,8 +70,9 @@ DSH 管会话、通信、执行工具、持久化与宿主权限，插件只保�
 | --- | --- |
 | 入口与规则 | `src/entry.ts` 装配一个 preset、七条记录工具、原生子会话工具、活跃任务视图缓存，并种下 Router 手册固定名文件 |
 | 工作记录 | `src/collaboration/{records,roles}.ts` 任务/分工/报告/角色模板的读写与会话关联 |
-| 工作台 | `src/client/collaboration-{api,store}.ts`、`collaboration-panel.tsx`：列表/详情/报告/成果链接/会话跳转/模板编辑（只读任务资料） |
-| DSH 接入 | `src/collaboration/{tools,context,routes,runtime}.ts` 用现有子会话工具、只读运行事实 |
+| 工作台 | `src/client/collaboration-{api,store}.ts`、`collaboration-panel.tsx`：列表/详情/报告/成果链接/会话跳转/模板编辑（只读任务资料）；`model-levels-panel.tsx`：跨提供方能力级别面板（settings.models.footer） |
+| 模型级别 | `src/collaboration/model-levels.ts`：能力级别标签存储 / 预填 / 生效级别纯函数（`provider\0model` 身份）；`routes.ts` 的 `/router/collaboration/model-levels` 读写与 `/router/collaboration/role-problems` 角色坏文件清单 |
+| DSH 接入 | `src/collaboration/{tools,context,routes,runtime}.ts` 用现有子会话工具、只读运行事实；`dispatch.ts` 按级别选模型 + 熔断/额度退让；`reasoning-effort.ts` 取推理强度中间档 |
 | Router 手册 | `src/collaboration/{prompt,router-prompt}.ts`：内置默认文本（唯一来源）+ 固定名文件的种入/读取/TTL 缓存/失败兜底 |
 | 两级模型新增 | `src/collaboration/dispatch.ts` 可选 taskId 自动建任务 + continue 泛化；`src/collaboration/active-tasks.ts` 活跃任务视图缓存；`src/collaboration/compact.ts` 模型主动压的 `router_compact` 工具（任务列表检查点，住 tools 行） |
 

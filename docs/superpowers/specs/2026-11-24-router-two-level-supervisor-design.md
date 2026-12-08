@@ -30,6 +30,11 @@
 
 ## 3. 派发契约（`router_dispatch`）
 
+> **实现状态（2026-12-08）**：本节「按能力级别选模型」「推理强度取中间档」等小节描述的是已合入 main（79b8ae6）
+> 的设计意图。该批能力级别实现（A–F）现正由独立代码评审复核，评审发现目录捕获、级别退让、输出 schema、共享
+> UI 逐行保存契约等**阻断项尚未闭环**；在这些阻断修复并复审通过前，实现表现可能与本节设计不一致，不要据本节
+> 当作已可用。下方保留原始设计描述，供修复时对照。
+
 参数：`rootSessionId`、`role`、`task`、`mode` 必填；`taskId` / `taskTitle` / `parentTaskId` /
 `expectedChildId` 按模式可选。
 
@@ -41,11 +46,21 @@
   （`assignment.sessions=[childId]`，待处理）。返回
   `{childId, taskId, createdTask, record}`；登记失败返回 `childId + recordError`（子会话已存在不丢）。
   spawn 失败时自动建的任务会留下——这是**准确的**（任务存在、尚未派发），模型可带 `taskId` 重派。
-- **推理强度**：**2026-12-01 起改为「候选支持才传」**（此前是一律中等）：先查宿主模型目录的确切路由
-  元数据（`ctx.llm.resolveModelInfo`），候选支持 `medium` 才带 `reasoningEffort: 'medium'`；不支持或目录读不到
-  就**不出现该键**（按该模型/通道自己的默认）。理由：硬传一档模型不认的强度会让子会话第一轮就死
-  （`UNSUPPORTED_REASONING_EFFORT`，2026-11-30 起多次现场）。角色没配候选时不出现 `agentOptions`，
-  也不单独补强度。失败回退换下一个候选时按**换过去的那个候选**的能力决定带不带强度（不带也不改模型）。
+- **推理强度**：**2026-12-08 起改为「取模型声明档位的中间档」**（2026-12-01 版「候选支持才传 medium」、
+  更早的「一律中等」均已被取代）：先查宿主模型目录该模型的声明档位
+  （`resolveModelInfo(...).reasoning.efforts`），按档名去空白、小写后排序
+  （none/off < minimal < low/light < medium < high < xhigh/extra_high < max，未知档排末尾），取排序后中间一档
+  （偶数档取靠下那档）作为 `reasoningEffort`，传出模型自己声明的原档名；目录读不到 / 空档位就**不出现该键**
+  （按该模型/通道自己的默认）。理由：硬传一档模型不认的强度会让子会话第一轮就死
+  （`UNSUPPORTED_REASONING_EFFORT`，2026-11-30 起多次现场）。判定与降级口径集中在
+  `src/collaboration/reasoning-effort.ts` 的 `pickMidReasoningEffort`，派发与失败回退两处共用；没配候选时不出现
+  `agentOptions`，也不单独补强度。失败回退换下一个候选时按**换过去的那个候选**自己的档位取中间档。
+- **按能力级别选模型（2026-12-08 起，与高/中/低标签）**：`router_dispatch` 可选 `level`
+  （`high|medium|low`，缺省中，只对 spawn 生效）。生效级别 = 显式标签 > 内置预填 > 默认 medium（身份按「提供方 + 模型」
+  逐字精确），在该级别可路由候选里均匀洗牌后随机取首位；高级别候选全部不可用时退让到低级别继续派（不堵死任务），
+  退让原因写进返回值 `level.fallback`。级别过滤叠加熔断与额度口径（跳过熔断期 / 额度不足候选，全跳过仍照派并说明），
+  被跳过候选与不可路由归因落在 `breaker` / `catalog` / `quota` 块。依赖宿主 `sessionController`（模型目录服务，
+  由 `@deepseek-ai/dsh-web-app` 提供、dsh-base 不含）：没装 web-app 类宿主的宿主里派发被拒绝并点名「需要 web-app 类宿主」。
 - **continue（追加）**：`expectedChildId` 必填。在所有分工记录里找 `sessions` 含该子会话的，
   **必须唯一**（零个→拒绝「没有登记」；多个→拒绝「归属不唯一」，不猜）。找到后把追加要求
   **自动拼进归属任务的描述**（`[追加要求]` 分隔），再向该子会话投递；回执为空/投递抛错都报错，
