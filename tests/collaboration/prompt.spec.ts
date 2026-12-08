@@ -79,6 +79,7 @@ describe('routerPrompt — Router 视角的手册文本', () => {
     expect(routerPrompt).toContain('你自己组队')
     expect(routerPrompt).toContain('## 按任务类型组队（八类）')
     expect(routerPrompt).toContain('## 复杂度分级参考')
+    expect(routerPrompt).toContain('## 按任务复杂度选模型级别（router_dispatch 的 level）')
     for (const marker of ['需求理解与PRD', '技术设计', '功能开发', 'bugfix', '测试', 'MR审核', '调研', '归档与发布']) {
       expect(routerPrompt).toContain(marker)
     }

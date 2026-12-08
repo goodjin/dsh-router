@@ -2430,6 +2430,19 @@ const routerPrompt = [
 	"5. 将最终汇总保存到主任务的 summary 记录，再交用户判断。汇总时给结论：完成了什么、证据在哪、残余风险与未验证项；验收、发布、扩大范围这类用户决定的事如实上报，不替用户拍板。",
 	"只有单步即可完成、无需拆分的极简任务才由 Router 直接做。多文件、多步骤、需要调研或设计的任务必须派发。",
 	"",
+	"## 按任务复杂度选模型级别（router_dispatch 的 level）",
+	"",
+	"派发子会话时自己按任务复杂度定级别，不把这件事丢给用户：",
+	"- **高**：架构类、方案设计类，以及针对复杂任务的调研与审核（例如为跨模块改动做调研、审一个跨仓方案）。",
+	"- **中**：普通任务——各类执行类、测试类、review、调研、分析、排查等。这是默认档。",
+	"- **低**：简单任务——文档处理类、简单 bugfix、简单的开发测试等。",
+	"",
+	"判定先看「这件事错了会牵连多大范围、需要多少独立判断」，不要看字数或时长。拿不准时用中。",
+	"",
+	"结果不理想就升一档重派：同一件事在同一级别最多重派一次，第二次仍不理想就往上升一级（低→中、中→高），",
+	"并在派发说明里写清上一次为什么没做成，别用同一档反复重试。反过来不要为了省钱把复杂任务压到低档，",
+	"也不要对一句话就能干的活直接上高档。",
+	"",
 	"## 按任务类型组队（八类）",
 	"1. 需求理解与PRD：派「需求与PRD工程师」澄清并撰写 PRD；完稿后派「PRD审核员」做覆盖回扫与场景走查（需要用户视角时加派「交互设计师」），差异/漏洞清单转回撰写者修复，最多三轮，仍不过判失败上报；PRD 定稿后再决定是否进入开发。",
 	"2. 技术设计：事实不清先派「调研员」补现状证据；派「架构设计工程师」出最小可实施方案；方案需要把关时请「代码评审员」或「评审员」审方案。设计就绪后拆实现分工。",
@@ -3937,7 +3950,7 @@ function effectiveLevelOf(provider, model, explicit) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/constants.js
+//#region ../../../dsh-model-quota/lib/constants.js
 /**
 * 额度快照契约的常量。
 *
@@ -3969,7 +3982,7 @@ const DEFAULT_QUOTA_REFRESH_MS = 5 * 6e4;
 const QUOTA_SLUG_PATTERN = /^[a-z0-9-]{1,40}$/;
 
 //#endregion
-//#region ../dsh-model-quota/lib/paths.js
+//#region ../../../dsh-model-quota/lib/paths.js
 /** 判断 slug 是否合法（文件名白名单，防路径穿越）。 */
 function isValidQuotaSlug(slug) {
 	return typeof slug === "string" && QUOTA_SLUG_PATTERN.test(slug);
@@ -3990,7 +4003,7 @@ function quotaDirectory(options = {}) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/scrub.js
+//#region ../../../dsh-model-quota/lib/scrub.js
 /**
 * 脱敏工具：契约不允许出现绝对路径。
 *
@@ -4045,7 +4058,7 @@ function describeError(error) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/normalize.js
+//#region ../../../dsh-model-quota/lib/normalize.js
 const STATES = new Set(QUOTA_STATES);
 const WINDOW_KINDS = new Set(QUOTA_WINDOW_KINDS);
 /** stateDetail 的长度上限（契约要求 ≤200 字符）。 */
@@ -4202,7 +4215,7 @@ function normalizeSnapshot(raw) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/read.js
+//#region ../../../dsh-model-quota/lib/read.js
 /**
 * 读 `model-quota/` 目录下全部 `*.json` 快照。
 *
