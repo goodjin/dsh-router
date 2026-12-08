@@ -20,7 +20,7 @@ var CollaborationError = class extends Error {
 
 //#endregion
 //#region src/collaboration/path-guard.ts
-function isEnoent$3(error) {
+function isEnoent$4(error) {
 	return typeof error === "object" && error !== null && error.code === "ENOENT";
 }
 var PathGuard = class {
@@ -49,7 +49,7 @@ var PathGuard = class {
 			try {
 				stat = await this.fs.lstat(dir);
 			} catch (error) {
-				if (isEnoent$3(error)) continue;
+				if (isEnoent$4(error)) continue;
 				throw new CollaborationError("IO_ERROR", `命名空间目录检查失败: ${dir}`, { cause: error });
 			}
 			if (stat.isSymbolicLink()) throw new CollaborationError("INVALID_INPUT", `命名空间不接受符号链接目录: ${dir}`);
@@ -79,7 +79,7 @@ var PathGuard = class {
 		try {
 			stat = await this.fs.lstat(path);
 		} catch (error) {
-			if (isEnoent$3(error)) throw new CollaborationError("NOT_FOUND", `${what}不存在`);
+			if (isEnoent$4(error)) throw new CollaborationError("NOT_FOUND", `${what}不存在`);
 			throw new CollaborationError("IO_ERROR", `${what}读取失败`, { cause: error });
 		}
 		if (stat.isSymbolicLink()) throw new CollaborationError("INVALID_INPUT", `${what}不接受符号链接: ${path}`);
@@ -106,9 +106,9 @@ const NAMESPACE$3 = "collaboration";
 /** UUID v4 形态（含版本位 4、变体位 8/9/a/b）——taskId/recordId 必须匹配，拒绝任意路径。 */
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 /** 进程内临时文件序号：与 pid 一起保证同目录临时名唯一，并发写不互踩。 */
-let tmpSeq$1 = 0;
+let tmpSeq$2 = 0;
 /** 生产用 node:fs/promises 适配器。 */
-function nodeFs$1() {
+function nodeFs$2() {
 	return {
 		mkdirp: async (dir) => {
 			await mkdir(dir, { recursive: true });
@@ -121,7 +121,7 @@ function nodeFs$1() {
 		lstat: (p) => lstat(p)
 	};
 }
-function isEnoent$2(error) {
+function isEnoent$3(error) {
 	return typeof error === "object" && error !== null && error.code === "ENOENT";
 }
 function isUuid(value) {
@@ -215,8 +215,8 @@ function assertRecordIdentity(record, rootSessionId, taskId, recordId, path) {
 	if (record.kind === "task" && record.id !== record.taskId) throw new CollaborationError("CORRUPT_RECORD", `任务记录编号不等于任务号: ${path}`);
 }
 /** 原子写：同目录临时文件 → rename 覆盖；目录准备也纳入 IO_ERROR 包装。 */
-async function atomicWrite$1(fs, target, content) {
-	const tmp = `${target}.tmp-${process.pid}-${++tmpSeq$1}`;
+async function atomicWrite$2(fs, target, content) {
+	const tmp = `${target}.tmp-${process.pid}-${++tmpSeq$2}`;
 	try {
 		await fs.mkdirp(dirname(target));
 		await fs.writeFile(tmp, content);
@@ -231,7 +231,7 @@ function createRecordStore(dataDir, deps = {}) {
 	const base = join(dataDir, NAMESPACE$3);
 	const now = deps.now ?? (() => Date.now());
 	const uuid = deps.uuid ?? randomUUID;
-	const fs = deps.fs ?? nodeFs$1();
+	const fs = deps.fs ?? nodeFs$2();
 	const guard = new PathGuard(fs, base);
 	const tasksDir = (rootSessionId) => join(base, "roots", createHash("sha256").update(rootSessionId).digest("hex"), "tasks");
 	const recordPath = (rootSessionId, taskId, recordId) => join(tasksDir(rootSessionId), taskId, `${recordId}${RECORD_EXT}`);
@@ -249,7 +249,7 @@ function createRecordStore(dataDir, deps = {}) {
 		try {
 			text = await fs.readFile(path);
 		} catch (error) {
-			if (isEnoent$2(error)) throw new CollaborationError("NOT_FOUND", `记录不存在: ${path}`);
+			if (isEnoent$3(error)) throw new CollaborationError("NOT_FOUND", `记录不存在: ${path}`);
 			throw new CollaborationError("IO_ERROR", `记录读取失败: ${path}`, { cause: error });
 		}
 		return parseRecord(text, path);
@@ -312,7 +312,7 @@ function createRecordStore(dataDir, deps = {}) {
 					...parentRecordId === void 0 ? {} : { parentRecordId }
 				};
 				await guard.assertDirChain(path);
-				await atomicWrite$1(fs, path, JSON.stringify(record, null, 2));
+				await atomicWrite$2(fs, path, JSON.stringify(record, null, 2));
 				return {
 					record,
 					path
@@ -341,7 +341,7 @@ function createRecordStore(dataDir, deps = {}) {
 				await guard.assertDirectory(dir);
 				taskNames = await fs.readdir(dir);
 			} catch (error) {
-				if (isEnoent$2(error)) return [];
+				if (isEnoent$3(error)) return [];
 				if (error instanceof CollaborationError) throw error;
 				throw new CollaborationError("IO_ERROR", `列举任务失败: ${rootSessionId}`, { cause: error });
 			}
@@ -354,7 +354,7 @@ function createRecordStore(dataDir, deps = {}) {
 					await guard.assertDirectory(join(dir, taskName));
 					fileNames = await fs.readdir(join(dir, taskName));
 				} catch (error) {
-					if (isEnoent$2(error)) continue;
+					if (isEnoent$3(error)) continue;
 					if (error instanceof CollaborationError) throw error;
 					throw new CollaborationError("IO_ERROR", `列举记录失败: ${taskName}`, { cause: error });
 				}
@@ -412,7 +412,7 @@ function createRecordStore(dataDir, deps = {}) {
 					updatedAt: now()
 				};
 				await guard.assertDirChain(path);
-				await atomicWrite$1(fs, path, JSON.stringify(record, null, 2));
+				await atomicWrite$2(fs, path, JSON.stringify(record, null, 2));
 				return {
 					record,
 					path
@@ -509,41 +509,61 @@ function parseRoleDocument(fileBase, text) {
 		name$1 = record.name.trim();
 		body = roleEnd + 1 < lines.length ? text.slice(lines[roleEnd + 1].start) : "";
 	}
-	const { description, models } = parseModelsSection(fileBase, body);
+	const { description, models, modelsIssue } = parseModelsSection(fileBase, body);
 	if (id === void 0) return {
 		description,
-		models
+		models,
+		modelsIssue
 	};
 	return {
 		id,
 		name: name$1,
 		description,
-		models
+		models,
+		modelsIssue
 	};
 }
-/** 正文段与候选围栏：没有围栏时正文就是全部字节。 */
+/**
+* 正文段与候选围栏。**逐行容错**（角色围栏坏不让整个角色库读不出来，见 roles.ts 的逐文件容错）：
+* - 缺结束标记 → 围栏延伸到文件末尾（候选取到文末，正文 = 围栏开始行之前）；
+* - 围栏内空行 / 非法 JSON / 坏条目 → 跳过该行（个别行坏不拖垮其余候选）；
+* - 结束标记之后还有内容 → 该内容不进职责正文（照旧丢弃）。
+* 三种情况都带 `modelsIssue` 一句说明（保存仍严格——validateRoleModels 整次拒绝）。
+*/
 function parseModelsSection(fileBase, text) {
 	const lines = linesOf(text);
 	const startIndex = lines.findIndex((line) => line.text === MODEL_FENCE_START);
 	if (startIndex < 0) return { description: text };
 	const start = lines[startIndex];
 	const endIndex = lines.findIndex((line, index) => index > startIndex && line.text === MODEL_FENCE_END);
-	if (endIndex < 0) throw invalid(fileBase, "缺少结束标记");
-	if (lines.slice(endIndex + 1).length > 0) throw invalid(fileBase, "结束标记之后还有内容");
+	const lastIndex = endIndex < 0 ? lines.length : endIndex;
 	const models = [];
-	for (let index = startIndex + 1; index < endIndex; index++) {
+	const issues = [];
+	let badLines = 0;
+	for (let index = startIndex + 1; index < lastIndex; index++) {
 		const line = lines[index].text;
+		if (line.trim() === "") continue;
 		let parsed;
 		try {
 			parsed = JSON.parse(line);
 		} catch (error) {
-			throw invalid(fileBase, `第 ${index - startIndex} 行不是合法 JSON：${error instanceof Error ? error.message : String(error)}`);
+			badLines += 1;
+			issues.push(`第 ${index - startIndex} 行不是合法 JSON：${error instanceof Error ? error.message : String(error)}`);
+			continue;
 		}
-		models.push(parseCandidate(fileBase, parsed, `models[${index - startIndex}]`));
+		try {
+			models.push(parseCandidate(fileBase, parsed, `models[${index - startIndex}]`));
+		} catch (error) {
+			badLines += 1;
+			issues.push(error instanceof Error ? error.message : String(error));
+		}
 	}
+	if (models.length === 0) issues.unshift("候选围栏为空或没有可解析的条目");
+	const modelsIssue = issues.length === 0 ? void 0 : `${fileBase} 的候选模型围栏有 ${badLines} 行无法解析（已跳过），读取时按这些候选继续；保存时会恢复严格校验：${issues.join("；")}`;
 	return {
 		description: text.slice(0, start.start),
-		models
+		models,
+		modelsIssue
 	};
 }
 /**
@@ -559,72 +579,6 @@ function serializeRoleFile(input) {
 		provider: candidate.provider,
 		model: candidate.model
 	})).join("\n")}\n${MODEL_FENCE_END}\n`;
-}
-/**
-* 把多个数值熵源混合成一个 [0,1) 的归一化随机数。
-*
-* 单纯依赖 `Math.random()` 有一个真实缺陷：同一时刻、同一进程里对多个角色连续派发时，
-* 各次调用可能落到同一个起点——尤其当候选列表顺序一致时，不同角色会选到同一个模型。
-* 这里在调用方把「单调递增计数 + 时间戳 + Math.random」等多个源一起传进来，
-* 用整数哈希（基于 FNV-1a 的乘法混合，再揉进浮点尾数）打散，使起点在多次派发间充分分散。
-*
-* 纯函数、不读全局状态：所有熵由调用方（entry.ts 的实例级计数器）提供，
-* 因此测试仍可钉死随机源，行为可复现。
-*
-* 全部源缺失/为 NaN 时退回 0（即从第一个候选开始）——派发不能因为熵源坏了就不派。
-*/
-function mixEntropy(sources) {
-	let h = 2166136261;
-	let fed = false;
-	for (const source of sources) {
-		if (typeof source !== "number" || !Number.isFinite(source)) continue;
-		fed = true;
-		const int = Math.trunc(source) >>> 0;
-		h ^= int;
-		h = Math.imul(h, 16777619) >>> 0;
-		const frac = Math.round((source - Math.trunc(source)) * 1048576) >>> 0;
-		h ^= frac;
-		h = Math.imul(h, 16777619) >>> 0;
-	}
-	if (!fed) return 0;
-	h ^= h >>> 15;
-	h = Math.imul(h, 625341585) >>> 0;
-	h ^= h >>> 13;
-	return (h >>> 0) / 4294967296;
-}
-/**
-* 实例级的派发起点随机源：每次调用把「单调递增计数 + 时间戳 + Math.random」三个源
-* 一起喂进 mixEntropy，再归一化到 [0,1)。
-*
-* 为什么需要它：单靠 Math.random 在「同一时刻对多个角色连续派发」时仍可能落到同一
-* 起点（尤其各角色候选列表顺序一致时，会选到同一个模型）。单调计数保证每次调用的
-* 输入都不同，时间戳与 Math.random 再补足不可预测性——起点因此在多次派发间充分分散。
-*
-* 返回的函数就是 router_dispatch 的 deps.random；测试可注入自己的 random（钉死起点），
-* 所以这里只是生产侧的默认值，不影响既有测试。
-*/
-function createDispatchRandom() {
-	let counter = 0;
-	return () => {
-		counter = counter + 1 >>> 0;
-		let now = NaN;
-		try {
-			now = Date.now();
-		} catch {
-			now = NaN;
-		}
-		let rnd = NaN;
-		try {
-			rnd = Math.random();
-		} catch {
-			rnd = NaN;
-		}
-		return mixEntropy([
-			counter,
-			now,
-			rnd
-		]);
-	};
 }
 
 //#endregion
@@ -1624,9 +1578,9 @@ const NAME_MAX = 64;
 const ID_MAX = 64;
 /** 备份目录名前缀（collaboration/roles.bak-<时间戳>/）。 */
 const BACKUP_PREFIX = "roles.bak-";
-let tmpSeq = 0;
+let tmpSeq$1 = 0;
 /** 生产用 node:fs/promises 适配器。 */
-function nodeFs() {
+function nodeFs$1() {
 	return {
 		mkdirp: async (dir) => {
 			await mkdir(dir, { recursive: true });
@@ -1639,7 +1593,7 @@ function nodeFs() {
 		lstat: (p) => lstat(p)
 	};
 }
-function isEnoent$1(error) {
+function isEnoent$2(error) {
 	return typeof error === "object" && error !== null && error.code === "ENOENT";
 }
 /**
@@ -1670,8 +1624,8 @@ function validateRoleId(raw) {
 	return id;
 }
 /** 原子写：同目录临时文件 → rename 覆盖；目录准备也纳入 IO_ERROR 包装。 */
-async function atomicWrite(fs, target, content) {
-	const tmp = `${target}.tmp-${process.pid}-${++tmpSeq}`;
+async function atomicWrite$1(fs, target, content) {
+	const tmp = `${target}.tmp-${process.pid}-${++tmpSeq$1}`;
 	try {
 		await fs.mkdirp(join(target, ".."));
 		await fs.writeFile(tmp, content);
@@ -1681,25 +1635,31 @@ async function atomicWrite(fs, target, content) {
 		throw new CollaborationError("IO_ERROR", `写入失败: ${target}`, { cause: error });
 	}
 }
-/** 对外模板：models 为空数组时不出现（与存储口径一致）。 */
+/** 对外模板：models 为空数组时不出现（与存储口径一致）；modelsIssue 有才出现。 */
 function toTemplate(file) {
-	if (file.models !== void 0 && file.models.length > 0) return {
-		id: file.id,
-		name: file.name,
-		description: file.description,
-		models: file.models
-	};
-	return {
+	if (file.models !== void 0 && file.models.length > 0) {
+		const template$1 = {
+			id: file.id,
+			name: file.name,
+			description: file.description,
+			models: file.models
+		};
+		if (file.modelsIssue !== void 0) template$1.modelsIssue = file.modelsIssue;
+		return template$1;
+	}
+	const template = {
 		id: file.id,
 		name: file.name,
 		description: file.description
 	};
+	if (file.modelsIssue !== void 0) template.modelsIssue = file.modelsIssue;
+	return template;
 }
 /** 创建 RoleStore。dataDir 为插件数据根，内部拼一次 collaboration 命名空间。 */
 function createRoleStore(dataDir, deps = {}) {
 	const base = join(dataDir, NAMESPACE$2);
 	const rolesDir = join(base, "roles");
-	const fs = deps.fs ?? nodeFs();
+	const fs = deps.fs ?? nodeFs$1();
 	const now = deps.now ?? (() => Date.now());
 	const guard = new PathGuard(fs, base);
 	const rolePath = (id) => join(rolesDir, `${id}${ROLE_EXT}`);
@@ -1710,7 +1670,7 @@ function createRoleStore(dataDir, deps = {}) {
 		writeChain = run.then(() => void 0, () => void 0);
 		return run;
 	};
-	/** 读一个角色文件（按文件名主干）。 */
+	/** 读一个角色文件（按文件名主干）。坏角色围栏不在这里抛：调用方 readAll 逐文件容错。 */
 	const readRoleFile = async (base$1) => {
 		const path = rolePath(base$1);
 		await guard.assertDirChain(path);
@@ -1719,7 +1679,7 @@ function createRoleStore(dataDir, deps = {}) {
 		try {
 			text = await fs.readFile(path);
 		} catch (error) {
-			if (isEnoent$1(error)) throw new CollaborationError("NOT_FOUND", `角色模板不存在: ${path}`);
+			if (isEnoent$2(error)) throw new CollaborationError("NOT_FOUND", `角色模板不存在: ${path}`);
 			throw new CollaborationError("IO_ERROR", `角色模板读取失败: ${path}`, { cause: error });
 		}
 		const parsed = parseRoleDocument(base$1, text);
@@ -1731,6 +1691,7 @@ function createRoleStore(dataDir, deps = {}) {
 				legacy: false
 			};
 			if (parsed.models !== void 0) file.models = parsed.models;
+			if (parsed.modelsIssue !== void 0) file.modelsIssue = parsed.modelsIssue;
 			return file;
 		}
 		const legacy = {
@@ -1740,16 +1701,21 @@ function createRoleStore(dataDir, deps = {}) {
 			legacy: true
 		};
 		if (parsed.models !== void 0) legacy.models = parsed.models;
+		if (parsed.modelsIssue !== void 0) legacy.modelsIssue = parsed.modelsIssue;
 		return legacy;
 	};
-	/** 读出全部角色文件（不做名字映射，不排序）。 */
+	/**
+	* 读出全部角色文件（不做名字映射，不排序）。**逐文件容错**（照搬 migrateToIds 的做法）：
+	* 一个角色文件的角色围栏坏了不拖垮整库——跳过该文件并记一条 problem（进程内按路径告警一次）。
+	* 只有角色目录本身读不到（readdir 失败）才整体抛错。
+	*/
 	const readAll = async () => {
 		let names;
 		try {
 			await guard.assertDirectory(rolesDir);
 			names = await fs.readdir(rolesDir);
 		} catch (error) {
-			if (isEnoent$1(error)) return [];
+			if (isEnoent$2(error)) return [];
 			if (error instanceof CollaborationError) throw error;
 			throw new CollaborationError("IO_ERROR", "列举角色模板失败", { cause: error });
 		}
@@ -1758,9 +1724,31 @@ function createRoleStore(dataDir, deps = {}) {
 			if (!filename.endsWith(ROLE_EXT)) continue;
 			const base$1 = filename.slice(0, -3);
 			if (base$1 === "") continue;
-			files.push(await readRoleFile(base$1));
+			const path = join(rolesDir, filename);
+			try {
+				files.push(await readRoleFile(base$1));
+			} catch (error) {
+				if (isEnoent$2(error)) continue;
+				const message = error instanceof Error ? error.message : String(error);
+				rememberProblem({
+					file: filename,
+					path,
+					code: error instanceof CollaborationError ? error.code : "IO_ERROR",
+					message
+				});
+				if (!warnedProblems.has(path)) {
+					warnedProblems.add(path);
+					console.warn(`[dsh-router] 角色文件损坏，已跳过（其余角色照常可用）: ${path}（${message}）`);
+				}
+			}
 		}
 		return files;
+	};
+	/** 坏文件清单（进程内累积，按路径去重）：problems() 与 save 的新建 id 避让用。 */
+	const problems = [];
+	const warnedProblems = /* @__PURE__ */ new Set();
+	const rememberProblem = (problem) => {
+		if (!problems.some((row) => row.path === problem.path)) problems.push(problem);
 	};
 	/** 取一个未被占用的 ID（冲突时加 -2、-3 后缀）。 */
 	const uniqueId = (taken, base$1) => {
@@ -1775,7 +1763,7 @@ function createRoleStore(dataDir, deps = {}) {
 		try {
 			existing = await fs.readdir(base);
 		} catch (error) {
-			if (!isEnoent$1(error)) throw new CollaborationError("IO_ERROR", `读取协作目录失败: ${base}`, { cause: error });
+			if (!isEnoent$2(error)) throw new CollaborationError("IO_ERROR", `读取协作目录失败: ${base}`, { cause: error });
 		}
 		const previous = existing.filter((name$1) => name$1.startsWith(BACKUP_PREFIX)).sort();
 		if (previous.length > 0) return join(base, previous[0]);
@@ -1793,6 +1781,10 @@ function createRoleStore(dataDir, deps = {}) {
 			roles.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 			return roles;
 		},
+		async problems() {
+			await readAll();
+			return [...problems];
+		},
 		async read(key) {
 			if (typeof key !== "string" || key.trim() === "") throw new CollaborationError("INVALID_INPUT", "角色名或 id 不能为空");
 			const wanted = key.trim();
@@ -1801,6 +1793,8 @@ function createRoleStore(dataDir, deps = {}) {
 			if (byName !== void 0) return toTemplate(byName);
 			const byId = files.find((file) => file.id === wanted);
 			if (byId !== void 0) return toTemplate(byId);
+			const problem = problems.find((row) => row.file === wanted);
+			if (problem !== void 0) throw new CollaborationError("NOT_FOUND", `角色文件损坏，无法读取：${problem.path}（${problem.message}）；请修复或删除该文件`);
 			throw new CollaborationError("NOT_FOUND", `角色模板不存在: ${wanted}`);
 		},
 		async save(input) {
@@ -1810,9 +1804,15 @@ function createRoleStore(dataDir, deps = {}) {
 			const wantedId = input.id === void 0 ? void 0 : validateRoleId(input.id);
 			return enqueue(async () => {
 				const files = await readAll();
+				const takenIds = new Set(files.map((file) => file.id));
+				for (const problem of problems) if (!takenIds.has(problem.file)) takenIds.add(problem.file);
 				if (wantedId !== void 0) {
 					const target = files.find((file) => file.id === wantedId);
-					if (target === void 0) throw new CollaborationError("NOT_FOUND", `角色不存在: ${wantedId}`);
+					if (target === void 0) {
+						const problem = problems.find((row) => row.file === wantedId);
+						if (problem !== void 0) throw new CollaborationError("NOT_FOUND", `角色文件损坏，无法读取：${problem.path}（${problem.message}）；请修复或删除该文件`);
+						throw new CollaborationError("NOT_FOUND", `角色不存在: ${wantedId}`);
+					}
 					if (files.find((file) => file.id !== wantedId && file.name === name$1) !== void 0) throw new CollaborationError("INVALID_INPUT", `角色名称已被占用: ${name$1}`);
 					const models$1 = explicit !== void 0 ? explicit : target.models;
 					const content$1 = serializeRoleFile({
@@ -1821,7 +1821,7 @@ function createRoleStore(dataDir, deps = {}) {
 						description: input.description,
 						models: models$1
 					});
-					await atomicWrite(fs, rolePath(target.id), content$1);
+					await atomicWrite$1(fs, rolePath(target.id), content$1);
 					const saved$1 = {
 						id: target.id,
 						name: name$1,
@@ -1829,10 +1829,11 @@ function createRoleStore(dataDir, deps = {}) {
 						legacy: false
 					};
 					if (models$1 !== void 0) saved$1.models = models$1;
+					if (target.modelsIssue !== void 0) saved$1.modelsIssue = target.modelsIssue;
 					return toTemplate(saved$1);
 				}
 				if (files.find((file) => file.name === name$1) !== void 0) throw new CollaborationError("INVALID_INPUT", `角色名称已存在: ${name$1}`);
-				const id = uniqueId(new Set(files.map((file) => file.id)), deriveRoleId(name$1));
+				const id = uniqueId(takenIds, deriveRoleId(name$1));
 				const models = explicit ?? [];
 				const content = serializeRoleFile({
 					id,
@@ -1840,7 +1841,7 @@ function createRoleStore(dataDir, deps = {}) {
 					description: input.description,
 					models
 				});
-				await atomicWrite(fs, rolePath(id), content);
+				await atomicWrite$1(fs, rolePath(id), content);
 				const saved = {
 					id,
 					name: name$1,
@@ -1869,7 +1870,7 @@ function createRoleStore(dataDir, deps = {}) {
 				await guard.assertDirectory(rolesDir);
 				names = await fs.readdir(rolesDir);
 			} catch (error) {
-				if (isEnoent$1(error)) return;
+				if (isEnoent$2(error)) return;
 				if (error instanceof CollaborationError) throw error;
 				throw new CollaborationError("IO_ERROR", "迁移旧角色时列举目录失败", { cause: error });
 			}
@@ -1897,7 +1898,7 @@ function createRoleStore(dataDir, deps = {}) {
 				if (existing.some((file) => file.name === name$1)) continue;
 				const id = uniqueId(taken, deriveRoleId(name$1));
 				taken.add(id);
-				await atomicWrite(fs, rolePath(id), serializeRoleFile({
+				await atomicWrite$1(fs, rolePath(id), serializeRoleFile({
 					id,
 					name: name$1,
 					description: record.description
@@ -1911,7 +1912,7 @@ function createRoleStore(dataDir, deps = {}) {
 					await guard.assertDirectory(rolesDir);
 					names = await fs.readdir(rolesDir);
 				} catch (error) {
-					if (isEnoent$1(error)) return {
+					if (isEnoent$2(error)) return {
 						migrated: 0,
 						removed: 0
 					};
@@ -1967,7 +1968,7 @@ function createRoleStore(dataDir, deps = {}) {
 						id = uniqueId(new Set(ids.keys()), baseId);
 					}
 					const content = roleFenceBlock(id, name$1) + entry.text;
-					await atomicWrite(fs, rolePath(id), content);
+					await atomicWrite$1(fs, rolePath(id), content);
 					const written = await fs.readFile(rolePath(id));
 					const check = parseRoleDocument(id, written);
 					if (check.id !== id || check.name !== name$1) throw new CollaborationError("IO_ERROR", `角色迁移后校验失败: ${name$1}`);
@@ -2104,7 +2105,7 @@ function bindingPath(dataDir, sessionId) {
 function isNonEmptyString(value) {
 	return typeof value === "string" && value.trim() !== "";
 }
-function isEnoent(error) {
+function isEnoent$1(error) {
 	return typeof error === "object" && error !== null && error.code === "ENOENT";
 }
 /** 解析绑定文件正文：形状不对返回 undefined（文件在 ≠ 绑定可用，但**仍是子会话**）。 */
@@ -2135,7 +2136,7 @@ async function readBindingState(dataDir, sessionId) {
 	try {
 		text = await readFile(bindingPath(dataDir, sessionId), "utf8");
 	} catch (error) {
-		if (isEnoent(error)) return { kind: "root" };
+		if (isEnoent$1(error)) return { kind: "root" };
 		return { kind: "unknown" };
 	}
 	return {
@@ -2152,7 +2153,7 @@ function syncBindingKind(dataDir, sessionId) {
 		lstatSync(bindingPath(dataDir, sessionId));
 		return "child";
 	} catch (error) {
-		if (isEnoent(error)) return "root";
+		if (isEnoent$1(error)) return "root";
 		return "unknown";
 	}
 }
@@ -3488,7 +3489,387 @@ function createModelSwitch(deps) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/constants.js
+//#region src/collaboration/model-levels.ts
+/** 文件形状版本号。形状变了才升。 */
+const FILE_VERSION = 1;
+join("collaboration", "model-levels.json");
+let tmpSeq = 0;
+/** 生产用 node:fs/promises 适配器（与 roles.ts 同款）。 */
+function nodeFs() {
+	return {
+		mkdirp: async (dir) => {
+			await mkdir(dir, { recursive: true });
+		},
+		readFile: (p) => readFile(p, "utf8"),
+		readdir: () => Promise.reject(/* @__PURE__ */ new Error("readdir 不支持")),
+		writeFile: (p, content) => writeFile(p, content, "utf8"),
+		rename: (from, to) => rename(from, to),
+		remove: (p) => rm(p, { force: true }),
+		lstat: (p) => lstat(p)
+	};
+}
+function isEnoent(error) {
+	return typeof error === "object" && error !== null && error.code === "ENOENT";
+}
+function isRecord$2(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+/** 校验一个 (provider, model) 对：去两端空白后非空、无空字节、无路径分隔符。 */
+function validatePair(rawProvider, rawModel) {
+	if (typeof rawProvider !== "string" || typeof rawModel !== "string") return void 0;
+	const provider = rawProvider.trim();
+	const model = rawModel.trim();
+	if (provider === "" || model === "") return void 0;
+	if (provider.length > 200 || model.length > 200) return void 0;
+	if (provider.includes("\0") || model.includes("\0")) return void 0;
+	if (provider.includes("/") || provider.includes("\\") || model.includes("/") || model.includes("\\")) return void 0;
+	return {
+		provider,
+		model
+	};
+}
+function isModelLevel(value) {
+	return value === "high" || value === "medium" || value === "low";
+}
+/**
+* 内置预填：只列高、低（中靠默认）。匹配口径：provider 精确、model 去空白后大小写不敏感。
+*
+* 每对的核实依据（2026-12-08 静态核实，对照各插件仓 cordis.patch.yml 的挂载行 models 白名单、
+* 目录源码兜底表，以及盘上的角色模板候选围栏；证据随对注明）：
+* - acp-zcode/glm-5.4：dsh-zcode/cordis.patch.yml 挂载行 models 只声明 GLM-5.3/GLM-5.3-Flash/
+*   GLM-5.2；glm-5.4 来自网关动态目录（models.ts 头注释实测到 glm-4.5 … glm-5.4）。
+*   —— 动态，实机核对。
+* - acp-acp-qwen-office/glm-5.4、glm-5.3：dsh-qwen-office/cordis.patch.yml 挂载行 models 白名单
+*   含 glm-5.4（第 46 行）、glm-5.3；FALLBACK_MODELS 两份都在。静态核实为真。
+*   注：step-5-preview 已从上游消失、不再列（qwen-office models.ts 头注释与 FALLBACK_MODELS
+*   均无），原预填表里的 step-5 对是幽灵对、已删。
+* - acp:acp-workbuddy/kimi-k3.1-pro：dsh-workbuddy/cordis.patch.yml 挂载行 models 白名单含
+*   kimi-k3.1-pro。静态核实为真。
+* - acp:acp-trae-cn/minimax-m4、acp:acp-trae-cn/glm-5.3：dsh-trae-cn/cordis.patch.yml 挂载行
+*   models: []（空占位，真实清单 entry 挂载时读 state.vscdb 覆盖，用 src/trae-cn/models.ts 的
+*   FALLBACK_MODELS 兜底）；FALLBACK_MODELS 含 minimax-m4、glm-5.3。静态核实为真。
+* - acp:acp-qoder-global/gmodel、acp:acp-qoder-global/kmodel_latest：qoder/cordis.patch.yml 挂载行 models
+*   白名单含 gmodel（GLM-5.3 x0.8，第 46 行）、kmodel_latest（Kimi-K3.1-Pro x1，第 67 行）。
+*   静态核实为真。别名换绑风险：上游把「最新/推荐」编成别名（gmodel→GLM-5.3、
+*   kmodel_latest→Kimi-K3.1-Pro；model-tiers.ts 头注释已记过），上游换绑会让预填静默
+*   错档——界面始终显示预填值、用户可覆盖，列为已知风险而非再加机制。
+* - acp:acp-qodercn/gmodel、acp:acp-qodercn/kmodel_latest：qodercn/cordis.patch.yml 挂载行
+*   models 白名单含 gmodel、kmodel_latest（第 103 行）。静态核实为真；别名换绑风险同 qoder。
+* - acp:acp-codex-global/gpt-6-astra：dsh-codex/cordis.patch.yml 挂载行 models 含 gpt-6-astra。
+*   静态核实为真。
+* - acp:grok-global/grok-4.7：dsh-grok/cordis.patch.yml 挂载行 models 第一条即 grok-4.7。
+*   静态核实为真。
+* - acp:opencode-global/step-5、gemini-4-argon、hy4：dsh-opencode/cordis.patch.yml 只声明
+*   presetId、无静态 models 白名单（官方全量清单动态拉取）。仓内快照文档
+*   （docs/opencode-go-models.snapshot.json）含 step-5-preview、gemini-4-argon、hy4 ——
+*   —— 动态，实机核对。
+* - iquest/IQuest-Q1：桌面 profile 直连模型（~/.dsh/profiles/desktop/cordis.patch.yml 与
+*   superpowers 预设用 iquest/IQuest-Q1，大小写并存）；宿主 apikey 型 provider，不在任何
+*   插件挂载行里。静态核实为真（以桌面 profile 为源）。
+* - acp:acp-qwen-office/qwen4-max：qwen-office/cordis.patch.yml 挂载行 models 含 qwen4-max。
+*   静态核实为真。
+* - acp:acp-trae-cn/mimo-v2.6-pro：trae-cn FALLBACK_MODELS 含 mimo-v2.6-pro。静态核实为真。
+* - acp:acp-workbuddy/mimo-v2.6-pro、acp:acp-workbuddy/hy4std：workbuddy/cordis.patch.yml 挂载行
+*   models 白名单含 mimo-v2.6-pro、hy4std（第 36 行；WorkBuddy 的 Hy4 即 hy4std，用户原话
+*   「hy=hy4」）。hy4free 不在昨天的池里 → 默认中。静态核实为真。
+* - acp:acp-qodercn/jmodel、qmodel_latest：qodercn/cordis.patch.yml 挂载行 models 含 jmodel
+*   （Step-5-Preview）、qmodel_latest（Qwen4-Max）。静态核实为真。
+*/
+const PRESET_MODEL_LEVELS = {
+	high: [
+		["acp:acp-zcode", "GLM-5.3"],
+		["acp:acp-zcode", "glm-5.4"],
+		["acp:acp-qwen-office", "glm-5.3"],
+		["acp:acp-qwen-office", "glm-5.4"],
+		["acp:acp-workbuddy", "glm-5.3"],
+		["acp:acp-workbuddy", "kimi-k3.1-pro"],
+		["acp:acp-trae-cn", "glm-5.3"],
+		["acp:acp-trae-cn", "minimax-m4"],
+		["acp:acp-qoder-global", "gmodel"],
+		["acp:acp-qoder-global", "kmodel_latest"],
+		["acp:acp-qodercn", "gmodel"],
+		["acp:acp-qodercn", "kmodel_latest"],
+		["acp:acp-codex-global", "gpt-6-astra"],
+		["acp:grok-global", "grok-4.7"]
+	],
+	low: [
+		["acp:opencode-global", "step-5"],
+		["acp:opencode-global", "gemini-4-argon"],
+		["acp:opencode-global", "hy4"],
+		["iquest", "IQuest-Q1"],
+		["acp:acp-qwen-office", "qwen4-max"],
+		["acp:acp-trae-cn", "mimo-v2.6-pro"],
+		["acp:acp-trae-cn", "step-5-preview"],
+		["acp:acp-trae-cn", "qwen4-max"],
+		["acp:acp-workbuddy", "mimo-v2.6-pro"],
+		["acp:acp-workbuddy", "hy4std"],
+		["acp:acp-qodercn", "jmodel"],
+		["acp:acp-qodercn", "qmodel_latest"]
+	]
+};
+/** 预填索引（进程内常量，启动时建一次）：provider → 小写 model → 级别。 */
+const PRESET_INDEX = (() => {
+	const byProvider = /* @__PURE__ */ new Map();
+	for (const [level, pairs] of Object.entries(PRESET_MODEL_LEVELS)) for (const [provider, model] of pairs) {
+		let byModel = byProvider.get(provider);
+		if (byModel === void 0) {
+			byModel = /* @__PURE__ */ new Map();
+			byProvider.set(provider, byModel);
+		}
+		byModel.set(model.trim().toLowerCase(), level);
+	}
+	return byProvider;
+})();
+/** 预填级别查询（派发与面板用）：某 (provider, model) 的预填级别；provider 精确、model 大小写不敏感。 */
+function presetLevel(provider, model) {
+	const byModel = PRESET_INDEX.get(provider);
+	if (byModel === void 0) return void 0;
+	return byModel.get(model.trim().toLowerCase());
+}
+/** 校验并归一化文件形状；不合法抛 CollaborationError('CORRUPT_RECORD')。 */
+function parseFile(text) {
+	let parsed;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		throw new CollaborationError("CORRUPT_RECORD", "标签文件不是合法 JSON");
+	}
+	if (!isRecord$2(parsed)) throw new CollaborationError("CORRUPT_RECORD", "标签文件不是对象");
+	if (parsed["version"] !== FILE_VERSION) throw new CollaborationError("CORRUPT_RECORD", `标签文件版本不是 ${FILE_VERSION}`);
+	const levels = parsed["levels"];
+	if (!isRecord$2(levels)) throw new CollaborationError("CORRUPT_RECORD", "标签文件的 levels 不是对象");
+	const normalized = {};
+	for (const [rawProvider, models] of Object.entries(levels)) {
+		const pair = validatePair(rawProvider, rawProvider);
+		if (pair === void 0) throw new CollaborationError("CORRUPT_RECORD", `标签文件提供方名非法: ${rawProvider}`);
+		if (!isRecord$2(models)) throw new CollaborationError("CORRUPT_RECORD", `标签文件 ${rawProvider} 下的模型表不是对象`);
+		const table = {};
+		for (const [rawModel, level] of Object.entries(models)) {
+			const entry = validatePair(pair.provider, rawModel);
+			if (entry === void 0) throw new CollaborationError("CORRUPT_RECORD", `标签文件模型名非法: ${rawProvider}/${rawModel}`);
+			if (!isModelLevel(level)) throw new CollaborationError("CORRUPT_RECORD", `标签文件级别不在枚举: ${rawProvider}/${rawModel}`);
+			table[entry.model] = level;
+		}
+		if (Object.keys(table).length > 0) normalized[pair.provider] = table;
+	}
+	return {
+		version: FILE_VERSION,
+		levels: normalized
+	};
+}
+/** 序列化：按 provider、model 排序，同一份内容永远同一份字节。 */
+function serializeFile(file) {
+	const levels = {};
+	for (const provider of Object.keys(file.levels).sort()) {
+		const table = file.levels[provider];
+		if (table === void 0) continue;
+		const sorted = {};
+		for (const model of Object.keys(table).sort()) {
+			const level = table[model];
+			if (level !== void 0) sorted[model] = level;
+		}
+		if (Object.keys(sorted).length > 0) levels[provider] = sorted;
+	}
+	return `${JSON.stringify({
+		version: FILE_VERSION,
+		levels
+	}, null, 2)}\n`;
+}
+/** 原子写：同目录临时文件 → rename 覆盖；失败删临时文件、旧文件不动（照 roles.ts）。 */
+async function atomicWrite(fs, target, content) {
+	const tmp = `${target}.tmp-${process.pid}-${++tmpSeq}`;
+	try {
+		await fs.mkdirp(join(target, ".."));
+		await fs.writeFile(tmp, content);
+		await fs.rename(tmp, target);
+	} catch (error) {
+		await fs.remove(tmp).catch(() => {});
+		throw new CollaborationError("IO_ERROR", `写入失败: ${target}`, { cause: error });
+	}
+}
+/** 把读到的显式表拍平成按 provider、model 排序的条目列表。 */
+function flatten(levels) {
+	const out = [];
+	for (const provider of Object.keys(levels).sort()) {
+		const table = levels[provider];
+		for (const model of Object.keys(table).sort()) out.push({
+			provider,
+			model,
+			level: table[model],
+			source: "explicit"
+		});
+	}
+	return out;
+}
+/** 创建模型级别存储。dataDir 缺省 $DSH_HOME/router（调用方传入解析后的 dataDir）。 */
+function createModelLevelsStore(dataDir, deps = {}) {
+	const base = join(dataDir, "collaboration");
+	const path = join(base, "model-levels.json");
+	const fs = deps.fs ?? nodeFs();
+	const guard = new PathGuard(fs, base);
+	/** 进程内写队列：完整写操作从调用入口排队，按提交顺序而非 IO 完成时刻排序。 */
+	let writeChain = Promise.resolve();
+	const enqueue = (task) => {
+		const run = writeChain.then(task, task);
+		writeChain = run.then(() => void 0, () => void 0);
+		return run;
+	};
+	/** 进程内告警一次（损坏按空表继续，不抛、不挡派发）。 */
+	let warnedCorrupt = false;
+	let warnedIo = false;
+	return {
+		path,
+		async read() {
+			try {
+				await guard.assertRegularFile(path, "模型能力级别文件");
+				const text = await fs.readFile(path);
+				try {
+					return {
+						entries: flatten(parseFile(text).levels),
+						path
+					};
+				} catch (error) {
+					if (error instanceof CollaborationError && error.code === "CORRUPT_RECORD") {
+						if (!warnedCorrupt) {
+							warnedCorrupt = true;
+							console.warn(`[dsh-router] 模型能力级别文件损坏，按空表继续（用户显式标签暂不生效）: ${path}（${error.message}）`);
+						}
+						return {
+							entries: [],
+							problem: "corrupt",
+							path
+						};
+					}
+					throw error;
+				}
+			} catch (error) {
+				if (error instanceof CollaborationError) {
+					if (error.code === "NOT_FOUND") return {
+						entries: [],
+						path
+					};
+					if (error.code === "CORRUPT_RECORD") {
+						if (!warnedCorrupt) {
+							warnedCorrupt = true;
+							console.warn(`[dsh-router] 模型能力级别文件损坏，按空表继续（用户显式标签暂不生效）: ${path}（${error.message}）`);
+						}
+						return {
+							entries: [],
+							problem: "corrupt",
+							path
+						};
+					}
+					if (error.code === "INVALID_INPUT") {
+						const ioReason$2 = error.message;
+						if (!warnedIo) {
+							warnedIo = true;
+							console.warn(`[dsh-router] 模型能力级别文件不可读（io），按空表继续: ${path}（${ioReason$2}）`);
+						}
+						return {
+							entries: [],
+							problemIo: "io",
+							ioReason: ioReason$2,
+							path
+						};
+					}
+					const ioReason$1 = error instanceof Error ? error.message : String(error);
+					if (!warnedIo) {
+						warnedIo = true;
+						console.warn(`[dsh-router] 模型能力级别文件不可读（io），按空表继续: ${path}（${ioReason$1}）`);
+					}
+					return {
+						entries: [],
+						problemIo: "io",
+						ioReason: ioReason$1,
+						path
+					};
+				}
+				if (isEnoent(error)) return {
+					entries: [],
+					path
+				};
+				const ioReason = error instanceof Error ? error.message : String(error);
+				if (!warnedIo) {
+					warnedIo = true;
+					console.warn(`[dsh-router] 模型能力级别文件不可读（io），按空表继续: ${path}（${ioReason}）`);
+				}
+				return {
+					entries: [],
+					problemIo: "io",
+					ioReason,
+					path
+				};
+			}
+		},
+		async set(input) {
+			const pair = validatePair(input.provider, input.model);
+			if (pair === void 0) throw new CollaborationError("INVALID_INPUT", "提供方或模型名非法（空、超 200 字符或含路径分隔符）");
+			if (input.level !== null && !isModelLevel(input.level)) throw new CollaborationError("INVALID_INPUT", `级别不在枚举: ${String(input.level)}`);
+			return enqueue(async () => {
+				const current = await this.read();
+				if (current.problem === "corrupt") throw new CollaborationError("CORRUPT_RECORD", `模型能力级别文件已损坏，拒绝写入以免覆盖: ${path}（删除该文件即可恢复）`);
+				if (current.problemIo === "io") throw new CollaborationError("IO_ERROR", `模型能力级别文件不可读，拒绝写入: ${path}${current.ioReason === void 0 ? "" : `（${current.ioReason}）`}`);
+				const levels = {};
+				for (const entry of current.entries) {
+					let table = levels[entry.provider];
+					if (table === void 0) {
+						table = {};
+						levels[entry.provider] = table;
+					}
+					table[entry.model] = entry.level;
+				}
+				if (input.level === null) {
+					const table = levels[pair.provider];
+					if (table !== void 0) {
+						delete table[pair.model];
+						if (Object.keys(table).length === 0) delete levels[pair.provider];
+					}
+				} else {
+					let table = levels[pair.provider];
+					if (table === void 0) {
+						table = {};
+						levels[pair.provider] = table;
+					}
+					table[pair.model] = input.level;
+				}
+				const file = {
+					version: FILE_VERSION,
+					levels
+				};
+				await atomicWrite(fs, path, serializeFile(file));
+				return {
+					entry: effectiveLevelOf(pair.provider, pair.model, input.level),
+					file
+				};
+			});
+		}
+	};
+}
+/** 生效级别纯函数：显式标签 > 预填 > 默认 medium。 */
+function effectiveLevelOf(provider, model, explicit) {
+	if (explicit !== null && explicit !== void 0) return {
+		provider,
+		model,
+		level: explicit,
+		source: "explicit"
+	};
+	const preset = presetLevel(provider, model);
+	if (preset !== void 0) return {
+		provider,
+		model,
+		level: preset,
+		source: "preset"
+	};
+	return {
+		provider,
+		model,
+		level: "medium",
+		source: "default"
+	};
+}
+
+//#endregion
+//#region ../../../dsh-model-quota/lib/constants.js
 /**
 * 额度快照契约的常量。
 *
@@ -3520,7 +3901,7 @@ const DEFAULT_QUOTA_REFRESH_MS = 5 * 6e4;
 const QUOTA_SLUG_PATTERN = /^[a-z0-9-]{1,40}$/;
 
 //#endregion
-//#region ../dsh-model-quota/lib/paths.js
+//#region ../../../dsh-model-quota/lib/paths.js
 /** 判断 slug 是否合法（文件名白名单，防路径穿越）。 */
 function isValidQuotaSlug(slug) {
 	return typeof slug === "string" && QUOTA_SLUG_PATTERN.test(slug);
@@ -3541,7 +3922,7 @@ function quotaDirectory(options = {}) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/scrub.js
+//#region ../../../dsh-model-quota/lib/scrub.js
 /**
 * 脱敏工具：契约不允许出现绝对路径。
 *
@@ -3596,7 +3977,7 @@ function describeError(error) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/normalize.js
+//#region ../../../dsh-model-quota/lib/normalize.js
 const STATES = new Set(QUOTA_STATES);
 const WINDOW_KINDS = new Set(QUOTA_WINDOW_KINDS);
 /** stateDetail 的长度上限（契约要求 ≤200 字符）。 */
@@ -3753,7 +4134,7 @@ function normalizeSnapshot(raw) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/read.js
+//#region ../../../dsh-model-quota/lib/read.js
 /**
 * 读 `model-quota/` 目录下全部 `*.json` 快照。
 *
@@ -4060,6 +4441,11 @@ const name = "@goodjin2/dsh-router";
 const inject = [];
 /** 根配置：只有 dataDir，全部可缺省（缺省 DSH_HOME/router，运行时解析一次）。 */
 const Config = Schema.object({ dataDir: Schema.string().default("") });
+/** 派发用的宿主模型目录取用器（sessionController.modelCatalog 的可选包装）。 */
+const toModelCatalogFace = (sc) => {
+	if (sc === void 0) return void 0;
+	return () => ({ modelCatalog: () => sc.modelCatalog() });
+};
 /**
 * 装载入口：组装根服务并 provide，接线模型切换与会话事件。标准 Cordis 生命周期——
 * 返回注销器（存储单实例随 fiber 销毁自然回收；保留 disposer 形状）。
@@ -4070,9 +4456,10 @@ function apply(ctx, rawConfig) {
 	const childModelRuns = /* @__PURE__ */ new Map();
 	const modelBreakers = /* @__PURE__ */ new Map();
 	const modelQuotas = createQuotaService();
-	const nextDispatchRandom = createDispatchRandom();
+	const nextDispatchRandom = () => Math.random();
 	const routerPrompt$1 = createRouterPromptService({ dataDir: runtime.dataDir });
 	let llmFace;
+	let scFace;
 	const face = {
 		records: runtime.records,
 		roles: runtime.roles,
@@ -4089,7 +4476,8 @@ function apply(ctx, rawConfig) {
 		modelBreakers,
 		modelQuotas,
 		getLlm: () => llmFace,
-		catalogLlm: () => llmFace
+		modelCatalog: toModelCatalogFace(scFace),
+		modelLevels: createModelLevelsStore(runtime.dataDir)
 	};
 	const released = (!!ctx.root?.provide ? ctx.root.provide.bind(ctx.root) : ctx.provide.bind(ctx))("routerCollaboration", face);
 	const disposeService = typeof released === "function" ? released : () => {};
@@ -4134,6 +4522,10 @@ function apply(ctx, rawConfig) {
 	} catch (error) {
 		warnQuotaLoad(error);
 	}
+	track(ctx.inject?.(["sessionController"], (child) => {
+		const sc = child.sessionController;
+		if (sc !== void 0 && typeof sc.modelCatalog === "function") scFace = sc;
+	}));
 	track(ctx.inject?.(["llm"], (child) => {
 		const llm = child.llm;
 		if (llm !== void 0 && typeof llm.listProviders === "function" && typeof llm.listModels === "function") llmFace = llm;

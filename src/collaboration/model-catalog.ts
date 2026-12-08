@@ -22,8 +22,85 @@ export interface ModelListedLlm {
   listModels(provider: string): Promise<ReadonlyArray<{ id?: string }>> | ReadonlyArray<{ id?: string }>
 }
 
-/** 目录查询的三种结果：present / missing / unreadable（见 modelListed）。 */
-export type ModelListed = 'missing' | 'present' | 'unreadable'
+/**
+ * 模型目录查询的三种结果（判定核心见下）：present = 在目录里；missing = 提供方可路由
+ * 但清单不含该模型；unlisted = 提供方不在可路由名单里（可能被隐藏）；unreadable =
+ * 目录本身读不到（判不了）。判定「在名单但清单里没有」是 missing 与 unlisted 的分界：
+ * 前者说明用户主动取消勾选/移除、后者说明提供方当前没被路由，两者的提示口径不同。
+ */
+export type ModelListed = 'missing' | 'present' | 'unlisted' | 'unreadable'
+
+/** 可路由分组（groups 里的一项）：提供方 id 与它的模型条目。 */
+export interface CatalogGroup {
+  id: string
+  name?: string
+  models: ReadonlyArray<{ id?: string; name?: string; description?: string }>
+}
+
+/** 一次读目录的结果（派发选级别用）：分组 / 可路由提供方名单 / 失败清单 / 问题说明。 */
+export interface ModelCatalogRead {
+  groups: CatalogGroup[]
+  routableProviders: ReadonlyArray<string>
+  failures: ReadonlyArray<{ id?: string; name?: string }>
+  /** 目录形状不对（不是对象、缺字段）；超时/抛错由调用方单独标原因。 */
+  problem?: 'shape'
+}
+
+/** 目录里某个 (provider, model) 对的三态判定：present / missing / unlisted。 */
+export type RoutableVerdict = 'present' | 'missing' | 'unlisted'
+
+/** 模型目录（sessionController.modelCatalog() 的最小面）：一次调用拿全量。 */
+export interface ModelCatalogReaderFace {
+  modelCatalog(): Promise<unknown>
+}
+
+/**
+ * 规范化一次 modelCatalog() 结果；形状不对返回 problem='shape'（调用方按「读不到目录」处理）。
+ * 只读可路由分组（模型数为 0 的提供方不进 groups，宿主已过滤）与 failures，其余字段不关心。
+ */
+export function parseModelCatalog(value: unknown): ModelCatalogRead | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return { groups: [], routableProviders: [], failures: [], problem: 'shape' }
+  const record = value as { groups?: unknown; routableProviders?: unknown; failures?: unknown }
+  if (!Array.isArray(record.groups) || !Array.isArray(record.routableProviders)) {
+    return { groups: [], routableProviders: [], failures: [], problem: 'shape' }
+  }
+  const groups: CatalogGroup[] = []
+  for (const group of record.groups) {
+    if (typeof group !== 'object' || group === null || Array.isArray(group)) continue
+    const g = group as { id?: unknown; name?: unknown; models?: unknown }
+    if (typeof g.id !== 'string' || g.id.trim() === '') continue
+    const models = Array.isArray(g.models)
+      ? g.models.filter((m): m is { id?: string; name?: string; description?: string } => typeof m === 'object' && m !== null && !Array.isArray(m))
+      : []
+    groups.push({ id: g.id, name: typeof g.name === 'string' ? g.name : undefined, models })
+  }
+  const routableProviders = record.routableProviders.filter((id): id is string => typeof id === 'string')
+  const failures = Array.isArray(record.failures)
+    ? record.failures.filter((f): f is { id?: string; name?: string } => typeof f === 'object' && f !== null && !Array.isArray(f))
+    : []
+  return { groups, routableProviders, failures }
+}
+
+/** provider 是否在可路由名单里（groups 非空的提供方）。 */
+export function routable(providers: ReadonlyArray<{ id?: string }> | undefined, provider: string): boolean {
+  return providerListed(providers, provider)
+}
+
+/**
+ * 判定核心（唯一口径）：拿预取到的 providers / models 判 present / missing / unlisted。
+ * 调用方只有拿到 providers 与某 provider 的 models 后才调（派发按级别筛成员时用），
+ * 判定口径与 judgeListed 一致：provider 不在名单 = unlisted；名单在而模型不在 = missing。
+ */
+export function judgeRoutable(
+  providers: ReadonlyArray<{ id?: string }> | undefined,
+  models: ReadonlyArray<{ id?: string }> | undefined,
+  provider: string,
+  model: string,
+): RoutableVerdict {
+  if (!routable(providers, provider)) return 'unlisted'
+  if (models === undefined) return 'unlisted'
+  return models.some((item) => item?.id === model) ? 'present' : 'missing'
+}
 
 /** provider 是否在目录名单里（判定的第一步；带缓存的取数方也用它决定要不要继续查该 provider 的清单）。 */
 export function providerListed(

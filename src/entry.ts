@@ -20,7 +20,7 @@ import Schema from '@deepseek-ai/schemastery'
 
 import { createCollaborationRuntime } from './collaboration/runtime.ts'
 import type { CollaborationLlm } from './collaboration/routes.ts'
-import { createDispatchRandom } from './collaboration/role-models.ts'
+import { shuffleCandidates } from './collaboration/role-models.ts'
 import { seedPresetRoles } from './collaboration/roles.ts'
 import { createActiveTaskCache, type ActiveTaskCache } from './collaboration/active-tasks.ts'
 import { createRoleDutyService, type RoleDutyService } from './collaboration/role-duty.ts'
@@ -33,7 +33,8 @@ import {
 } from './collaboration/model-switch.ts'
 import type { BreakerTable } from './collaboration/circuit-breaker.ts'
 import type { ModelCatalogFace, ModelCatalogLookup } from './collaboration/reasoning-effort.ts'
-import type { ModelListedLlm } from './collaboration/model-catalog.ts'
+import type { ModelCatalogReaderFace } from './collaboration/model-catalog.ts'
+import { createModelLevelsStore } from './collaboration/model-levels.ts'
 import { createQuotaService, startQuotaRefresher, type QuotaService } from './collaboration/quota.ts'
 
 /** 额度快照刷新 effect 的标签（host-entry 接线测试断言用）。 */
@@ -61,6 +62,17 @@ export const Config = Schema.object({
  */
 type EntryLlmFace = CollaborationLlm & ModelCatalogFace
 
+/** 宿主 sessionController 的最小面（可选注入；派发按级别选模型的候选全集）。 */
+interface SessionControllerFace {
+  modelCatalog(): Promise<unknown>
+}
+
+/** 派发用的宿主模型目录取用器（sessionController.modelCatalog 的可选包装）。 */
+const toModelCatalogFace = (sc: SessionControllerFace | undefined): (() => ModelCatalogReaderFace | undefined) | undefined => {
+  if (sc === undefined) return undefined
+  return () => ({ modelCatalog: () => sc.modelCatalog() })
+}
+
 /** 根服务对外暴露的面（tools/context 行经作用域链取用）。 */
 export interface RouterCollaborationFace {
   records: ReturnType<typeof createCollaborationRuntime>['records']
@@ -80,11 +92,9 @@ export interface RouterCollaborationFace {
   routerPrompt: RouterPromptService
   /** 本次 apply 的子会话候选游标。不落盘，卸载后不重建。 */
   childModelRuns: Map<string, ChildModelRun>
-  /**
-   * 派发起点随机源（共享单实例）：每次调用混入一个实例级单调计数 + 时间戳 + Math.random，
-   * 让连续多次派发落到不同起点——不再因「同一时刻 + 候选列表顺序一致」而选到同一个模型。
-   * 工具行经此覆盖 deps.random（默认 Math.random 只是兜底）。
-   */
+  /** 派发随机源（共享单实例）：均匀洗牌不需要多熵混合（洗牌本身就分散起点），
+   * 每次调用就是一个 Math.random；派发工具缺席随机源时也退回 Math.random。
+   * 工具行经此覆盖 deps.random。 */
   nextDispatchRandom(): number
   /**
    * 模型熔断表（共享单实例）：按提供方+模型逐个记出错后的熔断期。
@@ -99,16 +109,19 @@ export interface RouterCollaborationFace {
    */
   modelQuotas: QuotaService
   /**
-   * 宿主模型目录（可选，机会式注入 llm）：判定候选是否支持某档推理强度。
+   * 宿主模型目录（可选，机会式注入 sessionController）：派发按级别选模型的候选全集。
+   * 取用器形式——调用时取值，sessionController 晚注入也能取到；缺席/读不到就拒绝派发
+   * 并说明（没有目录就没有可路由集合，不盲派）。
+   */
+  modelCatalog?: () => ModelCatalogReaderFace | undefined
+  /** 模型能力级别标签存储（共享单实例）：显式标签 + 预填；派发按级别选候选。 */
+  modelLevels: { read(): Promise<import('./collaboration/model-levels.ts').ModelLevelsRead> }
+  /**
+   * 宿主模型目录（可选，机会式注入 llm）：判定候选支持哪几档推理强度。
    * 取用器形式——调用时取值，llm 晚注入也能取到；缺席/读不到就不传强度
    * （按模型/通道默认），绝不硬传一档模型不认的强度。
    */
   getLlm?: ModelCatalogLookup
-  /**
-   * 宿主模型目录（可选，机会式注入 llm）：派发时把「不在目录里」的候选剔掉。
-   * 取用器形式——调用时取值，llm 晚注入也能取到；缺席/读不到就照常派（判不了就不判）。
-   */
-  catalogLlm?: () => ModelListedLlm | undefined
 }
 
 /** apply 收到的 ctx 最小面：provide 必需；root 用于全局服务发布；inject 机会式。 */
@@ -133,10 +146,12 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
   const modelQuotas = createQuotaService()
   // 派发起点随机源（共享单实例）：混入实例级单调计数 + 时间戳 + Math.random，
   // 让连续多次派发落到不同起点，不再因同一时刻 + 候选顺序一致而选到同一个模型。
-  const nextDispatchRandom = createDispatchRandom()
+  // 派发随机源：均匀洗牌不需要多熵混合（洗牌本身就分散起点），直接 Math.random。
+  const nextDispatchRandom = (): number => Math.random()
   const routerPrompt = createRouterPromptService({ dataDir: runtime.dataDir })
   // 宿主 llm 面（机会式注入，可能晚于本行到达）：取用器形式，用时取值。
   let llmFace: EntryLlmFace | undefined
+  let scFace: SessionControllerFace | undefined
   const face: RouterCollaborationFace = {
     records: runtime.records,
     roles: runtime.roles,
@@ -153,7 +168,8 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
     modelBreakers,
     modelQuotas,
     getLlm: () => llmFace,
-    catalogLlm: () => llmFace,
+    modelCatalog: toModelCatalogFace(scFace),
+    modelLevels: createModelLevelsStore(runtime.dataDir),
   }
   // 服务必须发布到根作用域：预设内部插件（tools/context 行）经 isolate 符号解析服务，
   // 只有根级 provide 才能让所有子上下文（含预设 realm）看见。ctx.provide 只发布到
@@ -232,6 +248,14 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
   } catch (error) {
     warnQuotaLoad(error)
   }
+  // sessionController 与 llm 分开注入（同 workbench 的做法）：两者都就绪各自生效，
+  // 互不拖累。sessionController 提供 modelCatalog（派发候选全集），是可选能力。
+  track(ctx.inject?.(['sessionController'], (child) => {
+    const sc = (child as { sessionController?: SessionControllerFace }).sessionController
+    if (sc !== undefined && typeof sc.modelCatalog === 'function') {
+      scFace = sc
+    }
+  }))
   track(ctx.inject?.(['llm'], (child) => {
     const llm = (child as { llm?: EntryLlmFace }).llm
     if (llm !== undefined && typeof llm.listProviders === 'function' && typeof llm.listModels === 'function') {

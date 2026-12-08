@@ -1,10 +1,10 @@
 import Schema from "@deepseek-ai/schemastery";
 import { join } from "node:path";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import "node:crypto";
 import "@deepseek-ai/dsh-compaction";
 import "@deepseek-ai/dsh-compaction/checkpoint";
 import "@deepseek-ai/dsh-llm";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 
 //#region src/collaboration/types.ts
 /** 协作域统一错误。 */
@@ -19,37 +19,97 @@ var CollaborationError = class extends Error {
 };
 
 //#endregion
-//#region src/collaboration/model-tiers.ts
+//#region src/collaboration/model-levels.ts
+join("collaboration", "model-levels.json");
 /**
-* 同前缀但**不是**重模型的 id，必须显式排除，免得被误认成重候选：
-* mmodel = MiniMax-M3.1-Flash、qmodel_latest = Qwen4-Max、jmodel = Step-5、
-* gfmodel = GLM-5.3-Flash、kmodel = Kimi-K2.8-preview（全部轻档）。
+* 内置预填：只列高、低（中靠默认）。匹配口径：provider 精确、model 去空白后大小写不敏感。
+*
+* 每对的核实依据（2026-12-08 静态核实，对照各插件仓 cordis.patch.yml 的挂载行 models 白名单、
+* 目录源码兜底表，以及盘上的角色模板候选围栏；证据随对注明）：
+* - acp-zcode/glm-5.4：dsh-zcode/cordis.patch.yml 挂载行 models 只声明 GLM-5.3/GLM-5.3-Flash/
+*   GLM-5.2；glm-5.4 来自网关动态目录（models.ts 头注释实测到 glm-4.5 … glm-5.4）。
+*   —— 动态，实机核对。
+* - acp-acp-qwen-office/glm-5.4、glm-5.3：dsh-qwen-office/cordis.patch.yml 挂载行 models 白名单
+*   含 glm-5.4（第 46 行）、glm-5.3；FALLBACK_MODELS 两份都在。静态核实为真。
+*   注：step-5-preview 已从上游消失、不再列（qwen-office models.ts 头注释与 FALLBACK_MODELS
+*   均无），原预填表里的 step-5 对是幽灵对、已删。
+* - acp:acp-workbuddy/kimi-k3.1-pro：dsh-workbuddy/cordis.patch.yml 挂载行 models 白名单含
+*   kimi-k3.1-pro。静态核实为真。
+* - acp:acp-trae-cn/minimax-m4、acp:acp-trae-cn/glm-5.3：dsh-trae-cn/cordis.patch.yml 挂载行
+*   models: []（空占位，真实清单 entry 挂载时读 state.vscdb 覆盖，用 src/trae-cn/models.ts 的
+*   FALLBACK_MODELS 兜底）；FALLBACK_MODELS 含 minimax-m4、glm-5.3。静态核实为真。
+* - acp:acp-qoder-global/gmodel、acp:acp-qoder-global/kmodel_latest：qoder/cordis.patch.yml 挂载行 models
+*   白名单含 gmodel（GLM-5.3 x0.8，第 46 行）、kmodel_latest（Kimi-K3.1-Pro x1，第 67 行）。
+*   静态核实为真。别名换绑风险：上游把「最新/推荐」编成别名（gmodel→GLM-5.3、
+*   kmodel_latest→Kimi-K3.1-Pro；model-tiers.ts 头注释已记过），上游换绑会让预填静默
+*   错档——界面始终显示预填值、用户可覆盖，列为已知风险而非再加机制。
+* - acp:acp-qodercn/gmodel、acp:acp-qodercn/kmodel_latest：qodercn/cordis.patch.yml 挂载行
+*   models 白名单含 gmodel、kmodel_latest（第 103 行）。静态核实为真；别名换绑风险同 qoder。
+* - acp:acp-codex-global/gpt-6-astra：dsh-codex/cordis.patch.yml 挂载行 models 含 gpt-6-astra。
+*   静态核实为真。
+* - acp:grok-global/grok-4.7：dsh-grok/cordis.patch.yml 挂载行 models 第一条即 grok-4.7。
+*   静态核实为真。
+* - acp:opencode-global/step-5、gemini-4-argon、hy4：dsh-opencode/cordis.patch.yml 只声明
+*   presetId、无静态 models 白名单（官方全量清单动态拉取）。仓内快照文档
+*   （docs/opencode-go-models.snapshot.json）含 step-5-preview、gemini-4-argon、hy4 ——
+*   —— 动态，实机核对。
+* - iquest/IQuest-Q1：桌面 profile 直连模型（~/.dsh/profiles/desktop/cordis.patch.yml 与
+*   superpowers 预设用 iquest/IQuest-Q1，大小写并存）；宿主 apikey 型 provider，不在任何
+*   插件挂载行里。静态核实为真（以桌面 profile 为源）。
+* - acp:acp-qwen-office/qwen4-max：qwen-office/cordis.patch.yml 挂载行 models 含 qwen4-max。
+*   静态核实为真。
+* - acp:acp-trae-cn/mimo-v2.6-pro：trae-cn FALLBACK_MODELS 含 mimo-v2.6-pro。静态核实为真。
+* - acp:acp-workbuddy/mimo-v2.6-pro、acp:acp-workbuddy/hy4std：workbuddy/cordis.patch.yml 挂载行
+*   models 白名单含 mimo-v2.6-pro、hy4std（第 36 行；WorkBuddy 的 Hy4 即 hy4std，用户原话
+*   「hy=hy4」）。hy4free 不在昨天的池里 → 默认中。静态核实为真。
+* - acp:acp-qodercn/jmodel、qmodel_latest：qodercn/cordis.patch.yml 挂载行 models 含 jmodel
+*   （Step-5-Preview）、qmodel_latest（Qwen4-Max）。静态核实为真。
 */
-const NON_HEAVY_EXCLUSIONS = new Set([
-	"mmodel",
-	"qmodel_latest",
-	"jmodel",
-	"gfmodel",
-	"kmodel"
-]);
-/**
-* 已知轻模型 id（用于区分「混配告警」与「全未知告警」）：内置降级池 + 设计里四个
-* 轻档组的候选 id，外加 workbuddy 的 hy4free（免费档 Hy4，不在设计轻档组、但同为
-* 已知轻模型，出现时不应触发「全未知」告警）。命中与否只影响要不要告警，
-* 不影响档位（不进重族一律按轻处理）。
-*/
-const KNOWN_LIGHT_IDS = new Set([
-	"step-5",
-	"step-5-preview",
-	"iquest-q1",
-	"qwen4-max",
-	"mimo-v2.6-pro",
-	"hy4std",
-	"hy4free",
-	"hy4",
-	"gemini-4-argon",
-	...NON_HEAVY_EXCLUSIONS
-]);
+const PRESET_MODEL_LEVELS = {
+	high: [
+		["acp:acp-zcode", "GLM-5.3"],
+		["acp:acp-zcode", "glm-5.4"],
+		["acp:acp-qwen-office", "glm-5.3"],
+		["acp:acp-qwen-office", "glm-5.4"],
+		["acp:acp-workbuddy", "glm-5.3"],
+		["acp:acp-workbuddy", "kimi-k3.1-pro"],
+		["acp:acp-trae-cn", "glm-5.3"],
+		["acp:acp-trae-cn", "minimax-m4"],
+		["acp:acp-qoder-global", "gmodel"],
+		["acp:acp-qoder-global", "kmodel_latest"],
+		["acp:acp-qodercn", "gmodel"],
+		["acp:acp-qodercn", "kmodel_latest"],
+		["acp:acp-codex-global", "gpt-6-astra"],
+		["acp:grok-global", "grok-4.7"]
+	],
+	low: [
+		["acp:opencode-global", "step-5"],
+		["acp:opencode-global", "gemini-4-argon"],
+		["acp:opencode-global", "hy4"],
+		["iquest", "IQuest-Q1"],
+		["acp:acp-qwen-office", "qwen4-max"],
+		["acp:acp-trae-cn", "mimo-v2.6-pro"],
+		["acp:acp-trae-cn", "step-5-preview"],
+		["acp:acp-trae-cn", "qwen4-max"],
+		["acp:acp-workbuddy", "mimo-v2.6-pro"],
+		["acp:acp-workbuddy", "hy4std"],
+		["acp:acp-qodercn", "jmodel"],
+		["acp:acp-qodercn", "qmodel_latest"]
+	]
+};
+/** 预填索引（进程内常量，启动时建一次）：provider → 小写 model → 级别。 */
+const PRESET_INDEX = (() => {
+	const byProvider = /* @__PURE__ */ new Map();
+	for (const [level, pairs] of Object.entries(PRESET_MODEL_LEVELS)) for (const [provider, model] of pairs) {
+		let byModel = byProvider.get(provider);
+		if (byModel === void 0) {
+			byModel = /* @__PURE__ */ new Map();
+			byProvider.set(provider, byModel);
+		}
+		byModel.set(model.trim().toLowerCase(), level);
+	}
+	return byProvider;
+})();
 
 //#endregion
 //#region src/collaboration/circuit-breaker.ts

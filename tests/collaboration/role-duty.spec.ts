@@ -59,6 +59,11 @@ async function dispatchChild(input: {
     records: input.records,
     roles: input.roles,
     roleDuties: input.roleDuties,
+    modelCatalog: () => ({
+      async modelCatalog() {
+        return { groups: [{ id: 'p1', models: [{ id: 'm1' }] }], routableProviders: ['p1'], failures: [] }
+      },
+    }),
     subagents: {
       async startActivation() {
         return { childId: input.childId }
@@ -156,6 +161,11 @@ describe('角色职责进系统提示词', () => {
       records,
       roles,
       roleDuties: duties,
+      modelCatalog: () => ({
+        async modelCatalog() {
+          return { groups: [{ id: 'p1', models: [{ id: 'm1' }] }], routableProviders: ['p1'], failures: [] }
+        },
+      }),
       subagents: {
         async startActivation(request) {
           promptText = (request.request.prompt[0] as { text: string }).text

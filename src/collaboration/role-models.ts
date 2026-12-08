@@ -35,6 +35,8 @@ export interface ParsedRoleDocument {
   description: string
   /** 有围栏才出现（含合法的空围栏）。没有围栏则缺省。 */
   models?: RoleModelCandidate[]
+  /** 候选围栏有坏行（缺结束标记/坏 JSON/坏条目）时的一句说明；正常时缺省。 */
+  modelsIssue?: string
 }
 
 /**
@@ -138,32 +140,49 @@ export function parseRoleDocument(fileBase: string, text: string): ParsedRoleDoc
     // 正文从角色围栏结束行之后开始（围栏本身不进入职责）。
     body = roleEnd + 1 < lines.length ? text.slice(lines[roleEnd + 1]!.start) : ''
   }
-  const { description, models } = parseModelsSection(fileBase, body)
-  if (id === undefined) return { description, models }
-  return { id, name, description, models }
+  const { description, models, modelsIssue } = parseModelsSection(fileBase, body)
+  if (id === undefined) return { description, models, modelsIssue }
+  return { id, name, description, models, modelsIssue }
 }
 
-/** 正文段与候选围栏：没有围栏时正文就是全部字节。 */
-function parseModelsSection(fileBase: string, text: string): { description: string; models?: RoleModelCandidate[] } {
+/**
+ * 正文段与候选围栏。**逐行容错**（角色围栏坏不让整个角色库读不出来，见 roles.ts 的逐文件容错）：
+ * - 缺结束标记 → 围栏延伸到文件末尾（候选取到文末，正文 = 围栏开始行之前）；
+ * - 围栏内空行 / 非法 JSON / 坏条目 → 跳过该行（个别行坏不拖垮其余候选）；
+ * - 结束标记之后还有内容 → 该内容不进职责正文（照旧丢弃）。
+ * 三种情况都带 `modelsIssue` 一句说明（保存仍严格——validateRoleModels 整次拒绝）。
+ */
+function parseModelsSection(fileBase: string, text: string): { description: string; models?: RoleModelCandidate[]; modelsIssue?: string } {
   const lines = linesOf(text)
   const startIndex = lines.findIndex((line) => line.text === MODEL_FENCE_START)
   if (startIndex < 0) return { description: text }
   const start = lines[startIndex]!
   const endIndex = lines.findIndex((line, index) => index > startIndex && line.text === MODEL_FENCE_END)
-  if (endIndex < 0) throw invalid(fileBase, '缺少结束标记')
-  if (lines.slice(endIndex + 1).length > 0) throw invalid(fileBase, '结束标记之后还有内容')
+  const lastIndex = endIndex < 0 ? lines.length : endIndex // 缺结束标记 → 围栏延伸到文末
   const models: RoleModelCandidate[] = []
-  for (let index = startIndex + 1; index < endIndex; index++) {
+  const issues: string[] = []
+  let badLines = 0
+  for (let index = startIndex + 1; index < lastIndex; index++) {
     const line = lines[index]!.text
+    if (line.trim() === '') continue // 空行跳过
     let parsed: unknown
     try {
       parsed = JSON.parse(line)
     } catch (error) {
-      throw invalid(fileBase, `第 ${index - startIndex} 行不是合法 JSON：${error instanceof Error ? error.message : String(error)}`)
+      badLines += 1
+      issues.push(`第 ${index - startIndex} 行不是合法 JSON：${error instanceof Error ? error.message : String(error)}`)
+      continue
     }
-    models.push(parseCandidate(fileBase, parsed, `models[${index - startIndex}]`))
+    try {
+      models.push(parseCandidate(fileBase, parsed, `models[${index - startIndex}]`))
+    } catch (error) {
+      badLines += 1
+      issues.push(error instanceof Error ? error.message : String(error))
+    }
   }
-  return { description: text.slice(0, start.start), models }
+  if (models.length === 0) issues.unshift('候选围栏为空或没有可解析的条目')
+  const modelsIssue = issues.length === 0 ? undefined : `${fileBase} 的候选模型围栏有 ${badLines} 行无法解析（已跳过），读取时按这些候选继续；保存时会恢复严格校验：${issues.join('；')}`
+  return { description: text.slice(0, start.start), models, modelsIssue }
 }
 
 /**
@@ -186,102 +205,12 @@ export function serializeRoleFile(input: {
 }
 
 /**
- * 把多个数值熵源混合成一个 [0,1) 的归一化随机数。
+ * 一次派发的候选：按 provider+NUL+model 去重（先出现者保留），再用**均匀洗牌**（Fisher–Yates）
+ * 排成回退链顺序。洗牌后的顺序就是回退链顺序，派发时定死（之后的标签编辑不影响）。
  *
- * 单纯依赖 `Math.random()` 有一个真实缺陷：同一时刻、同一进程里对多个角色连续派发时，
- * 各次调用可能落到同一个起点——尤其当候选列表顺序一致时，不同角色会选到同一个模型。
- * 这里在调用方把「单调递增计数 + 时间戳 + Math.random」等多个源一起传进来，
- * 用整数哈希（基于 FNV-1a 的乘法混合，再揉进浮点尾数）打散，使起点在多次派发间充分分散。
- *
- * 纯函数、不读全局状态：所有熵由调用方（entry.ts 的实例级计数器）提供，
- * 因此测试仍可钉死随机源，行为可复现。
- *
- * 全部源缺失/为 NaN 时退回 0（即从第一个候选开始）——派发不能因为熵源坏了就不派。
+ * 随机源可注入（deps.random），缺席用 Math.random——只为让测试能钉死排列。
  */
-export function mixEntropy(sources: ReadonlyArray<number | undefined>): number {
-  let h = 0x811c9dc5 >>> 0
-  let fed = false
-  for (const source of sources) {
-    if (typeof source !== 'number' || !Number.isFinite(source)) continue
-    fed = true
-    // 整数部分参与 32bit 乘法混合（FNV-1a 风格）。
-    const int = Math.trunc(source) >>> 0
-    h ^= int
-    h = Math.imul(h, 0x01000193) >>> 0
-    // 浮点部分按位异或进来，打散仅靠整数区分不开的情况。
-    const frac = Math.round((source - Math.trunc(source)) * 0x100000) >>> 0
-    h ^= frac
-    h = Math.imul(h, 0x01000193) >>> 0
-  }
-  if (!fed) return 0
-  // 再混一圈，把高位熵抖到低位，最后归一化到 [0,1)。
-  h ^= h >>> 15
-  h = Math.imul(h, 0x2545f491) >>> 0
-  h ^= h >>> 13
-  return (h >>> 0) / 0x100000000
-}
-
-/**
- * 实例级的派发起点随机源：每次调用把「单调递增计数 + 时间戳 + Math.random」三个源
- * 一起喂进 mixEntropy，再归一化到 [0,1)。
- *
- * 为什么需要它：单靠 Math.random 在「同一时刻对多个角色连续派发」时仍可能落到同一
- * 起点（尤其各角色候选列表顺序一致时，会选到同一个模型）。单调计数保证每次调用的
- * 输入都不同，时间戳与 Math.random 再补足不可预测性——起点因此在多次派发间充分分散。
- *
- * 返回的函数就是 router_dispatch 的 deps.random；测试可注入自己的 random（钉死起点），
- * 所以这里只是生产侧的默认值，不影响既有测试。
- */
-export function createDispatchRandom(): () => number {
-  let counter = 0
-  return (): number => {
-    counter = (counter + 1) >>> 0
-    let now = NaN
-    try {
-      now = Date.now()
-    } catch {
-      now = NaN
-    }
-    let rnd = NaN
-    try {
-      rnd = Math.random()
-    } catch {
-      rnd = NaN
-    }
-    return mixEntropy([counter, now, rnd])
-  }
-}
-
-/**
- * 随机起点：返回 [0, length-1] 的下标。
- *
- * 随机源缺席用 Math.random；随机源给出坏值（NaN、Infinity、越界、抛错）时退回 0，
- * 也就是「从第一个候选开始」——派发不能因为随机源坏了就不派。
- */
-export function pickRotationStart(length: number, random: () => number = Math.random): number {
-  if (length <= 1) return 0
-  let value: number
-  try {
-    value = random()
-  } catch {
-    return 0
-  }
-  if (typeof value !== 'number' || !Number.isFinite(value)) return 0
-  const scaled = Math.floor(value * length)
-  if (scaled < 0) return 0
-  if (scaled >= length) return length - 1
-  return scaled
-}
-
-/**
- * 一次派发的候选：角色自己的候选，按 provider+NUL+model 去重（先出现的保留），
- * 再按随机起点旋转成轮转顺序（k, k+1, …, 末尾, 1, …, k-1）。
- *
- * 旋转后的第一项就是子会话的初始模型；失败回退沿这条序列往后走，于是
- * 「到头就从头」天然成立——排在末尾的正是起点之前的那些候选。
- * 候选只有一个时序列不变（没有可轮转的余地）。
- */
-export function resolveDispatchSequence(
+export function shuffleCandidates(
   models: readonly RoleModelCandidate[] | undefined,
   random: () => number = Math.random,
 ): RoleModelCandidate[] {
@@ -296,7 +225,12 @@ export function resolveDispatchSequence(
   if (models !== undefined) {
     for (const candidate of models) push(candidate)
   }
-  const start = pickRotationStart(deduped.length, random)
-  if (start === 0) return deduped
-  return [...deduped.slice(start), ...deduped.slice(0, start)]
+  for (let i = deduped.length - 1; i > 0; i--) {
+    const j = Math.floor(random() * (i + 1))
+    if (!Number.isInteger(j) || j < 0 || j > i) continue // 坏随机源跳过该次交换
+    const tmp = deduped[i]!
+    deduped[i] = deduped[j]!
+    deduped[j] = tmp
+  }
+  return deduped
 }

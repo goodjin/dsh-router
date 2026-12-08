@@ -16,7 +16,7 @@ import type { ChildModelRun } from './model-switch.ts'
 import type { BreakerTable } from './circuit-breaker.ts'
 import { buildCompactTool } from './compact.ts'
 import type { ModelCatalogLookup } from './reasoning-effort.ts'
-import type { ModelListedLlm } from './model-catalog.ts'
+
 import type { QuotaService } from './quota.ts'
 
 /** 面向模型的一个内容块（与宿主工具输出内容块同形）。 */
@@ -193,8 +193,10 @@ export function buildCollaborationTools(deps: {
   modelBreakers?: BreakerTable
   /** 宿主模型目录（可选）：派发时判定候选是否支持中等推理强度；读不到就不传强度。 */
   llm?: ModelCatalogLookup
-  /** 宿主模型目录清单查询面（可选）：派发时把「不在目录里」的候选剔掉；读不到就照常派。 */
-  catalogLlm?: () => ModelListedLlm | undefined
+  /** 宿主模型目录（可选）：派发按级别选模型的候选全集；读不到就拒绝派发并说明。 */
+  modelCatalog?: () => { modelCatalog(): Promise<unknown> } | undefined
+  /** 模型能力级别标签存储（可选）：显式标签 + 预填；缺席按「无显式标签、无预填」处理。 */
+  modelLevels?: { read(): Promise<import('./model-levels.ts').ModelLevelsRead> }
   /** 额度快照服务（共享单实例，可选）：派发时把「额度不足」的候选剔掉；缺席就不做额度过滤。 */
   modelQuotas?: QuotaService
 }): ToolDefinition[] {
@@ -219,7 +221,8 @@ export function buildCollaborationTools(deps: {
       random: deps.random,
       breakers: deps.modelBreakers,
       llm: deps.llm,
-      catalogLlm: deps.catalogLlm,
+      modelCatalog: deps.modelCatalog,
+      modelLevels: deps.modelLevels,
       modelQuotas: deps.modelQuotas,
     }),
     {

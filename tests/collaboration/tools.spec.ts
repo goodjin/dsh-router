@@ -124,6 +124,7 @@ function makeFakeStores(): {
     remove: async () => false,
     migrateLegacyJson: async () => {},
     migrateToIds: async () => ({ migrated: 0, removed: 0 }),
+    problems: async () => [],
   }
   return { records, roles, calls }
 }
@@ -366,6 +367,9 @@ describe('buildCollaborationTools — error propagation & boundary guards', () =
         throw err
       },
       migrateLegacyJson: async () => {
+        throw err
+      },
+      problems: async () => {
         throw err
       },
     } as RoleStore
