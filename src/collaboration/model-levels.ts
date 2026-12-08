@@ -337,44 +337,51 @@ export function createModelLevelsStore(dataDir: string, deps: { fs?: Collaborati
     path,
 
     /**
-     * 一次性、幂等、永不抛错的旧文件迁移：新文件不存在且某个旧落点（legacyPaths，按序）
-     * 有可读内容时，把该旧文件内容原子搬到新文件（旧文件保留不删）。新文件已存在则不动。
+     * 一次性、幂等、永不抛错的旧文件迁移：与 set() 走同一个串行写队列（enqueue），
+     * 队列内写前重新校验目标状态——只有目标「明确不存在（NOT_FOUND）」才读旧文件搬新；
+     * 目标已存在（任何状态：合法 / 损坏 / 符号链接 / IO 错 / 版本不对）一律 no-op、绝不覆盖。
      * 用途：旧实现曾把级别写在 <dataDir>/levels.json 或 <dataDir>/model-levels/levels.json；
      * 改到 <dataDir>/collaboration/model-levels.json 后，已有用户的标签在这两个旧位置，不迁就丢标签。
+     *
+     * 不变量：并发「用户先 set(high) 成功 → 迁移稍后完成」下，新保存不会被旧文件内容覆盖。
+     * 走同一队列保证 migrate 与 set 互斥串行；写前用 assertRegularFile 重新检查目标，
+     * NOT_FOUND 才搬，目标已存在（含 set 刚写好的新文件）直接返回。
      * 全程 try/catch 兜底：任何读/写失败都吞掉（迁移失败绝不能挡装载/派发），按空表继续。
      */
     async migrate(): Promise<void> {
-      try {
-        // 新文件已存在（且是常规文件）→ 不动，绝不覆盖用户可能在改的新文件。
+      await enqueue(async () => {
         try {
-          await guard.assertRegularFile(path, '模型能力级别文件')
-          return
-        } catch (error) {
-          // NOT_FOUND = 新文件不存在，继续找旧文件搬；其它（坏符号链接等）也尝试旧文件。
-          if (!(error instanceof CollaborationError)) return
-          if (error.code !== 'NOT_FOUND' && error.code !== 'INVALID_INPUT') return
-        }
-        // 新文件不存在 → 按序找旧落点，第一个可读的就原子搬到新文件（旧文件保留不删）。
-        for (const legacy of legacyPaths) {
-          let text: string
+          // 写前重新检查目标：只有明确 NOT_FOUND（不存在）才迁移；INVALID_INPUT（符号链接）、
+          // IO_ERROR、甚至「存在且合法」都直接 no-op，绝不覆盖用户可能在改/已写好的新文件。
           try {
-            text = await fs.readFile(legacy)
-          } catch {
-            continue // 这个旧落点没有/读不了，试下一个。
+            await guard.assertRegularFile(path, '模型能力级别文件')
+            return // 目标已存在（任何状态）→ no-op。
+          } catch (error) {
+            if (!(error instanceof CollaborationError)) return
+            if (error.code !== 'NOT_FOUND') return // 非 NOT_FOUND（符号链接/IO 等）→ 不迁移。
           }
-          // 旧文件内容不校验：坏 JSON 也照搬（搬过去后 read() 仍按空表 + corrupt 处理，
-          // 与「旧文件本身坏」行为一致，不丢用户可能想手改的内容）。
-          try {
-            await guard.assertDirChain(path)
-            await atomicWrite(fs, path, text)
-          } catch {
-            /* 写失败：吞掉，下次装载再试。 */
+          // 目标明确不存在 → 按序找旧落点，第一个可读的就原子搬到新文件（旧文件保留不删）。
+          for (const legacy of legacyPaths) {
+            let text: string
+            try {
+              text = await fs.readFile(legacy)
+            } catch {
+              continue // 这个旧落点没有/读不了，试下一个。
+            }
+            // 旧文件内容不校验：坏 JSON 也照搬（搬过去后 read() 仍按空表 + corrupt 处理，
+            // 与「旧文件本身坏」行为一致，不丢用户可能想手改的内容）。
+            try {
+              await guard.assertDirChain(path)
+              await atomicWrite(fs, path, text)
+            } catch {
+              /* 写失败：吞掉，下次装载再试。 */
+            }
+            return
           }
-          return
+        } catch {
+          /* 迁移永不抛错。 */
         }
-      } catch {
-        /* 迁移永不抛错。 */
-      }
+      })
     },
 
     /** 现读不缓存：文件不存在 = 空；坏 JSON/版本/形状/枚举/键 → corrupt；其它读错误 → io。读不抛。 */

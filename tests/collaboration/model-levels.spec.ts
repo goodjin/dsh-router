@@ -441,4 +441,66 @@ describe('F1 迁移：旧落点搬到新文件（幂等、永不抛错、旧文�
     expect(stat.isFile()).toBe(true)
     expect(store.path).toBe(NEW_FILE(dir))
   })
+
+  // ---- 迁移安全（复审必修）：并发竞态 + 目标已存在不覆盖 ----
+
+  it('并发竞态：迁移读旧文件阻塞期间用户 set(high) 入队，放行后迁移先写 low、set 再写高，最终 read=high（旧实现会被旧内容覆盖回 low）', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'router-ml-race-'))
+    roots.push(dir)
+    const fsp = await import('node:fs/promises')
+    const LOW = JSON.stringify({ version: 1, levels: { 'p': { 'm': 'low' } } })
+    await fsp.writeFile(LEGACY_V1(dir), LOW)
+    const collab = makeCollabFs()
+    // 闸住 migrate 读旧文件的 readFile（路径含 levels.json）。
+    const gate = collab.armReadGate('levels.json')
+    const store = createModelLevelsStore(dir, { fs: collab.fs })
+    // 启动迁移（不 await）：它的读旧文件会被闸住，迁移写盘悬而未决。
+    const migrateDone = store.migrate()
+    await gate // 等闸被触发（迁移正卡在读旧文件）。
+    // 期间用户 set(high) 入队——与迁移走同一串行队列，排在迁移之后（等迁移跑完才执行）。
+    const setDone = store.set({ provider: 'p', model: 'm', level: 'high' })
+    // 放行迁移：它读旧文件（low）后写新文件，然后轮到 set 读 low 写高。
+    collab.releaseReadGate()
+    await Promise.all([migrateDone, setDone])
+    // 不变量：最终生效的是用户新保存（high），不被旧文件内容（low）覆盖。
+    const result = await store.read()
+    expect(result.entries).toEqual([{ provider: 'p', model: 'm', level: 'high', source: 'explicit' }])
+  })
+
+  it('目标是符号链接：迁移不执行、不替换链接、不抛（即便旧文件存在）', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'router-ml-symlink-target-'))
+    roots.push(dir)
+    const fsp = await import('node:fs/promises')
+    // 旧文件存在（若迁移执行会搬到新文件）。
+    await fsp.writeFile(LEGACY_V1(dir), VALID)
+    // 新文件位置做成指向外部的符号链接。
+    await fsp.mkdir(join(dir, 'collaboration'), { recursive: true })
+    const external = join(dir, 'external-target.json')
+    await fsp.writeFile(external, '{"original":"keep"}')
+    await symlink(external, NEW_FILE(dir))
+    const collab = makeCollabFs()
+    const store = createModelLevelsStore(dir, { fs: collab.fs })
+    await expect(store.migrate()).resolves.toBeUndefined()
+    // 链接未被替换：仍是符号链接，指向外部文件，外部内容原样。
+    const lstat = await fsp.lstat(NEW_FILE(dir))
+    expect(lstat.isSymbolicLink()).toBe(true)
+    expect(await fsp.readFile(external, 'utf8')).toBe('{"original":"keep"}')
+    // 旧文件保留。
+    expect(await fsp.readFile(LEGACY_V1(dir), 'utf8')).toBe(VALID)
+  })
+
+  it('目标损坏（坏 JSON）：迁移不执行、不覆盖（即便旧文件存在）', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'router-ml-corrupt-target-'))
+    roots.push(dir)
+    const fsp = await import('node:fs/promises')
+    await fsp.mkdir(join(dir, 'collaboration'), { recursive: true })
+    const bad = '{not json'
+    await fsp.writeFile(NEW_FILE(dir), bad)
+    await fsp.writeFile(LEGACY_V1(dir), VALID)
+    const collab = makeCollabFs()
+    const store = createModelLevelsStore(dir, { fs: collab.fs })
+    await expect(store.migrate()).resolves.toBeUndefined()
+    // 目标损坏文件未被旧文件内容覆盖（字节原样）。
+    expect(await fsp.readFile(NEW_FILE(dir), 'utf8')).toBe(bad)
+  })
 })
