@@ -194,6 +194,8 @@ export function createRoleStore(dataDir: string, deps: RoleStoreDeps = {}): Role
    * 只有角色目录本身读不到（readdir 失败）才整体抛错。
    */
   const readAll = async (): Promise<RoleFile[]> => {
+    // 每次扫描重建 problems（只含当前仍坏的文件，修好后自然消失）。
+    problems = []
     let names: string[]
     try {
       await guard.assertDirectory(rolesDir) // readdir 前校验目录自身链，符号链接目录不当空目录
@@ -217,7 +219,7 @@ export function createRoleStore(dataDir: string, deps: RoleStoreDeps = {}): Role
         if (isEnoent(error)) continue
         const message = error instanceof Error ? error.message : String(error)
         const code = error instanceof CollaborationError ? error.code : 'IO_ERROR'
-        rememberProblem({ file: filename, path, code, message })
+        rememberProblem({ file: base, path, code, message })
         if (!warnedProblems.has(path)) {
           warnedProblems.add(path)
           console.warn(`[dsh-router] 角色文件损坏，已跳过（其余角色照常可用）: ${path}（${message}）`)
@@ -227,8 +229,11 @@ export function createRoleStore(dataDir: string, deps: RoleStoreDeps = {}): Role
     return files
   }
 
-  /** 坏文件清单（进程内累积，按路径去重）：problems() 与 save 的新建 id 避让用。 */
-  const problems: RoleProblem[] = []
+  /**
+   * 坏文件清单（进程内按路径去重）：problems() 与 save 的新建 id 避让用。
+   * 每次 readAll 扫描后重建——只含当前仍坏的文件，修好后自然消失。
+   */
+  let problems: RoleProblem[] = []
   const warnedProblems = new Set<string>()
   const rememberProblem = (problem: RoleProblem): void => {
     if (!problems.some((row) => row.path === problem.path)) problems.push(problem)
