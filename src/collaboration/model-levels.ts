@@ -1,0 +1,445 @@
+/**
+ * 模型能力级别标签（高 / 中 / 低）：显式设置存储 + 内置预填表 + 生效级别纯函数。
+ *
+ * 取代 model-tiers.ts（角色重/轻推导与固定降级池）：级别按「提供方 + 模型」全局
+ * 一份，派发（dispatch.ts）与界面（各插件行下拉、统一面板）共用这一份口径。
+ *
+ * 生效级别 = 显式标签 > 预填 > 默认 medium；来源 source ∈ {explicit, preset, default}
+ * 一并透出，界面据此显示「预填 / 默认」标记。级别值用英文 id（high/medium/low），
+ * 与现有 mode/kind 参数一致，避开编码与大小写问题。
+ *
+ * 文件：<dataDir>/collaboration/model-levels.json（dataDir 缺省 $DSH_HOME/router，
+ * 与 RecordStore/RoleStore 同一个根）。形状 { version: 1, levels: { provider: { model: level } } }，
+ * 只存显式条目——默认中由代码给、不落盘；预填是代码常量、永远不落盘。用户手改坏了
+ * 这份文件不影响派发（读坏按空表 + 进程内告警一次），写入则被拒绝，不覆盖可能
+ * 手改坏的文件。
+ *
+ * 原子写与目录/符号链接防护照搬 roles.ts（同目录临时文件 + rename、失败删临时文件、
+ * PathGuard）；进程内写队列串行：读改写从入口排队，按提交顺序执行。
+ */
+
+import { readFile, rename, rm, mkdir, writeFile, lstat } from 'node:fs/promises'
+import { join } from 'node:path'
+
+import { CollaborationError, type CollaborationFs } from './types.ts'
+import { PathGuard } from './path-guard.ts'
+
+/** 能力级别。medium 是缺省值，文件里不出现。 */
+export type ModelLevel = 'high' | 'medium' | 'low'
+
+/** 生效级别的来源：用户显式设置 > 内置预填 > 默认。 */
+export type ModelLevelSource = 'explicit' | 'preset' | 'default'
+
+/** 一条生效结果。 */
+export interface ModelLevelEntry {
+  provider: string
+  model: string
+  level: ModelLevel
+  source: ModelLevelSource
+}
+
+/** 一次读取的结果：显式条目（可能为空，含损坏情形）+ 问题。 */
+export interface ModelLevelsRead {
+  /** 文件里读到的显式条目；文件不存在 = 空。损坏时同样按空处理。 */
+  entries: ModelLevelEntry[]
+  /** 'corrupt' = JSON 坏/版本不对/形状不对/级别不在枚举/键为空；正常时缺省。 */
+  problem?: 'corrupt'
+  /** 'io' = 其它读错误（含最终文件是符号链接、目录是符号链接）；正常时缺省。 */
+  problemIo?: 'io'
+  /** 判定 io 的原因（进错误体与告警用；正常时缺省）。 */
+  ioReason?: string
+  /** 落盘文件的绝对路径（GET 面板要回显给界面）。 */
+  path: string
+}
+
+/** set() 的结果。 */
+export interface ModelLevelsSetResult {
+  entry: ModelLevelEntry
+  /** 写盘前的完整文件内容（界面可用来确认落盘字节）。 */
+  file: { version: 1; levels: Record<string, Record<string, ModelLevel>> }
+}
+
+/** set() 可抛的结构性错误码（形状不对用）。 */
+export type ModelLevelsSetErrorCode = 'INVALID_INPUT'
+
+/** 文件形状版本号。形状变了才升。 */
+const FILE_VERSION = 1
+
+/** 文件相对 dataDir 的子路径。 */
+const FILE_RELATIVE = join('collaboration', 'model-levels.json')
+
+let tmpSeq = 0
+
+/** 生产用 node:fs/promises 适配器（与 roles.ts 同款）。 */
+function nodeFs(): CollaborationFs {
+  return {
+    mkdirp: async (dir) => {
+      await mkdir(dir, { recursive: true })
+    },
+    readFile: (p) => readFile(p, 'utf8'),
+    readdir: () => Promise.reject(new Error('readdir 不支持')),
+    writeFile: (p, content) => writeFile(p, content, 'utf8'),
+    rename: (from, to) => rename(from, to),
+    remove: (p) => rm(p, { force: true }),
+    lstat: (p) => lstat(p),
+  }
+}
+
+function isEnoent(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'ENOENT'
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** 校验一个 (provider, model) 对：去两端空白后非空、无空字节、无路径分隔符。 */
+function validatePair(rawProvider: unknown, rawModel: unknown): { provider: string; model: string } | undefined {
+  if (typeof rawProvider !== 'string' || typeof rawModel !== 'string') return undefined
+  const provider = rawProvider.trim()
+  const model = rawModel.trim()
+  if (provider === '' || model === '') return undefined
+  if (provider.length > 200 || model.length > 200) return undefined
+  if (provider.includes('\0') || model.includes('\0')) return undefined
+  if (provider.includes('/') || provider.includes('\\') || model.includes('/') || model.includes('\\')) return undefined
+  return { provider, model }
+}
+
+function isModelLevel(value: unknown): value is ModelLevel {
+  return value === 'high' || value === 'medium' || value === 'low'
+}
+
+/* ------------------------------------------------------------------ */
+/* 预填表（代码常量，不写进文件）                                        */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 内置预填：只列高、低（中靠默认）。匹配口径：provider 精确、model 去空白后大小写不敏感。
+ *
+ * 每对的核实依据（2026-12-08 静态核实，对照各插件仓 cordis.patch.yml 的挂载行 models 白名单、
+ * 目录源码兜底表，以及盘上的角色模板候选围栏；证据随对注明）：
+ * - acp-zcode/glm-5.4：dsh-zcode/cordis.patch.yml 挂载行 models 只声明 GLM-5.3/GLM-5.3-Flash/
+ *   GLM-5.2；glm-5.4 来自网关动态目录（models.ts 头注释实测到 glm-4.5 … glm-5.4）。
+ *   —— 动态，实机核对。
+ * - acp-acp-qwen-office/glm-5.4、glm-5.3：dsh-qwen-office/cordis.patch.yml 挂载行 models 白名单
+ *   含 glm-5.4（第 46 行）、glm-5.3；FALLBACK_MODELS 两份都在。静态核实为真。
+ *   注：step-5-preview 已从上游消失、不再列（qwen-office models.ts 头注释与 FALLBACK_MODELS
+ *   均无），原预填表里的 step-5 对是幽灵对、已删。
+ * - acp:acp-workbuddy/kimi-k3.1-pro：dsh-workbuddy/cordis.patch.yml 挂载行 models 白名单含
+ *   kimi-k3.1-pro。静态核实为真。
+ * - acp:acp-trae-cn/minimax-m4、acp:acp-trae-cn/glm-5.3：dsh-trae-cn/cordis.patch.yml 挂载行
+ *   models: []（空占位，真实清单 entry 挂载时读 state.vscdb 覆盖，用 src/trae-cn/models.ts 的
+ *   FALLBACK_MODELS 兜底）；FALLBACK_MODELS 含 minimax-m4、glm-5.3。静态核实为真。
+ * - acp:acp-qoder-global/gmodel、acp:acp-qodercn/gmodel：qoder/cordis.patch.yml 挂载行 models
+ *   白名单含 gmodel（GLM-5.3 x0.8）；qodercn/cordis.patch.yml 同。静态核实为真。
+ *   别名换绑风险：上游把「最新」编成别名（model-tiers.ts 头注释已记过），上游换绑会静默
+ *   错档——界面始终显示预填值、用户可覆盖，列为已知风险而非再加机制。
+ * - acp:acp-codex-global/gpt-6-astra：dsh-codex/cordis.patch.yml 挂载行 models 含 gpt-6-astra。
+ *   静态核实为真。
+ * - acp:grok-global/grok-4.7：dsh-grok/cordis.patch.yml 挂载行 models 第一条即 grok-4.7。
+ *   静态核实为真。
+ * - acp:opencode-global/step-5、gemini-4-argon、hy4：dsh-opencode/cordis.patch.yml 只声明
+ *   presetId、无静态 models 白名单（官方全量清单动态拉取）。仓内快照文档
+ *   （docs/opencode-go-models.snapshot.json）含 step-5-preview、gemini-4-argon、hy4 ——
+ *   —— 动态，实机核对。
+ * - iquest/IQuest-Q1：桌面 profile 直连模型（~/.dsh/profiles/desktop/cordis.patch.yml 与
+ *   superpowers 预设用 iquest/IQuest-Q1，大小写并存）；宿主 apikey 型 provider，不在任何
+ *   插件挂载行里。静态核实为真（以桌面 profile 为源）。
+ * - acp:acp-qwen-office/qwen4-max：qwen-office/cordis.patch.yml 挂载行 models 含 qwen4-max。
+ *   静态核实为真。
+ * - acp:acp-trae-cn/mimo-v2.6-pro：trae-cn FALLBACK_MODELS 含 mimo-v2.6-pro。静态核实为真。
+ * - acp:acp-workbuddy/mimo-v2.6-pro：workbuddy/cordis.patch.yml 挂载行 models 含
+ *   mimo-v2.6-pro。静态核实为真。
+ * - acp:acp-qodercn/jmodel、qmodel_latest：qodercn/cordis.patch.yml 挂载行 models 含 jmodel
+ *   （Step-5-Preview）、qmodel_latest（Qwen4-Max）。静态核实为真。
+ */
+export const PRESET_MODEL_LEVELS: Readonly<Record<'high' | 'low', ReadonlyArray<readonly [string, string]>>> = {
+  high: [
+    ['acp:acp-zcode', 'GLM-5.3'],
+    ['acp:acp-zcode', 'glm-5.4'], // 动态，实机核对（网关动态目录）
+    ['acp:acp-qwen-office', 'glm-5.3'],
+    ['acp:acp-qwen-office', 'glm-5.4'],
+    ['acp:acp-workbuddy', 'glm-5.3'],
+    ['acp:acp-workbuddy', 'kimi-k3.1-pro'],
+    ['acp:acp-trae-cn', 'glm-5.3'],
+    ['acp:acp-trae-cn', 'minimax-m4'],
+    ['acp:acp-qoder-global', 'gmodel'],
+    ['acp:acp-qodercn', 'gmodel'],
+    ['acp:acp-codex-global', 'gpt-6-astra'],
+    ['acp:grok-global', 'grok-4.7'],
+  ],
+  low: [
+    ['acp:opencode-global', 'step-5'], // 动态，实机核对（opencode 官方清单动态拉取）
+    ['acp:opencode-global', 'gemini-4-argon'], // 动态，实机核对
+    ['acp:opencode-global', 'hy4'], // 动态，实机核对
+    ['iquest', 'IQuest-Q1'],
+    ['acp:acp-qwen-office', 'qwen4-max'],
+    ['acp:acp-trae-cn', 'mimo-v2.6-pro'],
+    ['acp:acp-trae-cn', 'step-5-preview'],
+    ['acp:acp-trae-cn', 'qwen4-max'],
+    ['acp:acp-workbuddy', 'mimo-v2.6-pro'],
+    ['acp:acp-qodercn', 'jmodel'],
+    ['acp:acp-qodercn', 'qmodel_latest'],
+  ],
+}
+
+/** 预填索引（进程内常量，启动时建一次）：provider → 小写 model → 级别。 */
+const PRESET_INDEX: ReadonlyMap<string, ReadonlyMap<string, ModelLevel>> = (() => {
+  const byProvider = new Map<string, Map<string, ModelLevel>>()
+  for (const [level, pairs] of Object.entries(PRESET_MODEL_LEVELS) as Array<[ModelLevel, ReadonlyArray<readonly [string, string]>]>) {
+    for (const [provider, model] of pairs) {
+      let byModel = byProvider.get(provider)
+      if (byModel === undefined) {
+        byModel = new Map()
+        byProvider.set(provider, byModel)
+      }
+      byModel.set(model.trim().toLowerCase(), level)
+    }
+  }
+  return byProvider
+})()
+
+/** 预填级别查询（派发与面板用）：某 (provider, model) 的预填级别；provider 精确、model 大小写不敏感。 */
+export function presetLevel(provider: string, model: string): ModelLevel | undefined {
+  const byModel = PRESET_INDEX.get(provider)
+  if (byModel === undefined) return undefined
+  return byModel.get(model.trim().toLowerCase())
+}
+
+/**
+ * 某级别的预填对，且只返回 provider 在给定名单内的（派发与面板用：没装的提供方不算数）。
+ * @param level 级别
+ * @param providers 宿主认识的 provider 名单；省略 = 不限制
+ */
+export function presetPairs(
+  level: Exclude<ModelLevel, 'medium'>,
+  providers?: ReadonlyArray<string> | undefined,
+): ReadonlyArray<readonly [string, string]> {
+  const pairs = PRESET_MODEL_LEVELS[level]
+  if (providers === undefined) return pairs
+  const allowed = new Set(providers)
+  return pairs.filter(([provider]) => allowed.has(provider))
+}
+
+/* ------------------------------------------------------------------ */
+/* 存储                                                                */
+/* ------------------------------------------------------------------ */
+
+/** 落盘文件形状（显式条目两层表，按 provider、model 排序序列化）。 */
+export type ModelLevelsFile = { version: 1; levels: Record<string, Record<string, ModelLevel>> }
+
+/** 校验并归一化文件形状；不合法抛 CollaborationError('CORRUPT_RECORD')。 */
+function parseFile(text: string): ModelLevelsFile {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    throw new CollaborationError('CORRUPT_RECORD', '标签文件不是合法 JSON')
+  }
+  if (!isRecord(parsed)) throw new CollaborationError('CORRUPT_RECORD', '标签文件不是对象')
+  if (parsed['version'] !== FILE_VERSION) {
+    throw new CollaborationError('CORRUPT_RECORD', `标签文件版本不是 ${FILE_VERSION}`)
+  }
+  const levels = parsed['levels']
+  if (!isRecord(levels)) throw new CollaborationError('CORRUPT_RECORD', '标签文件的 levels 不是对象')
+  const normalized: Record<string, Record<string, ModelLevel>> = {}
+  for (const [rawProvider, models] of Object.entries(levels)) {
+    const pair = validatePair(rawProvider, rawProvider)
+    if (pair === undefined) throw new CollaborationError('CORRUPT_RECORD', `标签文件提供方名非法: ${rawProvider}`)
+    if (!isRecord(models)) throw new CollaborationError('CORRUPT_RECORD', `标签文件 ${rawProvider} 下的模型表不是对象`)
+    const table: Record<string, ModelLevel> = {}
+    for (const [rawModel, level] of Object.entries(models)) {
+      const entry = validatePair(pair.provider, rawModel)
+      if (entry === undefined) throw new CollaborationError('CORRUPT_RECORD', `标签文件模型名非法: ${rawProvider}/${rawModel}`)
+      if (!isModelLevel(level)) throw new CollaborationError('CORRUPT_RECORD', `标签文件级别不在枚举: ${rawProvider}/${rawModel}`)
+      table[entry.model] = level
+    }
+    if (Object.keys(table).length > 0) normalized[pair.provider] = table
+  }
+  return { version: FILE_VERSION, levels: normalized }
+}
+
+/** 序列化：按 provider、model 排序，同一份内容永远同一份字节。 */
+function serializeFile(file: ModelLevelsFile): string {
+  const levels: Record<string, Record<string, ModelLevel>> = {}
+  for (const provider of Object.keys(file.levels).sort()) {
+    const table = file.levels[provider]
+    if (table === undefined) continue
+    const sorted: Record<string, ModelLevel> = {}
+    for (const model of Object.keys(table).sort()) {
+      const level = table[model]
+      if (level !== undefined) sorted[model] = level
+    }
+    if (Object.keys(sorted).length > 0) levels[provider] = sorted
+  }
+  return `${JSON.stringify({ version: FILE_VERSION, levels }, null, 2)}\n`
+}
+
+/** 原子写：同目录临时文件 → rename 覆盖；失败删临时文件、旧文件不动（照 roles.ts）。 */
+async function atomicWrite(fs: CollaborationFs, target: string, content: string): Promise<void> {
+  const tmp = `${target}.tmp-${process.pid}-${++tmpSeq}`
+  try {
+    await fs.mkdirp(join(target, '..'))
+    await fs.writeFile(tmp, content)
+    await fs.rename(tmp, target)
+  } catch (error) {
+    await fs.remove(tmp).catch(() => {})
+    throw new CollaborationError('IO_ERROR', `写入失败: ${target}`, { cause: error })
+  }
+}
+
+/** 把读到的显式表拍平成按 provider、model 排序的条目列表。 */
+function flatten(levels: Record<string, Record<string, ModelLevel>>): ModelLevelEntry[] {
+  const out: ModelLevelEntry[] = []
+  for (const provider of Object.keys(levels).sort()) {
+    const table = levels[provider]!
+    for (const model of Object.keys(table).sort()) {
+      out.push({ provider, model, level: table[model]!, source: 'explicit' })
+    }
+  }
+  return out
+}
+
+/** 创建模型级别存储。dataDir 缺省 $DSH_HOME/router（调用方传入解析后的 dataDir）。 */
+export function createModelLevelsStore(dataDir: string, deps: { fs?: CollaborationFs } = {}) {
+  const base = join(dataDir, 'collaboration')
+  const path = join(base, 'model-levels.json')
+  const fs = deps.fs ?? nodeFs()
+  const guard = new PathGuard(fs, base)
+
+  /** 进程内写队列：完整写操作从调用入口排队，按提交顺序而非 IO 完成时刻排序。 */
+  let writeChain: Promise<unknown> = Promise.resolve()
+  const enqueue = <T>(task: () => Promise<T>): Promise<T> => {
+    const run = writeChain.then(task, task)
+    writeChain = run.then(() => undefined, () => undefined)
+    return run
+  }
+
+  /** 进程内告警一次（损坏按空表继续，不抛、不挡派发）。 */
+  let warnedCorrupt = false
+  let warnedIo = false
+
+  return {
+    /** 文件路径（GET 回显给界面）。 */
+    path,
+
+    /** 现读不缓存：文件不存在 = 空；坏 JSON/版本/形状/枚举/键 → corrupt；其它读错误 → io。读不抛。 */
+    async read(): Promise<ModelLevelsRead> {
+      try {
+        await guard.assertRegularFile(path, '模型能力级别文件')
+        const text = await fs.readFile(path)
+        try {
+          const file = parseFile(text)
+          return { entries: flatten(file.levels), path }
+        } catch (error) {
+          if (error instanceof CollaborationError && error.code === 'CORRUPT_RECORD') {
+            if (!warnedCorrupt) {
+              warnedCorrupt = true
+              console.warn(`[dsh-router] 模型能力级别文件损坏，按空表继续（用户显式标签暂不生效）: ${path}（${error.message}）`)
+            }
+            return { entries: [], problem: 'corrupt', path }
+          }
+          throw error
+        }
+      } catch (error) {
+        if (error instanceof CollaborationError) {
+          if (error.code === 'NOT_FOUND') return { entries: [], path }
+          if (error.code === 'CORRUPT_RECORD') {
+            if (!warnedCorrupt) {
+              warnedCorrupt = true
+              console.warn(`[dsh-router] 模型能力级别文件损坏，按空表继续（用户显式标签暂不生效）: ${path}（${error.message}）`)
+            }
+            return { entries: [], problem: 'corrupt', path }
+          }
+          // INVALID_INPUT = 符号链接（PathGuard 判定的）或目录是符号链接；其它 stat 错误归 IO。
+          if (error.code === 'INVALID_INPUT') {
+            const ioReason = error.message
+            if (!warnedIo) {
+              warnedIo = true
+              console.warn(`[dsh-router] 模型能力级别文件不可读（io），按空表继续: ${path}（${ioReason}）`)
+            }
+            return { entries: [], problemIo: 'io', ioReason, path }
+          }
+          const ioReason = error instanceof Error ? error.message : String(error)
+          if (!warnedIo) {
+            warnedIo = true
+            console.warn(`[dsh-router] 模型能力级别文件不可读（io），按空表继续: ${path}（${ioReason}）`)
+          }
+          return { entries: [], problemIo: 'io', ioReason, path }
+        }
+        if (isEnoent(error)) return { entries: [], path }
+        const ioReason = error instanceof Error ? error.message : String(error)
+        if (!warnedIo) {
+          warnedIo = true
+          console.warn(`[dsh-router] 模型能力级别文件不可读（io），按空表继续: ${path}（${ioReason}）`)
+        }
+        return { entries: [], problemIo: 'io', ioReason, path }
+      }
+    },
+
+    /**
+     * 写入一条显式标签；level 为 null = 删该条回落预填/默认。进程内串行 → 读改写 →
+     * 原子覆盖（失败删临时文件、旧文件不动）。corrupt/io 状态下拒绝（返回错误，
+     * 不覆盖用户可能手改坏的文件）。形状不合法在入队前拒绝。
+     */
+    async set(input: { provider: string; model: string; level: ModelLevel | null }): Promise<ModelLevelsSetResult> {
+      const pair = validatePair(input.provider, input.model)
+      if (pair === undefined) {
+        throw new CollaborationError('INVALID_INPUT', '提供方或模型名非法（空、超 200 字符或含路径分隔符）')
+      }
+      if (input.level !== null && !isModelLevel(input.level)) {
+        throw new CollaborationError('INVALID_INPUT', `级别不在枚举: ${String(input.level)}`)
+      }
+      return enqueue(async () => {
+        const current = await this.read()
+        if (current.problem === 'corrupt') {
+          throw new CollaborationError('CORRUPT_RECORD', `模型能力级别文件已损坏，拒绝写入以免覆盖: ${path}（删除该文件即可恢复）`)
+        }
+        if (current.problemIo === 'io') {
+          throw new CollaborationError('IO_ERROR', `模型能力级别文件不可读，拒绝写入: ${path}${current.ioReason === undefined ? '' : `（${current.ioReason}）`}`)
+        }
+        // 从读到的显式表重建（保证未动过的其它条目原样保留、序列化稳定）。
+        const levels: Record<string, Record<string, ModelLevel>> = {}
+        for (const entry of current.entries) {
+          let table = levels[entry.provider]
+          if (table === undefined) {
+            table = {}
+            levels[entry.provider] = table
+          }
+          table[entry.model] = entry.level
+        }
+        if (input.level === null) {
+          const table = levels[pair.provider]
+          if (table !== undefined) {
+            delete table[pair.model]
+            if (Object.keys(table).length === 0) delete levels[pair.provider]
+          }
+        } else {
+          let table = levels[pair.provider]
+          if (table === undefined) {
+            table = {}
+            levels[pair.provider] = table
+          }
+          table[pair.model] = input.level
+        }
+        const file: ModelLevelsFile = { version: FILE_VERSION, levels }
+        await atomicWrite(fs, path, serializeFile(file))
+        return { entry: effectiveLevelOf(pair.provider, pair.model, input.level), file }
+      })
+    },
+  }
+}
+
+/** 生效级别纯函数：显式标签 > 预填 > 默认 medium。 */
+export function effectiveLevelOf(
+  provider: string,
+  model: string,
+  explicit: ModelLevel | null | undefined,
+): ModelLevelEntry {
+  if (explicit !== null && explicit !== undefined) {
+    return { provider, model, level: explicit, source: 'explicit' }
+  }
+  const preset = presetLevel(provider, model)
+  if (preset !== undefined) return { provider, model, level: preset, source: 'preset' }
+  return { provider, model, level: 'medium', source: 'default' }
+}
