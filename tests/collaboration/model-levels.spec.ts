@@ -35,12 +35,12 @@ afterAll(async () => {
 })
 
 describe('预填表', () => {
-  it('共 23 对（删掉幽灵对 acp:acp-qwen-office/step-5 后：高 12 + 低 11）', () => {
+  it('共 26 对（删掉幽灵对 acp:acp-qwen-office/step-5 后：高 14 + 低 12）', () => {
     const high = PRESET_MODEL_LEVELS.high.length
     const low = PRESET_MODEL_LEVELS.low.length
-    expect(high).toBe(12)
-    expect(low).toBe(11)
-    expect(high + low).toBe(23)
+    expect(high).toBe(14)
+    expect(low).toBe(12)
+    expect(high + low).toBe(26)
     const all = [...PRESET_MODEL_LEVELS.high, ...PRESET_MODEL_LEVELS.low]
     for (const [provider, model] of all) {
       expect([provider, model]).not.toEqual(['acp:acp-qwen-office', 'step-5'])
@@ -55,6 +55,9 @@ describe('预填表', () => {
     expect(presetLevel('acp:opencode-global', 'STEP-5')).toBe('low')
     expect(presetLevel('iquest', 'IQuest-Q1')).toBe('low')
     expect(presetLevel('iquest', 'iquest-q1')).toBe('low') // model 大小写不敏感：与 IQuest-Q1 同一条
+    expect(presetLevel('acp:acp-qoder-global', 'kmodel_latest')).toBe('high') // 2026-12-08 补：上游别名
+    expect(presetLevel('acp:acp-qodercn', 'kmodel_latest')).toBe('high')
+    expect(presetLevel('acp:acp-workbuddy', 'hy4std')).toBe('low')
     expect(presetLevel('unknown-provider', 'whatever')).toBeUndefined()
   })
 
