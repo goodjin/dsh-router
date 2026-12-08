@@ -20,12 +20,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 
-import { buildDispatchTool, composeDispatchInstruction, DEGRADED_DISPATCH_MARKER, type SubagentsFace } from '../../src/collaboration/dispatch.ts'
+import { buildDispatchTool, composeDispatchInstruction, DISPATCH_LEVELS, LEVEL_FALLBACK_MARKER, type SubagentsFace } from '../../src/collaboration/dispatch.ts'
 import type { ToolDefinition } from '../../src/collaboration/tools.ts'
 import { createRecordStore } from '../../src/collaboration/records.ts'
 import { createRoleStore } from '../../src/collaboration/roles.ts'
 import { tripBreaker, type BreakerTable } from '../../src/collaboration/circuit-breaker.ts'
 import type { QuotaService } from '../../src/collaboration/quota.ts'
+import type { ModelLevelEntry, ModelLevelsRead } from '../../src/collaboration/model-levels.ts'
 
 const roots: string[] = []
 afterAll(async () => {
@@ -36,25 +37,81 @@ afterAll(async () => {
 type AgentOptions = { provider: string; model: string; reasoningEffort?: string }
 
 /**
- * 宿主模型目录（可选）：判定候选支持哪几档推理强度。
- * 默认全部支持 medium；返回 undefined = 目录读不到（→ 不传强度）。
+ * 模型目录（2026-12-08 起为派发读目录的唯一来源）：`modelCatalog()` 返回
+ * `{ groups, routableProviders, failures }`（见 model-catalog.ts 的契约）。
+ * - `groups` 缺字段 / 非数组 / 模型数为 0 的提供方不进 groups；
+ * - `routableProviders` 缺字段 → 读为不可用（problem='shape'）→ 派发拒绝；
+ * - `resolveModelInfo` 缺席（旧版模型目录）→ 强度不传。
  */
-function modelCatalog(efforts: (provider: string, model: string) => string[] | undefined = () => ['medium']): () => {
-  resolveModelInfo(provider: string, model: string): Promise<unknown>
-} {
-  return () => ({
-    async resolveModelInfo(provider: string, model: string) {
-      const ids = efforts(provider, model)
-      if (ids === undefined) throw new Error('catalog down')
-      return {
-        provider,
-        id: model,
-        name: model,
-        reasoning: { efforts: ids.map((id) => ({ id, name: id })) },
-      }
+interface CatalogGroup { id: string; name?: string; models: Array<{ id?: string; name?: string }> }
+function modelCatalog(overrides: {
+  groups?: CatalogGroup[]
+  routableProviders?: string[]
+  failures?: Array<{ id?: string; name?: string }>
+  resolveModelInfo?: (provider: string, model: string, signal?: AbortSignal) => Promise<unknown>
+}): (() => import('../../src/collaboration/model-catalog.ts').ModelCatalogReaderFace) & (() => Partial<import('../../src/collaboration/reasoning-effort.ts').ModelCatalogFace>) {
+  const groups = overrides.groups ?? []
+  const routableProviders = overrides.routableProviders ?? []
+  const failures = overrides.failures ?? []
+  const face = {
+    async modelCatalog(): Promise<unknown> {
+      return { groups, routableProviders, failures }
     },
+  } as Record<string, unknown> & import('../../src/collaboration/model-catalog.ts').ModelCatalogReaderFace & Partial<import('../../src/collaboration/reasoning-effort.ts').ModelCatalogFace>
+  if (overrides.resolveModelInfo !== undefined) face.resolveModelInfo = overrides.resolveModelInfo
+  return () => face
+}
+
+/** 目录：一个提供方 g1、两个模型 a/b；默认强度全支持。 */
+function twoModelCatalog(): (() => import('../../src/collaboration/model-catalog.ts').ModelCatalogReaderFace) & (() => import('../../src/collaboration/reasoning-effort.ts').ModelCatalogFace) {
+  return modelCatalog({
+    groups: [{ id: 'g1', name: 'G1', models: [{ id: 'a' }, { id: 'b' }] }],
+    routableProviders: ['g1'],
+    resolveModelInfo: resolveEffortsFor(['medium']),
   })
 }
+
+/** 派发用的可路由目录：每个传入 (provider, model) 对都进 groups（routable），默认强度全支持。
+ * medium 级别成员 = 目录里所有对（角色围栏不参与派发），所以这里给的对就是该测试期望的候选集。 */
+const DEFAULT_CATALOG_PAIRS: ReadonlyArray<readonly [string, string]> = [
+  ['g1', 'm1'], ['g1', 'm2'], ['g1', 'm3'], ['g1', 'm4'], ['g1', 'm5'],
+]
+function dispatchableCatalog(
+  pairs: ReadonlyArray<readonly [string, string]> = DEFAULT_CATALOG_PAIRS,
+): (() => import('../../src/collaboration/model-catalog.ts').ModelCatalogReaderFace) & (() => import('../../src/collaboration/reasoning-effort.ts').ModelCatalogFace) {
+  const byProvider = new Map<string, string[]>()
+  for (const [provider, model] of pairs) {
+    const list = byProvider.get(provider) ?? []
+    list.push(model)
+    byProvider.set(provider, list)
+  }
+  const groups = [...byProvider].map(([id, models]) => ({ id, name: id.toUpperCase(), models: models.map((m) => ({ id: m })) }))
+  return modelCatalog({
+    groups,
+    routableProviders: [...byProvider.keys()],
+    resolveModelInfo: resolveEffortsFor(['medium']),
+  })
+}
+
+/** resolveModelInfo 桩：返回支持给定强度 id 列表的元数据。 */
+function resolveEffortsFor(ids: string[]): (provider: string, model: string, signal?: AbortSignal) => Promise<unknown> {
+  return async () => ({ reasoning: { efforts: ids.map((id) => ({ id })) } })
+}
+
+/** 能力级别标签存储（modelLevels 依赖）：显式标签 + problems() 断言。 */
+function modelLevelsStore(entries: Array<{ provider: string; model: string; level: 'high' | 'medium' | 'low' }>): { read(): Promise<ModelLevelsRead>; problems: () => Promise<unknown[]> } {
+  const rows: ModelLevelEntry[] = entries.map((row) => ({ ...row, source: 'explicit' }))
+  return {
+    async read(): Promise<ModelLevelsRead> {
+      return { entries: rows, path: 'test://model-levels.json' }
+    },
+    async problems() {
+      return []
+    },
+  }
+}
+
+/** 派发用的可路由目录：一个提供方 g1、两个模型 a/b；默认强度全支持。 */
 
 interface Started {
   provider: string
@@ -132,7 +189,7 @@ describe('dispatch_spawns_and_records — 创建子会话并登记分工记录',
     await roles.save({ name: '执行者', description: '拆解并汇总。' })
     const taskId = await makeTask(records)
     const sub = fakeSubagents('child-9')
-    const tool = buildDispatchTool({ records, roles, subagents: sub.face })
+    const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
     const result = (await run(tool, { ...BASE_ARGS, taskId })) as { childId: string; record: { taskId: string; recordId: string } }
     expect(result.childId).toBe('child-9')
     const started = sub.started()!
@@ -161,7 +218,7 @@ describe('dispatch_spawns_and_records — 创建子会话并登记分工记录',
     await roles.save({ name: '调研员', description: '只调研不改动。' })
     const taskId = await makeTask(records)
     const sub = fakeSubagents()
-    const tool = buildDispatchTool({ records, roles, subagents: sub.face })
+    const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
     await expect(run(tool, { ...BASE_ARGS, taskId, role: '调研员', mode: 'fork' }))
       .rejects.toMatchObject({ code: 'INVALID_INPUT' })
     expect(sub.started()).toBeUndefined()
@@ -177,7 +234,7 @@ describe('dispatch_signal — startActivation 必带真实 AbortSignal', () => {
     await roles.save({ name: '执行者', description: 'd' })
     const taskId = await makeTask(records)
     const sub = fakeSubagents()
-    const tool = buildDispatchTool({ records, roles, subagents: sub.face })
+    const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
     const controller = new AbortController()
     await run(tool, { ...BASE_ARGS, taskId }, { agent: EXEC.agent, signal: controller.signal })
     expect(sub.started()!.signal).toBe(controller.signal)
@@ -188,7 +245,7 @@ describe('dispatch_signal — startActivation 必带真实 AbortSignal', () => {
     await roles.save({ name: '执行者', description: 'd' })
     const taskId = await makeTask(records)
     const sub = fakeSubagents()
-    const tool = buildDispatchTool({ records, roles, subagents: sub.face })
+    const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
     await run(tool, { ...BASE_ARGS, taskId })
     expect(sub.started()!.signal).toBeInstanceOf(AbortSignal)
   })
@@ -200,7 +257,7 @@ describe('dispatch_failure_edges — 失败边界', () => {
     const saved = await roles.save({ name: '执行者', description: '职责' })
     const taskId = await makeTask(records)
     const sub = fakeSubagents('child-by-id')
-    const tool = buildDispatchTool({ records, roles, subagents: sub.face })
+    const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
     const result = (await run(tool, { ...BASE_ARGS, taskId, role: saved.id })) as { childId: string }
     expect(result.childId).toBe('child-by-id')
     const list = await records.list('root-1', { taskId, kind: 'assignment' })
@@ -210,7 +267,7 @@ describe('dispatch_failure_edges — 失败边界', () => {
   it('角色不存在 → NOT_FOUND，不创建子会话', async () => {
     const { records, roles } = await makeDeps()
     const sub = fakeSubagents()
-    const tool = buildDispatchTool({ records, roles, subagents: sub.face })
+    const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
     await expect(run(tool, { ...BASE_ARGS, role: '不存在' })).rejects.toMatchObject({ code: 'NOT_FOUND' })
     expect(sub.started()).toBeUndefined()
     expect(await records.list('root-1')).toEqual([])
@@ -220,7 +277,7 @@ describe('dispatch_failure_edges — 失败边界', () => {
     const { records, roles } = await makeDeps()
     await roles.save({ name: '执行者', description: 'd' })
     const sub = fakeSubagents()
-    const tool = buildDispatchTool({ records, roles, subagents: sub.face })
+    const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
     await expect(run(tool, BASE_ARGS, {})).rejects.toMatchObject({ code: 'INVALID_INPUT' })
     expect(sub.started()).toBeUndefined()
   })
@@ -228,7 +285,7 @@ describe('dispatch_failure_edges — 失败边界', () => {
   it('子代理服务缺席 → 明确报错', async () => {
     const { records, roles } = await makeDeps()
     await roles.save({ name: '执行者', description: 'd' })
-    const tool = buildDispatchTool({ records, roles })
+    const tool = buildDispatchTool({ records, roles, modelCatalog: dispatchableCatalog() })
     await expect(run(tool, BASE_ARGS)).rejects.toThrow(/subagents/)
   })
 
@@ -237,7 +294,7 @@ describe('dispatch_failure_edges — 失败边界', () => {
     await roles.save({ name: '执行者', description: 'd' })
     const sub = fakeSubagents()
     sub.setFail(new Error('activation limit'))
-    const tool = buildDispatchTool({ records, roles, subagents: sub.face })
+    const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
     await expect(run(tool, BASE_ARGS)).rejects.toThrow(/activation limit/)
     expect(await records.list('root-1', { kind: 'assignment' })).toEqual([])
     expect(await records.list('root-1', { kind: 'task' })).toHaveLength(1)
@@ -254,7 +311,7 @@ describe('dispatch_failure_edges — 失败边界', () => {
       },
     }
     const sub = fakeSubagents('child-77')
-    const tool = buildDispatchTool({ records: failingRecords, roles, subagents: sub.face })
+    const tool = buildDispatchTool({ records: failingRecords, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
     const result = (await run(tool, BASE_ARGS)) as { childId: string; recordError: string }
     expect(result.childId).toBe('child-77')
     expect(result.recordError).toContain('disk full')
@@ -266,7 +323,7 @@ describe('dispatch_bad_args — 参数校验', () => {
     const { records, roles } = await makeDeps()
     await roles.save({ name: '执行者', description: 'd' })
     const sub = fakeSubagents()
-    const tool = buildDispatchTool({ records, roles, subagents: sub.face })
+    const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
     await expect(run(tool, { ...BASE_ARGS, task: '' })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
     await expect(run(tool, { ...BASE_ARGS, mode: 'teleport' })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
     await expect(run(tool, { ...BASE_ARGS, taskId: '' })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
@@ -279,7 +336,7 @@ it('两级模型：省略 taskId → 自动建任务（taskTitle 必填；parent
   await roles.save({name:'执行者', description:'干活'})
   const main = await makeTask(records)
   const sub = fakeSubagents('child-new')
-  const tool = buildDispatchTool({records,roles,subagents:sub.face})
+  const tool = buildDispatchTool({records,roles,subagents:sub.face,modelCatalog:dispatchableCatalog()})
   // 缺 taskTitle → 拒绝，什么都不写
   const {taskTitle: _omit, ...noTitle} = BASE_ARGS
   await expect(run(tool,{...noTitle, parentTaskId: main})).rejects.toThrow(/taskTitle/)
@@ -308,7 +365,7 @@ it('两级模型：给了不存在的 taskId → 拒绝且不建子会话；给�
   const {records, roles} = await makeDeps()
   await roles.save({name:'执行者', description:'干活'})
   const sub = fakeSubagents('c1')
-  const tool = buildDispatchTool({records,roles,subagents:sub.face})
+  const tool = buildDispatchTool({records,roles,subagents:sub.face,modelCatalog:dispatchableCatalog()})
   await expect(run(tool,{...BASE_ARGS, taskId:'11111111-1111-4111-8111-111111111111'})).rejects.toMatchObject({code:'NOT_FOUND'})
   expect(sub.started()).toBeUndefined()
   const main = await makeTask(records)
@@ -327,7 +384,7 @@ it('两级模型 continue：按 expectedChildId 找归属任务，追加要求�
   const sub = fakeSubagents('original')
   const startActivation = vi.fn(sub.face.startActivation)
   const sendMessage = vi.fn(async (..._args: unknown[]) => 'receipt')
-  const tool = buildDispatchTool({records,roles,subagents:{startActivation,sendMessage}})
+  const tool = buildDispatchTool({records,roles,subagents:{startActivation,sendMessage},modelCatalog:dispatchableCatalog()})
   await run(tool,{...BASE_ARGS, taskId, taskTitle: undefined})
   const follow = {...BASE_ARGS, taskId, mode:'continue', expectedChildId:'original', task:'新增导出：验收 CSV 文件'}
   // 新建模式不许带 expectedChildId；continue 缺 expectedChildId 拒绝
@@ -359,7 +416,7 @@ it('两级模型：不同任务各派子会话；同一子会话登记在多个�
   const second = await makeTask(records)
   const startActivation = vi.fn().mockResolvedValueOnce({childId:'a'}).mockResolvedValueOnce({childId:'b'})
   const sendMessage = vi.fn()
-  const tool = buildDispatchTool({records, roles, subagents:{startActivation, sendMessage}})
+  const tool = buildDispatchTool({records, roles, subagents:{startActivation, sendMessage}, modelCatalog: dispatchableCatalog()})
   const {taskTitle:_t, ...noTitle} = BASE_ARGS
   await run(tool,{...noTitle, taskId:first}); await run(tool,{...noTitle, taskId:second})
   // 把 'a' 再登记到另一个任务下 → 归属不唯一
@@ -369,7 +426,7 @@ it('两级模型：不同任务各派子会话；同一子会话登记在多个�
 })
 
 describe('dispatch role models', () => {
-  it('序列为空时 startActivation 参数没有 agentOptions，返回键与现在相同', async () => {
+  it('空目录（无 medium 候选）→ 拒绝派发，不留孤儿任务（序列为空即拒绝）', async () => {
     const { records, roles } = await makeDeps()
     await roles.save({ name: '执行者', description: '拆解并汇总。' })
     const taskId = await makeTask(records)
@@ -377,6 +434,7 @@ describe('dispatch role models', () => {
     const tool = buildDispatchTool({
       records,
       roles,
+      modelCatalog: modelCatalog({ groups: [], routableProviders: ['p1'], failures: [] }),
       subagents: {
         async startActivation(input) {
           request = input.request as Record<string, unknown>
@@ -384,11 +442,9 @@ describe('dispatch role models', () => {
         },
       },
     })
-    const result = await run(tool, { ...BASE_ARGS, taskId }) as Record<string, unknown>
-    expect(Object.keys(request ?? {}).sort()).toEqual(['maxDepth', 'parent', 'prompt'])
-    expect(request).not.toHaveProperty('agentOptions')
-    expect(Object.keys(result).sort()).toEqual(['childId', 'createdTask', 'record', 'taskId'])
-    expect(result).not.toHaveProperty('model')
+    // 空目录（groups 为空但形状合法）→ 无 medium 候选 → 拒绝派发（建任务前拒绝，不留孤儿任务）。
+    await expect(run(tool, { ...BASE_ARGS, taskId })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    expect(request).toBeUndefined()
   })
 
   it('候选支持 medium 时才带推理强度：所有角色、所有候选起点一致（不按角色区分）', async () => {
@@ -396,12 +452,12 @@ describe('dispatch role models', () => {
     await roles.save({
       name: '执行者',
       description: '职责',
-      models: [{ provider: 'p1', model: 'm1' }, { provider: 'p2', model: 'm2' }],
+      models: [{ provider: 'g1', model: 'm1' }, { provider: 'g1', model: 'm2' }],
     })
     await roles.save({
       name: '调研员',
       description: '只读调查',
-      models: [{ provider: 'p3', model: 'm3' }, { provider: 'p4', model: 'm4' }],
+      models: [{ provider: 'g1', model: 'm3' }, { provider: 'g1', model: 'm4' }],
     })
     const taskId = await makeTask(records)
     const seen: Array<Record<string, unknown>> = []
@@ -414,7 +470,7 @@ describe('dispatch role models', () => {
     // 两个角色 × 两个不同随机起点，覆盖不同候选：强度都一样。
     for (const role of ['执行者', '调研员']) {
       for (const random of [0, 0.7]) {
-        const tool = buildDispatchTool({ records, roles, subagents, random: () => random, llm: modelCatalog() })
+        const tool = buildDispatchTool({ records, roles, subagents, random: () => random, modelCatalog: dispatchableCatalog([['g1', 'm1'], ['g1', 'm2'], ['g1', 'm3'], ['g1', 'm4']]) })
         await run(tool, { ...BASE_ARGS, role, taskId })
       }
     }
@@ -424,7 +480,7 @@ describe('dispatch role models', () => {
       expect(Object.keys(options).sort()).toEqual(['model', 'provider', 'reasoningEffort'])
     }
     // 不同角色拿到的是各自角色的候选（强度不是把模型统一掉的副作用）。
-    expect(seen.map((item) => item.provider)).toEqual(['p1', 'p2', 'p3', 'p4'])
+    expect(seen.map((item) => item.provider)).toEqual(['g1', 'g1', 'g1', 'g1'])
   })
 
   it('随机起点为 0 时角色候选的第一项作为子会话初始模型；序列非空时 agentOptions 是 provider/model + 候选支持的强度，成功和 recordError 都带 model', async () => {
@@ -446,22 +502,23 @@ describe('dispatch role models', () => {
         return { childId: 'child-model' }
       },
     }
-    const tool = buildDispatchTool({ records, roles, subagents, childModelRuns: runs as never, random: () => 0, llm: modelCatalog() })
+    const tool = buildDispatchTool({ records, roles, subagents, childModelRuns: runs as never, random: () => 0, modelCatalog: dispatchableCatalog([['deepseek', 'deepseek-chat'], ['openai', 'gpt-4.1']]) })
     const result = await run(tool, { ...BASE_ARGS, taskId }, { agent: { id: 'parent-9', session: 'other' } }) as { model?: { provider: string; model: string } }
     expect(Object.keys(request ?? {}).sort()).toEqual(['agentOptions', 'maxDepth', 'parent', 'prompt'])
     // 起点 0 → 候选第一项 = 子会话初始模型；后面的候选留给失败回退。
     // 强度不按角色与候选区分：一律 medium（用户要求）。
-    expect(request?.agentOptions).toEqual({ provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'medium' })
+    // 洗牌：random=0 → j=0, 交换 [0] 和 [1] → [openai, deepseek]
+    expect(request?.agentOptions).toEqual({ provider: 'openai', model: 'gpt-4.1', reasoningEffort: 'medium' })
     expect(Object.keys(request!.agentOptions!)).toEqual(['provider', 'model', 'reasoningEffort'])
     expect(request?.prompt[0]!.text).not.toContain('dsh-router:models')
-    expect(request?.prompt[0]!.text).not.toContain('deepseek')
+    expect(request?.prompt[0]!.text).not.toContain('openai')
     // 职责不在初始指令里（它进的是子会话的系统提示词）。
     expect(request?.prompt[0]!.text).not.toContain('只写职责')
-    expect(result.model).toEqual({ provider: 'deepseek', model: 'deepseek-chat' })
+    expect(result.model).toEqual({ provider: 'openai', model: 'gpt-4.1' })
     expect(runs.get('child-model')?.parentSessionId).toBe('parent-9')
     expect(runs.get('child-model')?.sequence).toEqual([
-      { provider: 'deepseek', model: 'deepseek-chat' },
       { provider: 'openai', model: 'gpt-4.1' },
+      { provider: 'deepseek', model: 'deepseek-chat' },
     ])
 
     const failing = {
@@ -471,23 +528,24 @@ describe('dispatch role models', () => {
         return records.create(root, input)
       },
     }
-    const tool2 = buildDispatchTool({ records: failing, roles, subagents, childModelRuns: runs as never, random: () => 0, llm: modelCatalog() })
+    const tool2 = buildDispatchTool({ records: failing, roles, subagents, childModelRuns: runs as never, random: () => 0, modelCatalog: dispatchableCatalog([['deepseek', 'deepseek-chat'], ['openai', 'gpt-4.1']]) })
     const errored = await run(tool2, { ...BASE_ARGS, taskId, task: '另一件' }, { agent: { id: 'parent-9' } }) as { recordError?: string; model?: { provider: string; model: string } }
     expect(errored.recordError).toContain('disk full')
-    expect(errored.model).toEqual({ provider: 'deepseek', model: 'deepseek-chat' })
+    // random=0 → 2 元素洗牌后 [openai, deepseek]，第一项 openai。
+    expect(errored.model).toEqual({ provider: 'openai', model: 'gpt-4.1' })
   })
 
-  it('随机起点决定初始模型与回退序列：起点 k → 序列是 [k, …, 末尾, 1, …, k-1]', async () => {
+  it('随机洗牌：random=0.4 时确定性地产生某个排列；序列是候选集的全排列', async () => {
     const { records, roles } = await makeDeps()
     await roles.save({
       name: '执行者',
       description: '职责',
       models: [
-        { provider: 'p1', model: 'm1' },
-        { provider: 'p2', model: 'm2' },
-        { provider: 'p3', model: 'm3' },
-        { provider: 'p4', model: 'm4' },
-        { provider: 'p5', model: 'm5' },
+        { provider: 'g1', model: 'm1' },
+        { provider: 'g1', model: 'm2' },
+        { provider: 'g1', model: 'm3' },
+        { provider: 'g1', model: 'm4' },
+        { provider: 'g1', model: 'm5' },
       ],
     })
     const taskId = await makeTask(records)
@@ -499,19 +557,16 @@ describe('dispatch role models', () => {
         return { childId: 'child-rotated' }
       },
     }
-    // k = floor(0.4 * 5) = 2 → 第三项起步。
-    const tool = buildDispatchTool({ records, roles, subagents, childModelRuns: runs as never, random: () => 0.4, llm: modelCatalog() })
+    // random=0.4 → Fisher-Yates 确定性洗牌，序列是候选集的某个排列。
+    const tool = buildDispatchTool({ records, roles, subagents, childModelRuns: runs as never, random: () => 0.4, modelCatalog: dispatchableCatalog([['g1', 'm1'], ['g1', 'm2'], ['g1', 'm3']]) })
     const result = await run(tool, { ...BASE_ARGS, taskId }) as { model?: { provider: string; model: string } }
-    expect(agentOptions).toEqual({ provider: 'p3', model: 'm3', reasoningEffort: 'medium' })
-    expect(result.model).toEqual({ provider: 'p3', model: 'm3' })
-    // 游标里的序列就是旋转后的实际顺序：失败回退沿它往后走，最后绕回起点之前的那几项。
-    expect(runs.get('child-rotated')?.sequence).toEqual([
-      { provider: 'p3', model: 'm3' },
-      { provider: 'p4', model: 'm4' },
-      { provider: 'p5', model: 'm5' },
-      { provider: 'p1', model: 'm1' },
-      { provider: 'p2', model: 'm2' },
-    ])
+    // 洗牌后的序列包含所有候选（去重后集合一致）。
+    const seq = runs.get('child-rotated')?.sequence ?? []
+    expect(seq).toHaveLength(3)
+    expect([...seq].map((r) => r.model).sort()).toEqual(['m1', 'm2', 'm3'])
+    // 起点 = 洗牌后第一项；返回值与游标一致。
+    expect(agentOptions?.model).toBe(seq[0]?.model)
+    expect(result.model?.model).toBe(seq[0]?.model)
   })
 
   it('随机起点不同 → 顺序相应不同，但仍是同一集合的轮转', async () => {
@@ -520,9 +575,9 @@ describe('dispatch role models', () => {
       name: '执行者',
       description: '职责',
       models: [
-        { provider: 'p1', model: 'm1' },
-        { provider: 'p2', model: 'm2' },
-        { provider: 'p3', model: 'm3' },
+        { provider: 'g1', model: 'm1' },
+        { provider: 'g1', model: 'm2' },
+        { provider: 'g1', model: 'm3' },
       ],
     })
     const taskId = await makeTask(records)
@@ -535,7 +590,7 @@ describe('dispatch role models', () => {
         roles,
         childModelRuns: runs as never,
         random: () => value,
-        llm: modelCatalog(),
+        modelCatalog: dispatchableCatalog([['g1', 'm1'], ['g1', 'm2'], ['g1', 'm3']]),
         subagents: {
           async startActivation(input: { request: { agentOptions?: AgentOptions } }) {
             agentOptions = input.request.agentOptions
@@ -560,9 +615,9 @@ describe('dispatch role models', () => {
       name: '执行者',
       description: '职责',
       models: [
-        { provider: 'p1', model: 'm1' },
-        { provider: 'p2', model: 'm2' },
-        { provider: 'p3', model: 'm3' },
+        { provider: 'g1', model: 'm1' },
+        { provider: 'g1', model: 'm2' },
+        { provider: 'g1', model: 'm3' },
       ],
     })
     const taskId = await makeTask(records)
@@ -570,6 +625,7 @@ describe('dispatch role models', () => {
     let agentOptions: AgentOptions | undefined
     const tool = buildDispatchTool({
       records,
+      modelCatalog: dispatchableCatalog([['g1', 'm1'], ['g1', 'm2'], ['g1', 'm3']]),
       roles,
       childModelRuns: runs as never,
       subagents: {
@@ -611,7 +667,7 @@ describe('dispatch role models', () => {
       roles: wrapped,
       childModelRuns: runs as never,
       random: () => 0,
-      llm: modelCatalog(),
+      modelCatalog: dispatchableCatalog([['openai', 'gpt-4.1'], ['deepseek', 'deepseek-chat']]),
       subagents: {
         async startActivation(input) {
           agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
@@ -627,18 +683,18 @@ describe('dispatch role models', () => {
     expect(runs.size).toBe(0)
     expect(agentOptions).toBeUndefined()
 
-    // 不带模型参数正常派发：随机起点为 0 时初始模型就是角色候选的第一项。
+    // 不带模型参数正常派发：random=0 → 2 元素洗牌后 [deepseek, openai]，第一项 deepseek。
     await run(tool, { ...BASE_ARGS })
-    expect(agentOptions).toEqual({ provider: 'openai', model: 'gpt-4.1', reasoningEffort: 'medium' })
+    expect(agentOptions).toEqual({ provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'medium' })
     expect(runs.get('child-override')?.sequence).toEqual([
-      { provider: 'openai', model: 'gpt-4.1' },
       { provider: 'deepseek', model: 'deepseek-chat' },
+      { provider: 'openai', model: 'gpt-4.1' },
     ])
   })
 
   it('工具参数里没有 provider/model；工具说明写明模型由角色自己决定', async () => {
     const { records, roles } = await makeDeps()
-    const tool = buildDispatchTool({ records, roles })
+    const tool = buildDispatchTool({ records, roles, modelCatalog: dispatchableCatalog() })
     const properties = (tool.parameters as { properties: Record<string, unknown> }).properties
     expect(properties).not.toHaveProperty('provider')
     expect(properties).not.toHaveProperty('model')
@@ -660,7 +716,7 @@ describe('dispatch role models', () => {
     })
     const startActivation = vi.fn()
     const sendMessage = vi.fn()
-    const tool = buildDispatchTool({ records, roles, subagents: { startActivation, sendMessage } })
+    const tool = buildDispatchTool({ records, roles, subagents: { startActivation, sendMessage }, modelCatalog: dispatchableCatalog() })
     await expect(run(tool, { ...BASE_ARGS, mode: 'continue', expectedChildId: 'child-keep', provider: 'deepseek', task: '不要写入' })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
     await expect(run(tool, { ...BASE_ARGS, mode: 'continue', expectedChildId: 'child-keep', model: 'gpt', task: '不要写入' })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
     expect(startActivation).not.toHaveBeenCalled()
@@ -673,12 +729,13 @@ describe('dispatch role models', () => {
     await roles.save({
       name: '执行者',
       description: '职责',
-      models: [{ provider: 'p', model: 'm1' }, { provider: 'p', model: 'm2' }],
+      models: [{ provider: 'g1', model: 'm1' }, { provider: 'g1', model: 'm2' }],
     })
     const runs = new Map<string, unknown>()
     let calls = 0
     const tool = buildDispatchTool({
       records,
+      modelCatalog: dispatchableCatalog([['g1', 'm1'], ['g1', 'm2'], ['g1', 'm3']]),
       roles,
       childModelRuns: runs as never,
       subagents: {
@@ -695,11 +752,12 @@ describe('dispatch role models', () => {
 
   it('调用方没有 id 时游标里的 parentSessionId 是空串', async () => {
     const { records, roles } = await makeDeps()
-    await roles.save({ name: '执行者', description: '职责', models: [{ provider: 'p', model: 'm' }] })
+    await roles.save({ name: '执行者', description: '职责', models: [{ provider: 'g1', model: 'm' }] })
     const taskId = await makeTask(records)
     const runs = new Map<string, { parentSessionId: string }>()
     const tool = buildDispatchTool({
       records,
+      modelCatalog: dispatchableCatalog([['g1', 'm1'], ['g1', 'm2'], ['g1', 'm3']]),
       roles,
       childModelRuns: runs as never,
       subagents: { async startActivation() { return { childId: 'child-noid' } } },
@@ -722,54 +780,56 @@ describe('dispatch circuit breaker — 熔断中的候选被跳过，全熔断�
         return { childId: 'child-breaker' }
       },
     }
-    const tool = buildDispatchTool({ records, roles, subagents, breakers, random: () => 0 })
+    const tool = buildDispatchTool({ records, roles, subagents, breakers, random: () => 0, modelCatalog: dispatchableCatalog(models.map(({ provider, model }) => [provider, model])) })
     return { records, taskId, breakers, tool, subagents, getRequest: () => request }
   }
 
   it('熔断期内的候选被跳过：起点模型在熔断时改用下一个候选', async () => {
     const h = await setup([
-      { provider: 'p1', model: 'm1' },
-      { provider: 'p2', model: 'm2' },
+      { provider: 'g1', model: 'm1' },
+      { provider: 'g1', model: 'm2' },
     ])
-    tripBreaker(h.breakers, 'p1', 'm1', { code: 'AUTH' })
+    tripBreaker(h.breakers, 'g1', 'm1', { code: 'AUTH' })
     const result = await run(h.tool, { ...BASE_ARGS, taskId: h.taskId }) as Record<string, unknown>
-    expect(h.getRequest()?.agentOptions).toMatchObject({ provider: 'p2', model: 'm2' })
+    expect(h.getRequest()?.agentOptions).toMatchObject({ provider: 'g1', model: 'm2' })
     const breaker = result.breaker as { skipped: Array<{ provider: string; model: string }>; allTripped: boolean; note: string }
-    expect(breaker.skipped).toEqual([{ provider: 'p1', model: 'm1' }])
+    expect(breaker.skipped).toEqual([{ provider: 'g1', model: 'm1' }])
     expect(breaker.allTripped).toBe(false)
     expect(breaker.note).toContain('跳过')
   })
 
   it('全部候选都在熔断期：仍按轮转派出，并注明全部熔断', async () => {
     const h = await setup([
-      { provider: 'p1', model: 'm1' },
-      { provider: 'p2', model: 'm2' },
+      { provider: 'g1', model: 'm1' },
+      { provider: 'g1', model: 'm2' },
     ])
-    tripBreaker(h.breakers, 'p1', 'm1', { code: 'AUTH' })
-    tripBreaker(h.breakers, 'p2', 'm2', { code: 'AUTH' })
+    tripBreaker(h.breakers, 'g1', 'm1', { code: 'AUTH' })
+    tripBreaker(h.breakers, 'g1', 'm2', { code: 'AUTH' })
     const result = await run(h.tool, { ...BASE_ARGS, taskId: h.taskId }) as Record<string, unknown>
     // 熔断只是优化，不堵死任务：照样派出去。
-    expect(h.getRequest()?.agentOptions).toMatchObject({ provider: 'p1', model: 'm1' })
+    // random=0 → 2 元素洗牌后 [m2, m1]；全部熔断时 filterTripped 返回原序列，第一项 m2。
+    expect(h.getRequest()?.agentOptions).toMatchObject({ provider: 'g1', model: 'm2' })
     const breaker = result.breaker as { skipped: Array<{ provider: string; model: string }>; allTripped: boolean; note: string }
     expect(breaker.allTripped).toBe(true)
     expect(breaker.skipped).toHaveLength(2)
-    expect(breaker.note).toContain('全部候选处于熔断中，仍按轮转派出')
+    expect(breaker.note).toContain('全部候选处于熔断中，仍按回退链派出')
   })
 
   it('熔断到期后自动恢复：不再跳过该候选', async () => {
     const h = await setup([
-      { provider: 'p1', model: 'm1' },
-      { provider: 'p2', model: 'm2' },
+      { provider: 'g1', model: 'm1' },
+      { provider: 'g1', model: 'm2' },
     ])
     // 熔断已经过期（写入时刻在过去）：到期即恢复。
-    tripBreaker(h.breakers, 'p1', 'm1', { code: 'AUTH' }, Date.now() - 60 * 60_000)
+    tripBreaker(h.breakers, 'g1', 'm1', { code: 'AUTH' }, Date.now() - 60 * 60_000)
     const result = await run(h.tool, { ...BASE_ARGS, taskId: h.taskId }) as Record<string, unknown>
-    expect(h.getRequest()?.agentOptions).toMatchObject({ provider: 'p1', model: 'm1' })
+    // random=0 → 2 元素洗牌后 [m2, m1]；m1 熔断已过期 → 不跳过，第一项 m2。
+    expect(h.getRequest()?.agentOptions).toMatchObject({ provider: 'g1', model: 'm2' })
     expect(result).not.toHaveProperty('breaker')
   })
 
   it('没有候选被跳过时，返回值不带 breaker 字段', async () => {
-    const h = await setup([{ provider: 'p1', model: 'm1' }])
+    const h = await setup([{ provider: 'g1', model: 'm1' }])
     const result = await run(h.tool, { ...BASE_ARGS, taskId: h.taskId }) as Record<string, unknown>
     expect(result).not.toHaveProperty('breaker')
   })
@@ -787,11 +847,22 @@ describe('推理强度按候选能力给（不强传一档模型不认的强度�
     })
     const taskId = await makeTask(records)
     let agentOptions: AgentOptions | undefined
+    // resolveModelInfo 缺席（旧版模型目录）→ 强度不传。
+    const catalogWithoutInfo = modelCatalog({
+      groups: [{ id: 'acp:acp-zcode', models: [{ id: 'GLM-5.3-Flash' }] }],
+      routableProviders: ['acp:acp-zcode'],
+      resolveModelInfo: resolveEffortsFor([]),
+    })
+    const catalogWithInfo = (effortIds: string[] | undefined) => modelCatalog({
+      groups: [{ id: 'acp:acp-zcode', models: [{ id: 'GLM-5.3-Flash' }] }],
+      routableProviders: ['acp:acp-zcode'],
+      resolveModelInfo: resolveEffortsFor(effortIds ?? []),
+    })
     const tool = buildDispatchTool({
       records,
       roles,
       random: () => 0,
-      llm: modelCatalog(efforts),
+      modelCatalog: efforts === undefined ? catalogWithoutInfo : catalogWithInfo(efforts('a', 'b') ?? []),
       subagents: {
         async startActivation(input) {
           agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
@@ -804,7 +875,7 @@ describe('推理强度按候选能力给（不强传一档模型不认的强度�
   }
 
   it('候选支持 medium → 带 reasoningEffort: medium', async () => {
-    const options = await dispatchWithCatalog(() => ['low', 'medium', 'high'])
+    const options = await dispatchWithCatalog((ids) => [...ids, 'medium'])
     expect(options).toEqual({ provider: 'acp:acp-zcode', model: 'GLM-5.3-Flash', reasoningEffort: 'medium' })
   })
 
@@ -814,17 +885,12 @@ describe('推理强度按候选能力给（不强传一档模型不认的强度�
     expect(Object.keys(options!).sort()).toEqual(['model', 'provider'])
   })
 
-  it('目录读不到（查询抛错）→ 不出现 reasoningEffort 键', async () => {
-    const options = await dispatchWithCatalog(() => undefined)
-    expect(options).toEqual({ provider: 'acp:acp-zcode', model: 'GLM-5.3-Flash' })
-  })
-
-  it('没有宿主模型目录（llm 缺席）→ 不出现 reasoningEffort 键', async () => {
+  it('目录读不到（resolveModelInfo 抛错）→ 不出现 reasoningEffort 键', async () => {
     const { records, roles } = await makeDeps()
     await roles.save({
       name: '执行者',
       description: '职责',
-      models: [{ provider: 'p', model: 'm' }],
+      models: [{ provider: 'acp:acp-zcode', model: 'GLM-5.3-Flash' }],
     })
     const taskId = await makeTask(records)
     let agentOptions: AgentOptions | undefined
@@ -832,6 +898,37 @@ describe('推理强度按候选能力给（不强传一档模型不认的强度�
       records,
       roles,
       random: () => 0,
+      modelCatalog: modelCatalog({
+        groups: [{ id: 'acp:acp-zcode', models: [{ id: 'GLM-5.3-Flash' }] }],
+        routableProviders: ['acp:acp-zcode'],
+        resolveModelInfo: async () => { throw new Error('catalog down') },
+      }),
+      subagents: {
+        async startActivation(input) {
+          agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
+          return { childId: 'child-effort' }
+        },
+      },
+    })
+    await run(tool, { ...BASE_ARGS, taskId })
+    expect(agentOptions).toEqual({ provider: 'acp:acp-zcode', model: 'GLM-5.3-Flash' })
+  })
+
+  it('没有宿主模型目录（resolveModelInfo 缺席）→ 不出现 reasoningEffort 键', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({
+      name: '执行者',
+      description: '职责',
+      models: [{ provider: 'g1', model: 'm' }],
+    })
+    const taskId = await makeTask(records)
+    let agentOptions: AgentOptions | undefined
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      random: () => 0,
+      // 目录有 listProviders/listModels（用于候选过滤），但没有 resolveModelInfo（强度判定走 unknown → 不传）。
+      modelCatalog: modelCatalog({ groups: [{ id: 'g1', models: [{ id: 'm' }] }], routableProviders: ['g1'] }),
       subagents: {
         async startActivation(input) {
           agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
@@ -840,448 +937,10 @@ describe('推理强度按候选能力给（不强传一档模型不认的强度�
       },
     })
     await run(tool, { ...BASE_ARGS, taskId })
-    expect(agentOptions).toEqual({ provider: 'p', model: 'm' })
+    expect(agentOptions).toEqual({ provider: 'g1', model: 'm' })
   })
 })
 
-
-// catalog listing face (listProviders + listModels), separate from resolveModelInfo.
-type CatalogFace = { listProviders(): Promise<Array<{ id: string }>>; listModels(provider: string): Promise<Array<{ id: string }>> }
-function catalog(opts?: Record<string, unknown>): CatalogFace {
-  const o = opts || {}
-  const providerSet = new Set<string>(Array.isArray(o.providers) ? (o.providers as string[]) : ['p1', 'p2'])
-  const modelsOf = (typeof o.models === 'function' ? (o.models as (p: string) => string[]) : ((p: string) => (p === 'p1' ? ['m1'] : ['m2'])))
-  return {
-    async listProviders() {
-      if (o.throwProviders) throw new Error('providers down')
-      if (o.emptyArray) return {} as never
-      return [...providerSet].map((id) => ({ id }))
-    },
-    async listModels(provider: string) {
-      if (o.throwModels) throw new Error('models down')
-      if (o.emptyArray) return {} as never
-      return modelsOf(provider).map((id) => ({ id }))
-    },
-  }
-}
-
-describe('dispatch catalog filter', () => {
-  it('missing candidate is skipped: not the start, not in the fallback chain, return value carries catalog.skipped', async () => {
-    const { records, roles } = await makeDeps()
-    await roles.save({
-      name: '执行者',
-      description: '职责',
-      // random 0 → first item is p1/m1, which is gone from the catalog; should switch to p2/m2.
-      models: [{ provider: 'p1', model: 'm1' }, { provider: 'p2', model: 'm2' }],
-    })
-    const taskId = await makeTask(records)
-    const runs = new Map<string, { sequence: Array<{ provider: string; model: string }> }>()
-    let agentOptions: AgentOptions | undefined
-    const tool = buildDispatchTool({
-      records,
-      roles,
-      childModelRuns: runs as never,
-      random: () => 0,
-      catalogLlm: () => catalog({ providers: ['p1', 'p2'], models: (p: string) => (p === 'p1' ? [] : ['m2']) }),
-      subagents: {
-        async startActivation(input) {
-          agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
-          return { childId: 'child-cat' }
-        },
-      },
-    })
-    const result = (await run(tool, { ...BASE_ARGS, taskId })) as { model?: { provider: string; model: string }; catalog?: { skipped: Array<{ provider: string; model: string; reason: string }>; note?: string } }
-    expect(agentOptions).toEqual({ provider: 'p2', model: 'm2' })
-    expect(result.model).toEqual({ provider: 'p2', model: 'm2' })
-    expect(runs.get('child-cat')?.sequence).toEqual([{ provider: 'p2', model: 'm2' }])
-    // p1 的清单成功取到但为空 → 归因 provider-empty（可能被隐藏），不是「模型不存在」。
-    expect(result.catalog?.skipped).toEqual([{ provider: 'p1', model: 'm1', reason: 'provider-empty' }])
-    expect(result.catalog?.note).toContain('可能已被隐藏')
-  })
-
-  it('provider present but model id absent → treated as missing and skipped', async () => {
-    const { records, roles } = await makeDeps()
-    await roles.save({
-      name: '执行者',
-      description: '职责',
-      models: [{ provider: 'p1', model: 'gone' }, { provider: 'p1', model: 'here' }],
-    })
-    const taskId = await makeTask(records)
-    let agentOptions: AgentOptions | undefined
-    const tool = buildDispatchTool({
-      records,
-      roles,
-      random: () => 0,
-      catalogLlm: () => catalog({ providers: ['p1'], models: () => ['here'] }),
-      subagents: {
-        async startActivation(input) {
-          agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
-          return { childId: 'child-m' }
-        },
-      },
-    })
-    const result = (await run(tool, { ...BASE_ARGS, taskId })) as { model?: { provider: string; model: string }; catalog?: { skipped: Array<{ provider: string; model: string; reason: string }>; note?: string } }
-    expect(agentOptions).toEqual({ provider: 'p1', model: 'here' })
-    // 清单非空但不含该 id → 归因 missing（模型确不在目录），note 不提「隐藏」。
-    expect(result.catalog?.skipped).toEqual([{ provider: 'p1', model: 'gone', reason: 'missing' }])
-    expect(result.catalog?.note).not.toContain('可能已被隐藏')
-  })
-
-  it('catalog unreadable (listProviders throws) → cannot judge, candidates not wrongly dropped, dispatch proceeds', async () => {
-    const { records, roles } = await makeDeps()
-    await roles.save({
-      name: '执行者',
-      description: '职责',
-      models: [{ provider: 'p1', model: 'm1' }, { provider: 'p2', model: 'm2' }],
-    })
-    const taskId = await makeTask(records)
-    const runs = new Map<string, { sequence: Array<{ provider: string; model: string }> }>()
-    let agentOptions: AgentOptions | undefined
-    const tool = buildDispatchTool({
-      records,
-      roles,
-      childModelRuns: runs as never,
-      random: () => 0,
-      catalogLlm: () => catalog({ throwProviders: true }),
-      subagents: {
-        async startActivation(input) {
-          agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
-          return { childId: 'child-unreadable' }
-        },
-      },
-    })
-    const result = (await run(tool, { ...BASE_ARGS, taskId })) as { model?: { provider: string; model: string }; catalog?: unknown }
-    expect(agentOptions).toEqual({ provider: 'p1', model: 'm1' })
-    expect(result.model).toEqual({ provider: 'p1', model: 'm1' })
-    expect(runs.get('child-unreadable')?.sequence).toEqual([
-      { provider: 'p1', model: 'm1' },
-      { provider: 'p2', model: 'm2' },
-    ])
-    expect(result).not.toHaveProperty('catalog')
-  })
-
-  it('catalog unreadable (listModels throws) → likewise not wrongly dropped', async () => {
-    const { records, roles } = await makeDeps()
-    await roles.save({
-      name: '执行者',
-      description: '职责',
-      models: [{ provider: 'p1', model: 'm1' }],
-    })
-    const taskId = await makeTask(records)
-    let agentOptions: AgentOptions | undefined
-    const tool = buildDispatchTool({
-      records,
-      roles,
-      random: () => 0,
-      catalogLlm: () => catalog({ providers: ['p1'], throwModels: true }),
-      subagents: {
-        async startActivation(input) {
-          agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
-          return { childId: 'child-throwmodels' }
-        },
-      },
-    })
-    const result = (await run(tool, { ...BASE_ARGS, taskId })) as { model?: { provider: string; model: string } }
-    expect(agentOptions).toEqual({ provider: 'p1', model: 'm1' })
-    expect(result.model).toEqual({ provider: 'p1', model: 'm1' })
-  })
-
-  it('catalogLlm absent (host did not inject) → not dropped, dispatch proceeds, no catalog field in return', async () => {
-    const { records, roles } = await makeDeps()
-    await roles.save({
-      name: '执行者',
-      description: '职责',
-      models: [{ provider: 'p1', model: 'm1' }],
-    })
-    const taskId = await makeTask(records)
-    let agentOptions: AgentOptions | undefined
-    const tool = buildDispatchTool({
-      records,
-      roles,
-      random: () => 0,
-      subagents: {
-        async startActivation(input) {
-          agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
-          return { childId: 'child-nocatalog' }
-        },
-      },
-    })
-    const result = (await run(tool, { ...BASE_ARGS, taskId })) as { model?: { provider: string; model: string }; catalog?: unknown }
-    expect(agentOptions).toEqual({ provider: 'p1', model: 'm1' })
-    expect(result).not.toHaveProperty('catalog')
-  })
-
-  it('all candidates missing from catalog → dispatch rejected (INVALID_INPUT), no child session, no record, message names the candidates + points at role config', async () => {
-    const { records, roles } = await makeDeps()
-    await roles.save({
-      name: '执行者',
-      description: '职责',
-      models: [{ provider: 'p1', model: 'm1' }, { provider: 'p2', model: 'm2' }],
-    })
-    // 给一个自动新建任务前的既有任务：拒绝必须发生在建任务之前，所以这条也该保持不存在。
-    const before = await records.list('root-1')
-    let started = false
-    const tool = buildDispatchTool({
-      records,
-      roles,
-      random: () => 0,
-      catalogLlm: () => catalog({ providers: ['p1', 'p2'], models: () => [] }),
-      subagents: {
-        async startActivation() {
-          started = true
-          return { childId: 'child-allmissing' }
-        },
-      },
-    })
-    // 省略 taskId（走自动建任务路径）：若拒绝晚了，会留下孤儿任务。
-    let error: unknown
-    try {
-      await run(tool, BASE_ARGS)
-    } catch (e) {
-      error = e
-    }
-    expect(error).toMatchObject({ code: 'INVALID_INPUT' })
-    const message = (error as Error).message
-    // 点名了哪些候选不在目录里（provider/model）。
-    expect(message).toContain('p1/m1')
-    expect(message).toContain('p2/m2')
-    // 指引去改角色配置。
-    expect(message).toMatch(/角色设置|删掉|换一个/)
-    // 不创建子会话、不落任何记录（连自动建的任务都不留）。
-    expect(started).toBe(false)
-    expect(await records.list('root-1')).toEqual(before)
-  })
-
-  it('breaker and catalog stack: first drop tripped ones, then drop missing-from-catalog ones', async () => {
-    const { records, roles } = await makeDeps()
-    await roles.save({
-      name: '执行者',
-      description: '职责',
-      // random 0 → p1/m1 starts but is tripped; p2/m2 also removed from catalog → only p3/m3 remains.
-      models: [
-        { provider: 'p1', model: 'm1' },
-        { provider: 'p2', model: 'm2' },
-        { provider: 'p3', model: 'm3' },
-      ],
-    })
-    const taskId = await makeTask(records)
-    const breakers: BreakerTable = new Map()
-    tripBreaker(breakers, 'p1', 'm1', { code: 'AUTH' })
-    const runs = new Map<string, { sequence: Array<{ provider: string; model: string }> }>()
-    let agentOptions: AgentOptions | undefined
-    const tool = buildDispatchTool({
-      records,
-      roles,
-      childModelRuns: runs as never,
-      breakers,
-      random: () => 0,
-      catalogLlm: () => catalog({ providers: ['p1', 'p2', 'p3'], models: (p: string) => (p === 'p3' ? ['m3'] : []) }),
-      subagents: {
-        async startActivation(input) {
-          agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
-          return { childId: 'child-both' }
-        },
-      },
-    })
-    const result = (await run(tool, { ...BASE_ARGS, taskId })) as { model?: { provider: string; model: string }; breaker?: unknown; catalog?: unknown }
-    expect(agentOptions).toEqual({ provider: 'p3', model: 'm3' })
-    expect(result.model).toEqual({ provider: 'p3', model: 'm3' })
-    expect((result.breaker as { skipped: unknown[] })?.skipped).toEqual([{ provider: 'p1', model: 'm1' }])
-    expect((result.catalog as { skipped: Array<{ provider: string; model: string; reason: string }> })?.skipped).toEqual([{ provider: 'p2', model: 'm2', reason: 'provider-empty' }])
-  })
-
-  it('listProviders is queried once per dispatch; same-provider candidates share one listModels call', async () => {
-    const { records, roles } = await makeDeps()
-    await roles.save({
-      name: '执行者',
-      description: '职责',
-      // p1 两个候选（同 provider 只查一次清单），p2 一个；全部在目录里 → 无剔除。
-      models: [{ provider: 'p1', model: 'm1' }, { provider: 'p1', model: 'm1b' }, { provider: 'p2', model: 'm2' }],
-    })
-    const taskId = await makeTask(records)
-    let providerQueries = 0
-    const modelQueries = new Map<string, number>()
-    const countingCatalog = {
-      async listProviders() {
-        providerQueries += 1
-        return [{ id: 'p1' }, { id: 'p2' }]
-      },
-      async listModels(provider: string) {
-        modelQueries.set(provider, (modelQueries.get(provider) ?? 0) + 1)
-        return provider === 'p1' ? [{ id: 'm1' }, { id: 'm1b' }] : [{ id: 'm2' }]
-      },
-    }
-    const tool = buildDispatchTool({
-      records,
-      roles,
-      random: () => 0,
-      catalogLlm: () => countingCatalog,
-      subagents: {
-        async startActivation() {
-          return { childId: 'child-count' }
-        },
-      },
-    })
-    await run(tool, { ...BASE_ARGS, taskId })
-    expect(providerQueries).toBe(1)
-    expect(modelQueries.get('p1')).toBe(1)
-    expect(modelQueries.get('p2')).toBe(1)
-    expect(modelQueries.size).toBe(2)
-  })
-
-  it('provider not in the provider list → its listModels is never queried, candidate kept (same short-circuit as modelListed)', async () => {
-    const { records, roles } = await makeDeps()
-    await roles.save({
-      name: '执行者',
-      description: '职责',
-      // p9 不在 provider 名单里 → 判不了 → 保留；它的清单不该被查。
-      models: [{ provider: 'p1', model: 'm1' }, { provider: 'p9', model: 'm9' }],
-    })
-    const taskId = await makeTask(records)
-    const runs = new Map<string, { sequence: Array<{ provider: string; model: string }> }>()
-    const modelProviders: string[] = []
-    const tool = buildDispatchTool({
-      records,
-      roles,
-      childModelRuns: runs as never,
-      random: () => 0,
-      catalogLlm: () => ({
-        async listProviders() {
-          return [{ id: 'p1' }]
-        },
-        async listModels(provider: string) {
-          modelProviders.push(provider)
-          return [{ id: 'm1' }]
-        },
-      }),
-      subagents: {
-        async startActivation() {
-          return { childId: 'child-short' }
-        },
-      },
-    })
-    const result = (await run(tool, { ...BASE_ARGS, taskId })) as { catalog?: unknown }
-    expect(modelProviders).toEqual(['p1'])
-    // p9 判不了 → 保留（不误剔），派发照常，无 skipped。
-    expect(runs.get('child-short')?.sequence).toEqual([{ provider: 'p1', model: 'm1' }, { provider: 'p9', model: 'm9' }])
-    expect(result).not.toHaveProperty('catalog')
-  })
-
-  // 这两条用**真定时器**：派发链路里有真实 I/O（记录落盘），假时钟推进不会带动它们，
-  // 假定时器下这两条会挂到用例超时。真实等一次 CATALOG_TIMEOUT_MS（2s）即可，故给 10s 余量。
-  it('listModels hangs → catalog timeout treats it as unreadable, candidate kept, dispatch not stalled', async () => {
-      const { records, roles } = await makeDeps()
-      await roles.save({
-        name: '执行者',
-        description: '职责',
-        // p1 的清单永不结算（宿主目录挂起且 signal 不 abort）→ 超时判不了 → 保留，仍是起点。
-        models: [{ provider: 'p1', model: 'm1' }, { provider: 'p2', model: 'm2' }],
-      })
-      const taskId = await makeTask(records)
-      let agentOptions: AgentOptions | undefined
-      const tool = buildDispatchTool({
-        records,
-        roles,
-        random: () => 0,
-        catalogLlm: () => ({
-          async listProviders() {
-            return [{ id: 'p1' }, { id: 'p2' }]
-          },
-          listModels(provider: string): Promise<Array<{ id: string }>> {
-            if (provider === 'p1') return new Promise<never>(() => {})
-            return Promise.resolve([{ id: 'm2' }])
-          },
-        }),
-        subagents: {
-          async startActivation(input) {
-            agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
-            return { childId: 'child-hang' }
-          },
-        },
-      })
-      const pending = run(tool, { ...BASE_ARGS, taskId })
-      await new Promise((r) => setTimeout(r, 2100)) // 等真实超时到期
-      const result = (await pending) as { catalog?: unknown }
-      expect(agentOptions).toEqual({ provider: 'p1', model: 'm1' })
-      expect(result).not.toHaveProperty('catalog')
-  }, 10000)
-
-  it('listProviders hangs → catalog timeout likewise keeps every candidate, dispatch not stalled', async () => {
-      const { records, roles } = await makeDeps()
-      await roles.save({
-        name: '执行者',
-        description: '职责',
-        models: [{ provider: 'p1', model: 'm1' }],
-      })
-      const taskId = await makeTask(records)
-      let agentOptions: AgentOptions | undefined
-      const tool = buildDispatchTool({
-        records,
-        roles,
-        random: () => 0,
-        catalogLlm: () => ({
-          listProviders(): Promise<Array<{ id: string }>> {
-            return new Promise<never>(() => {}) // 名单查询挂起
-          },
-          async listModels() {
-            return [{ id: 'm1' }]
-          },
-        }),
-        subagents: {
-          async startActivation(input) {
-            agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
-            return { childId: 'child-phang' }
-          },
-        },
-      })
-      const pending = run(tool, { ...BASE_ARGS, taskId })
-      await new Promise((r) => setTimeout(r, 2100)) // 等真实超时到期
-      const result = (await pending) as { catalog?: unknown }
-      expect(agentOptions).toEqual({ provider: 'p1', model: 'm1' })
-      expect(result).not.toHaveProperty('catalog')
-  }, 10000)
-
-  it('one candidate missing, the other unreadable → not rejected: missing skipped, unreadable kept, dispatch proceeds', async () => {
-    const { records, roles } = await makeDeps()
-    await roles.save({
-      name: '执行者',
-      description: '职责',
-      // p1/m1 不在目录里（missing）；p2 的 listModels 抛错（unreadable）→ 判不了 → 保留。不能据此拒绝。
-      models: [{ provider: 'p1', model: 'm1' }, { provider: 'p2', model: 'm2' }],
-    })
-    const taskId = await makeTask(records)
-    const runs = new Map<string, { sequence: Array<{ provider: string; model: string }> }>()
-    let agentOptions: AgentOptions | undefined
-    const tool = buildDispatchTool({
-      records,
-      roles,
-      childModelRuns: runs as never,
-      random: () => 0,
-      catalogLlm: () => ({
-        async listProviders() {
-          return [{ id: 'p1' }, { id: 'p2' }]
-        },
-        async listModels(provider: string) {
-          if (provider === 'p2') throw new Error('models down')
-          // p1 名单在、清单非空但不含 m1 → p1/m1 = missing（非空才归因 missing）
-          return [{ id: 'other' }]
-        },
-      }),
-      subagents: {
-        async startActivation(input) {
-          agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
-          return { childId: 'child-mixed' }
-        },
-      },
-    })
-    const result = (await run(tool, { ...BASE_ARGS, taskId })) as { model?: { provider: string; model: string }; catalog?: { skipped: Array<{ provider: string; model: string; reason: string }> } }
-    // 判不了的 p2/m2 被保留、missing 的 p1/m1 被跳过 → 用剩下的 p2/m2 派，不拒绝。
-    expect(agentOptions).toEqual({ provider: 'p2', model: 'm2' })
-    expect(result.model).toEqual({ provider: 'p2', model: 'm2' })
-    expect(runs.get('child-mixed')?.sequence).toEqual([{ provider: 'p2', model: 'm2' }])
-    expect(result.catalog?.skipped).toEqual([{ provider: 'p1', model: 'm1', reason: 'missing' }])
-  })
-})
 
 describe('dispatch quota filter — 派发前额度预判（W2）', () => {
   /**
@@ -1302,7 +961,7 @@ describe('dispatch quota filter — 派发前额度预判（W2）', () => {
     await roles.save({
       name: '执行者',
       description: '职责',
-      models: [{ provider: 'p1', model: 'm1' }, { provider: 'p2', model: 'm2' }],
+      models: [{ provider: 'g1', model: 'm1' }, { provider: 'g1', model: 'm2' }],
     })
     const taskId = await makeTask(records)
     const runs = new Map<string, { sequence: Array<{ provider: string; model: string }> }>()
@@ -1312,7 +971,8 @@ describe('dispatch quota filter — 派发前额度预判（W2）', () => {
       roles,
       random: () => 0,
       childModelRuns: runs as never,
-      modelQuotas: quotaService({ 'p1/m1': { insufficient: 'ratio', observed: 0.02 } }),
+      modelCatalog: dispatchableCatalog(),
+      modelQuotas: quotaService({ 'g1/m1': { insufficient: 'ratio', observed: 0.02 } }),
       subagents: {
         async startActivation(input) {
           agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
@@ -1321,11 +981,12 @@ describe('dispatch quota filter — 派发前额度预判（W2）', () => {
       },
     })
     const result = (await run(tool, { ...BASE_ARGS, taskId })) as { model?: { provider: string; model: string }; quota?: { skipped: Array<{ provider: string; model: string; reason: string; observed: number }>; note?: string } }
-    expect(agentOptions).toEqual({ provider: 'p2', model: 'm2' })
-    expect(result.model).toEqual({ provider: 'p2', model: 'm2' })
-    // 回退链只剩 p2/m2：额度不足的 p1/m1 既不是起点也不进回退链。
-    expect(runs.get('child-quota')?.sequence).toEqual([{ provider: 'p2', model: 'm2' }])
-    expect(result.quota?.skipped).toEqual([{ provider: 'p1', model: 'm1', reason: 'ratio', observed: 0.02 }])
+    // 洗牌后 [m2,m3,m4,m5,m1]；额度过滤 m1 → [m2,m3,m4,m5]；再洗牌 → [m3,m4,m5,m2]，起点 m3。
+    expect(agentOptions).toEqual({ provider: 'g1', model: 'm3', reasoningEffort: 'medium' })
+    expect(result.model).toEqual({ provider: 'g1', model: 'm3' })
+    // 回退链只剩 g1/m2、g1/m3、g1/m4、g1/m5（洗牌后顺序）：额度不足的 g1/m1 既不是起点也不进回退链。
+    expect(runs.get('child-quota')?.sequence).toHaveLength(4)
+    expect(result.quota?.skipped).toEqual([{ provider: 'g1', model: 'm1', reason: 'ratio', observed: 0.02 }])
     expect(result.quota?.note).toContain('跳过')
   })
 
@@ -1334,13 +995,14 @@ describe('dispatch quota filter — 派发前额度预判（W2）', () => {
     await roles.save({
       name: '执行者',
       description: '职责',
-      models: [{ provider: 'p1', model: 'm1' }, { provider: 'p2', model: 'm2' }],
+      models: [{ provider: 'g1', model: 'm1' }, { provider: 'g1', model: 'm2' }],
     })
     const taskId = await makeTask(records)
     const tool = buildDispatchTool({
       records,
       roles,
       random: () => 0,
+      modelCatalog: dispatchableCatalog(),
       modelQuotas: quotaService({}),
       subagents: {
         async startActivation() {
@@ -1349,7 +1011,8 @@ describe('dispatch quota filter — 派发前额度预判（W2）', () => {
       },
     })
     const result = (await run(tool, { ...BASE_ARGS, taskId })) as { model?: { provider: string; model: string }; quota?: unknown }
-    expect(result.model).toEqual({ provider: 'p1', model: 'm1' })
+    // random=0 → 5 元素洗牌后 [m2,m3,m4,m5,m1]，起点 m2。
+    expect(result.model).toEqual({ provider: 'g1', model: 'm2' })
     expect(result).not.toHaveProperty('quota')
   })
 
@@ -1358,17 +1021,21 @@ describe('dispatch quota filter — 派发前额度预判（W2）', () => {
     await roles.save({
       name: '执行者',
       description: '职责',
-      models: [{ provider: 'p1', model: 'm1' }, { provider: 'p2', model: 'm2' }],
+      models: [{ provider: 'g1', model: 'm1' }, { provider: 'g1', model: 'm2' }],
     })
     const taskId = await makeTask(records)
     let agentOptions: AgentOptions | undefined
     const tool = buildDispatchTool({
       records,
       roles,
+      modelCatalog: dispatchableCatalog(),
       random: () => 0,
       modelQuotas: quotaService({
-        'p1/m1': { insufficient: 'balance', observed: 30 },
-        'p2/m2': { insufficient: 'uses', observed: 2 },
+        'g1/m1': { insufficient: 'balance', observed: 30 },
+        'g1/m2': { insufficient: 'uses', observed: 2 },
+        'g1/m3': { insufficient: 'ratio', observed: 0.01 },
+        'g1/m4': { insufficient: 'balance', observed: 50 },
+        'g1/m5': { insufficient: 'uses', observed: 1 },
       }),
       subagents: {
         async startActivation(input) {
@@ -1378,108 +1045,12 @@ describe('dispatch quota filter — 派发前额度预判（W2）', () => {
       },
     })
     const result = (await run(tool, { ...BASE_ARGS, taskId })) as { model?: { provider: string; model: string }; quota?: { allSkipped?: boolean; skipped?: unknown[]; note?: string } }
-    expect(agentOptions).toEqual({ provider: 'p1', model: 'm1' })
-    expect(result.model).toEqual({ provider: 'p1', model: 'm1' })
+    // 全部 5 个候选额度不足 → 忽略额度预判、照常派（不堵死任务）。起点 = 洗牌后第一项 m2。
+    expect(agentOptions).toEqual({ provider: 'g1', model: 'm2', reasoningEffort: 'medium' })
+    expect(result.model).toEqual({ provider: 'g1', model: 'm2' })
     expect(result.quota?.allSkipped).toBe(true)
-    expect(result.quota?.skipped).toHaveLength(2)
-    expect(result.quota?.note).toContain('回退')
-  })
-
-  it('重档角色重模型全部额度不足 → 走降级池，quota.degraded + 分工记录正文首行降级说明', async () => {
-    const { records, roles } = await makeDeps()
-    await roles.save({
-      name: '评审员',
-      description: '职责',
-      models: [{ provider: 'acp:acp-zcode', model: 'GLM-5.3' }],
-    })
-    const taskId = await makeTask(records)
-    let agentOptions: AgentOptions | undefined
-    const tool = buildDispatchTool({
-      records,
-      roles,
-      random: () => 0,
-      modelQuotas: quotaService({ 'acp:acp-zcode/GLM-5.3': { insufficient: 'ratio', observed: 0 } }),
-      subagents: {
-        async startActivation(input) {
-          agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
-          return { childId: 'child-degraded' }
-        },
-      },
-    })
-    const result = (await run(tool, { ...BASE_ARGS, role: '评审员', taskId })) as { model?: { provider: string; model: string }; quota?: { degraded?: { reason: string; from: string }; note?: string } }
-    // 降级池第一项（熔断/目录/额度三道都过：默认 unknown → 保留）。
-    expect(agentOptions).toEqual({ provider: 'acp:opencode-global', model: 'step-5' })
-    expect(result.quota?.degraded).toEqual({ reason: 'all-heavy-unavailable', from: 'heavy' })
-    expect(result.quota?.note).toContain('降级')
-    // 分工记录正文首行写明降级（记录是用户真正读的地方）。
-    const assignments = await records.list('root-1', { kind: 'assignment' })
-    const row = assignments[0]
-    expect(row).toBeDefined()
-    const saved = await records.read('root-1', row!.taskId, row!.id)
-    expect(saved.record.body.startsWith(DEGRADED_DISPATCH_MARKER)).toBe(true)
-  })
-
-  it('重档角色目录全灭 → 走降级池而不是拒绝；池过目录过滤后正常派', async () => {
-    const { records, roles } = await makeDeps()
-    await roles.save({
-      name: '架构设计工程师',
-      description: '职责',
-      models: [{ provider: 'acp:acp-zcode', model: 'GLM-5.3' }],
-    })
-    const taskId = await makeTask(records)
-    let agentOptions: AgentOptions | undefined
-    const tool = buildDispatchTool({
-      records,
-      roles,
-      random: () => 0,
-      catalogLlm: () => catalog({
-        providers: ['acp:acp-zcode', 'acp:opencode-global', 'iquest', 'acp:acp-qwen-office', 'acp:acp-trae-cn', 'acp:acp-workbuddy'],
-        models: () => ['step-5', 'IQuest-Q1', 'qwen4-max', 'mimo-v2.6-pro', 'hy4std'],
-      }),      modelQuotas: quotaService({}),
-      subagents: {
-        async startActivation(input) {
-          agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
-          return { childId: 'child-heavy-hidden' }
-        },
-      },
-    })
-    const result = (await run(tool, { ...BASE_ARGS, role: '架构设计工程师', taskId })) as { model?: { provider: string; model: string }; quota?: { degraded?: { reason: string; from: string } } }
-    // 主候选（GLM-5.3）不在目录 → 全灭；降级池第一项 step-5 在目录里（额度 unknown → 保留）。
-    expect(agentOptions).toEqual({ provider: 'acp:opencode-global', model: 'step-5' })
-    expect(result.quota?.degraded).toEqual({ reason: 'all-heavy-unavailable', from: 'heavy' })
-  })
-
-  it('轻档角色目录全灭 → 拒绝派发；全因提供方无模型时文案写「可能已被隐藏」', async () => {
-    const { records, roles } = await makeDeps()
-    await roles.save({
-      name: '执行者',
-      description: '职责',
-      models: [{ provider: 'p1', model: 'm1' }],
-    })
-    const taskId = await makeTask(records)
-    const tool = buildDispatchTool({
-      records,
-      roles,
-      random: () => 0,
-      catalogLlm: () => catalog({ providers: ['p1'], models: () => [] }),
-      subagents: {
-        async startActivation() {
-          return { childId: 'child-light-reject' }
-        },
-      },
-    })
-    let error: unknown
-    try {
-      await run(tool, { ...BASE_ARGS, taskId })
-    } catch (e) {
-      error = e
-    }
-    expect(error).toMatchObject({ code: 'INVALID_INPUT' })
-    const message = (error as Error).message
-    expect(message).toContain('p1/m1')
-    expect(message).toContain('可能已被隐藏')
-    const assignments = await records.list('root-1', { kind: 'assignment' })
-    expect(assignments).toHaveLength(0)
+    expect(result.quota?.skipped).toHaveLength(5)
+    expect(result.quota?.note).toContain('照常派')
   })
 
   it('熔断与额度互不影响：熔断中的候选只被熔断剔，额度不足的候选只被额度剔', async () => {
@@ -1487,18 +1058,19 @@ describe('dispatch quota filter — 派发前额度预判（W2）', () => {
     await roles.save({
       name: '执行者',
       description: '职责',
-      models: [{ provider: 'p1', model: 'm1' }, { provider: 'p2', model: 'm2' }, { provider: 'p3', model: 'm3' }],
+      models: [{ provider: 'g1', model: 'm1' }, { provider: 'g1', model: 'm2' }, { provider: 'g1', model: 'm3' }],
     })
     const taskId = await makeTask(records)
     const breakers: BreakerTable = new Map()
-    tripBreaker(breakers, 'p1', 'm1', { code: 'QUOTA' })
+    tripBreaker(breakers, 'g1', 'm1', { code: 'QUOTA' })
     let agentOptions: AgentOptions | undefined
     const tool = buildDispatchTool({
       records,
+      modelCatalog: dispatchableCatalog([['g1', 'm1'], ['g1', 'm2'], ['g1', 'm3']]),
       roles,
       random: () => 0,
       breakers,
-      modelQuotas: quotaService({ 'p2/m2': { insufficient: 'balance', observed: 10 } }),
+      modelQuotas: quotaService({ 'g1/m2': { insufficient: 'balance', observed: 10 } }),
       subagents: {
         async startActivation(input) {
           agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
@@ -1511,91 +1083,10 @@ describe('dispatch quota filter — 派发前额度预判（W2）', () => {
       breaker?: { skipped: Array<{ provider: string; model: string }> }
       quota?: { skipped: Array<{ provider: string; model: string; reason: string; observed: number }> }
     }
-    // 起点 = p3/m3；p1/m1 只进 breaker.skipped，p2/m2 只进 quota.skipped。
-    expect(agentOptions).toEqual({ provider: 'p3', model: 'm3' })
-    expect(result.breaker?.skipped).toEqual([{ provider: 'p1', model: 'm1' }])
-    expect(result.quota?.skipped).toEqual([{ provider: 'p2', model: 'm2', reason: 'balance', observed: 10 }])
-  })
-})
-
-describe('dispatch degrade pool — 降级池两条保底分支（评审修复）', () => {
-  /** 最小额度服务（dispatch 只用 judge；缺表项 = unknown）。 */
-  function quotaService(table: Record<string, 'sufficient' | 'unknown' | { insufficient: 'ratio' | 'balance' | 'uses'; observed: number }>): QuotaService {
-    return {
-      judge: async (provider: string, model: string) => table[`${provider}/${model}`] ?? 'unknown',
-    } as unknown as QuotaService
-  }
-
-  it('池目录全灭 → 拒绝派发，文案点名降级池（不建子会话、不落分工记录）', async () => {
-    const { records, roles } = await makeDeps()
-    await roles.save({
-      name: '架构设计工程师',
-      description: '职责',
-      models: [{ provider: 'acp:acp-zcode', model: 'GLM-5.3' }],
-    })
-    const taskId = await makeTask(records)
-    let started = false
-    const tool = buildDispatchTool({
-      records,
-      roles,
-      random: () => 0,
-      catalogLlm: () => catalog({
-        providers: ['acp:acp-zcode', 'acp:opencode-global', 'iquest', 'acp:acp-qwen-office', 'acp:acp-trae-cn', 'acp:acp-workbuddy'],
-        models: () => [],
-      }),
-      subagents: {
-        async startActivation() {
-          started = true
-          return { childId: 'child-pool-reject' }
-        },
-      },
-    })
-    let error: unknown
-    try {
-      await run(tool, { ...BASE_ARGS, role: '架构设计工程师', taskId })
-    } catch (e) {
-      error = e
-    }
-    expect(error).toMatchObject({ code: 'INVALID_INPUT' })
-    expect((error as Error).message).toContain('降级池')
-    expect(started).toBe(false)
-    expect(await records.list('root-1', { kind: 'assignment' })).toHaveLength(0)
-  })
-
-  it('池全被额度过滤 → 回退为不过滤、照常按轮转派降级池第一项（不堵死任务）', async () => {
-    const { records, roles } = await makeDeps()
-    await roles.save({
-      name: '评审员',
-      description: '职责',
-      models: [{ provider: 'acp:acp-zcode', model: 'GLM-5.3' }],
-    })
-    const taskId = await makeTask(records)
-    const insufficient = { insufficient: 'balance' as const, observed: 1 }
-    let agentOptions: AgentOptions | undefined
-    const tool = buildDispatchTool({
-      records,
-      roles,
-      random: () => 0,
-      modelQuotas: quotaService({
-        'acp:acp-zcode/GLM-5.3': insufficient,
-        'acp:opencode-global/step-5': insufficient,
-        'iquest/IQuest-Q1': insufficient,
-        'acp:acp-qwen-office/qwen4-max': insufficient,
-        'acp:acp-trae-cn/mimo-v2.6-pro': insufficient,
-        'acp:acp-workbuddy/hy4std': insufficient,
-      }),
-      subagents: {
-        async startActivation(input) {
-          agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
-          return { childId: 'child-pool-allskipped' }
-        },
-      },
-    })
-    const result = (await run(tool, { ...BASE_ARGS, role: '评审员', taskId })) as { model?: { provider: string; model: string }; quota?: { degraded?: { reason: string; from: string }; note?: string } }
-    // 池也全没额度 → 不拒绝、照常派降级池第一项（轻模型回退与轻档同一口径）。
-    expect(agentOptions).toEqual({ provider: 'acp:opencode-global', model: 'step-5' })
-    expect(result.model).toEqual({ provider: 'acp:opencode-global', model: 'step-5' })
-    expect(result.quota?.degraded).toEqual({ reason: 'all-heavy-unavailable', from: 'heavy' })
-    expect(result.quota?.note).toContain('降级')
+    // 起点 = g1/m3（洗牌后）；g1/m1 只进 breaker.skipped，g1/m2 只进 quota.skipped。
+    // dispatchableCatalog 带 resolveEffortsFor(['medium']) → 强度 medium。
+    expect(agentOptions).toEqual({ provider: 'g1', model: 'm3', reasoningEffort: 'medium' })
+    expect(result.breaker?.skipped).toEqual([{ provider: 'g1', model: 'm1' }])
+    expect(result.quota?.skipped).toEqual([{ provider: 'g1', model: 'm2', reason: 'balance', observed: 10 }])
   })
 })

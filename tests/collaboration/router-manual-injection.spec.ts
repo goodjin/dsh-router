@@ -61,6 +61,11 @@ async function dispatchChild(input: {
     records: input.records,
     roles: input.roles,
     roleDuties: input.roleDuties,
+    modelCatalog: () => ({
+      async modelCatalog() {
+        return { groups: [{ id: 'p1', models: [{ id: 'm1' }] }], routableProviders: ['p1'], failures: [] }
+      },
+    }),
     subagents: { async startActivation() { return { childId: input.childId } } },
   })
   const saved = await input.records.create('root-1', { kind: 'task', title: '任务', body: '目标' })

@@ -14,7 +14,6 @@ import { buildCollaborationTools, type ToolDefinition } from './collaboration/to
 import type { ChildModelRun } from './collaboration/model-switch.ts'
 import type { BreakerTable } from './collaboration/circuit-breaker.ts'
 import type { ModelCatalogLookup } from './collaboration/reasoning-effort.ts'
-import type { ModelListedLlm } from './collaboration/model-catalog.ts'
 import type { QuotaService } from './collaboration/quota.ts'
 
 /** 本入口的插件名（诊断显示用；装载行的 name 是带子路径说明符）。 */
@@ -51,11 +50,10 @@ interface ToolsContext {
      * 取用器形式——调用时取值，llm 晚注入也能取到；缺席/读不到就不传强度。
      */
     getLlm?: ModelCatalogLookup
-    /**
-     * 宿主模型目录清单查询面（可选）：派发时把「不在目录里」的候选剔掉；
-     * 缺席/读不到就照常派（判不了就不判）。
-     */
-    catalogLlm?: () => ModelListedLlm | undefined
+    /** 宿主模型目录（可选）：派发按级别选模型的候选全集；读不到就拒绝派发并说明。 */
+    modelCatalog?: () => import('./collaboration/model-catalog.ts').ModelCatalogReaderFace | undefined
+    /** 模型能力级别标签存储（可选）：显式标签 + 预填；缺席按「无显式标签、无预填」处理。 */
+    modelLevels?: { read(): Promise<import('./collaboration/model-levels.ts').ModelLevelsRead> }
     /** 额度快照服务（共享单实例，可选）：派发时把「额度不足」的候选剔掉；缺席就不做额度过滤。 */
     modelQuotas?: QuotaService
   }
@@ -78,7 +76,8 @@ export function apply(ctx: ToolsContext): () => void {
     roleDuties: ctx.routerCollaboration.roleDuties,
     modelBreakers: ctx.routerCollaboration.modelBreakers,
     llm: ctx.routerCollaboration.getLlm,
-    catalogLlm: ctx.routerCollaboration.catalogLlm,
+    modelCatalog: ctx.routerCollaboration.modelCatalog,
+    modelLevels: ctx.routerCollaboration.modelLevels,
     modelQuotas: ctx.routerCollaboration.modelQuotas,
     // 派发起点随机源：混入实例级单调计数 + 时间戳 + Math.random，让连续多次派发落到
     // 不同起点（默认 Math.random 只是兜底；测试注入自己的 random 钉死起点）。

@@ -80,6 +80,8 @@ export interface RoleTemplate {
   name: string
   description: string
   models?: RoleModelCandidate[]
+  /** 候选围栏有坏行（缺结束标记/坏 JSON/坏条目）时的一句说明；正常时缺省（解析容错）。 */
+  modelsIssue?: string
 }
 
 /** 工作记录存储：模型主导读写，文件是唯一事实源，无全局索引/Markdown 副本。 */
@@ -116,6 +118,23 @@ export interface RoleStore {
    * 直接删旧文件。迁移前把整个 roles 目录备份到 collaboration/roles.bak-<时间戳>/（只备一次）。
    */
   migrateToIds(): Promise<RoleMigrationReport>
+  /**
+   * 坏角色文件清单（角色围栏坏、读失败、PathGuard 判定）：逐文件容错后跳过的文件，
+   * 每项带 file（文件名）、path（绝对路径）、code、message。坏文件不自动改写、不自动删除。
+   */
+  problems(): Promise<RoleProblem[]>
+}
+
+/** 一个坏角色文件的问题（readAll 逐文件容错跳过时记录）。 */
+export interface RoleProblem {
+  /** 文件名（= 角色 ID 主干；read(坏文件 id) 按它命中）。 */
+  file: string
+  /** 绝对路径。 */
+  path: string
+  /** 错误码（INVALID_INPUT = 角色围栏坏；IO_ERROR = 读失败等）。 */
+  code: string
+  /** 错误消息。 */
+  message: string
 }
 
 /** 一次性 ID 迁移的结果（供启动日志与报告引用）。 */

@@ -24,6 +24,7 @@ import {
   type CollaborationFs,
   type RoleMigrationReport,
   type RoleModelCandidate,
+  type RoleProblem,
   type RoleStore,
   type RoleStoreDeps,
   type RoleTemplate,
@@ -124,16 +125,23 @@ interface RoleFile {
   name: string
   description: string
   models?: RoleModelCandidate[]
+  modelsIssue?: string
   /** 旧格式文件（无角色围栏）：还没迁成 ID 命名。 */
   legacy: boolean
 }
 
-/** 对外模板：models 为空数组时不出现（与存储口径一致）。 */
+
+
+/** 对外模板：models 为空数组时不出现（与存储口径一致）；modelsIssue 有才出现。 */
 function toTemplate(file: RoleFile): RoleTemplate {
   if (file.models !== undefined && file.models.length > 0) {
-    return { id: file.id, name: file.name, description: file.description, models: file.models }
+    const template: RoleTemplate = { id: file.id, name: file.name, description: file.description, models: file.models }
+    if (file.modelsIssue !== undefined) template.modelsIssue = file.modelsIssue
+    return template
   }
-  return { id: file.id, name: file.name, description: file.description }
+  const template: RoleTemplate = { id: file.id, name: file.name, description: file.description }
+  if (file.modelsIssue !== undefined) template.modelsIssue = file.modelsIssue
+  return template
 }
 
 /** 创建 RoleStore。dataDir 为插件数据根，内部拼一次 collaboration 命名空间。 */
@@ -154,7 +162,7 @@ export function createRoleStore(dataDir: string, deps: RoleStoreDeps = {}): Role
     return run
   }
 
-  /** 读一个角色文件（按文件名主干）。 */
+  /** 读一个角色文件（按文件名主干）。坏角色围栏不在这里抛：调用方 readAll 逐文件容错。 */
   const readRoleFile = async (base: string): Promise<RoleFile> => {
     const path = rolePath(base)
     await guard.assertDirChain(path)
@@ -170,15 +178,21 @@ export function createRoleStore(dataDir: string, deps: RoleStoreDeps = {}): Role
     if (parsed.id !== undefined && parsed.name !== undefined) {
       const file: RoleFile = { id: parsed.id, name: parsed.name, description: parsed.description, legacy: false }
       if (parsed.models !== undefined) file.models = parsed.models
+      if (parsed.modelsIssue !== undefined) file.modelsIssue = parsed.modelsIssue
       return file
     }
     // 旧格式文件：文件名就是角色名（ID 暂用文件名主干，迁移后转成稳定 ID）。
     const legacy: RoleFile = { id: base, name: base, description: parsed.description, legacy: true }
     if (parsed.models !== undefined) legacy.models = parsed.models
+    if (parsed.modelsIssue !== undefined) legacy.modelsIssue = parsed.modelsIssue
     return legacy
   }
 
-  /** 读出全部角色文件（不做名字映射，不排序）。 */
+  /**
+   * 读出全部角色文件（不做名字映射，不排序）。**逐文件容错**（照搬 migrateToIds 的做法）：
+   * 一个角色文件的角色围栏坏了不拖垮整库——跳过该文件并记一条 problem（进程内按路径告警一次）。
+   * 只有角色目录本身读不到（readdir 失败）才整体抛错。
+   */
   const readAll = async (): Promise<RoleFile[]> => {
     let names: string[]
     try {
@@ -194,9 +208,30 @@ export function createRoleStore(dataDir: string, deps: RoleStoreDeps = {}): Role
       if (!filename.endsWith(ROLE_EXT)) continue // 旧 json 等非 md 文件不进清单
       const base = filename.slice(0, -ROLE_EXT.length)
       if (base === '') continue
-      files.push(await readRoleFile(base))
+      const path = join(rolesDir, filename)
+      try {
+        files.push(await readRoleFile(base))
+      } catch (error) {
+        // ENOENT（readdir 与 read 之间文件被删）→ 静默跳过；其它错误（角色围栏坏、读失败、
+        // PathGuard 判定）→ 跳过该文件 + 进程内按路径告警一次，其余角色照常可读可派发。
+        if (isEnoent(error)) continue
+        const message = error instanceof Error ? error.message : String(error)
+        const code = error instanceof CollaborationError ? error.code : 'IO_ERROR'
+        rememberProblem({ file: filename, path, code, message })
+        if (!warnedProblems.has(path)) {
+          warnedProblems.add(path)
+          console.warn(`[dsh-router] 角色文件损坏，已跳过（其余角色照常可用）: ${path}（${message}）`)
+        }
+      }
     }
     return files
+  }
+
+  /** 坏文件清单（进程内累积，按路径去重）：problems() 与 save 的新建 id 避让用。 */
+  const problems: RoleProblem[] = []
+  const warnedProblems = new Set<string>()
+  const rememberProblem = (problem: RoleProblem): void => {
+    if (!problems.some((row) => row.path === problem.path)) problems.push(problem)
   }
 
   /** 取一个未被占用的 ID（冲突时加 -2、-3 后缀）。 */
@@ -239,6 +274,12 @@ export function createRoleStore(dataDir: string, deps: RoleStoreDeps = {}): Role
       return roles
     },
 
+    /** 坏角色文件清单（文件名、绝对路径、原因）：角色页顶部警示与派发拒绝用。 */
+    async problems(): Promise<RoleProblem[]> {
+      await readAll() // 逐文件容错顺带把 problems 填好
+      return [...problems]
+    },
+
     async read(key: string): Promise<RoleTemplate> {
       if (typeof key !== 'string' || key.trim() === '') {
         throw new CollaborationError('INVALID_INPUT', '角色名或 id 不能为空')
@@ -249,6 +290,12 @@ export function createRoleStore(dataDir: string, deps: RoleStoreDeps = {}): Role
       if (byName !== undefined) return toTemplate(byName)
       const byId = files.find((file) => file.id === wanted)
       if (byId !== undefined) return toTemplate(byId)
+      // 坏文件按文件名主干 == key 命中：报「文件损坏、无法读取」并带路径与原因，让派发方拿到
+      // 明确原因而不是笼统的「不存在」（readAll 逐文件容错后坏文件不进 files）。
+      const problem = problems.find((row) => row.file === wanted)
+      if (problem !== undefined) {
+        throw new CollaborationError('NOT_FOUND', `角色文件损坏，无法读取：${problem.path}（${problem.message}）；请修复或删除该文件`)
+      }
       throw new CollaborationError('NOT_FOUND', `角色模板不存在: ${wanted}`)
     },
 
@@ -262,9 +309,22 @@ export function createRoleStore(dataDir: string, deps: RoleStoreDeps = {}): Role
       const wantedId = input.id === undefined ? undefined : validateRoleId(input.id)
       return enqueue(async () => {
         const files = await readAll()
+        // 新建角色的「已占用 id」把坏文件的文件名主干也算进去（防新建拿到与坏文件相同的
+        // id、原子写时覆盖用户还想手工修复的坏文件）。坏文件不自动改写、不自动删除。
+        const takenIds = new Set(files.map((file) => file.id))
+        for (const problem of problems) {
+          if (!takenIds.has(problem.file)) takenIds.add(problem.file)
+        }
         if (wantedId !== undefined) {
           const target = files.find((file) => file.id === wantedId)
-          if (target === undefined) throw new CollaborationError('NOT_FOUND', `角色不存在: ${wantedId}`)
+          if (target === undefined) {
+            // 按 id 命中坏文件：明确拒绝（不覆盖用户可能想手工修复的文件）。
+            const problem = problems.find((row) => row.file === wantedId)
+            if (problem !== undefined) {
+              throw new CollaborationError('NOT_FOUND', `角色文件损坏，无法读取：${problem.path}（${problem.message}）；请修复或删除该文件`)
+            }
+            throw new CollaborationError('NOT_FOUND', `角色不存在: ${wantedId}`)
+          }
           const clash = files.find((file) => file.id !== wantedId && file.name === name)
           if (clash !== undefined) throw new CollaborationError('INVALID_INPUT', `角色名称已被占用: ${name}`)
           // models 缺省 = 保留该角色盘上已有候选。
@@ -273,12 +333,13 @@ export function createRoleStore(dataDir: string, deps: RoleStoreDeps = {}): Role
           await atomicWrite(fs, rolePath(target.id), content)
           const saved: RoleFile = { id: target.id, name, description: input.description, legacy: false }
           if (models !== undefined) saved.models = models
+          if (target.modelsIssue !== undefined) saved.modelsIssue = target.modelsIssue
           return toTemplate(saved)
         }
         // 新建：名称必须没被别人占用（不静默产生两个同名角色）。
         const clash = files.find((file) => file.name === name)
         if (clash !== undefined) throw new CollaborationError('INVALID_INPUT', `角色名称已存在: ${name}`)
-        const id = uniqueId(new Set(files.map((file) => file.id)), deriveRoleId(name))
+        const id = uniqueId(takenIds, deriveRoleId(name))
         const models = explicit ?? []
         const content = serializeRoleFile({ id, name, description: input.description, models })
         await atomicWrite(fs, rolePath(id), content)
