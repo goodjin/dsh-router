@@ -1,6 +1,6 @@
-import { homedir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 import Schema from "@deepseek-ai/schemastery";
+import { homedir } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { lstatSync, readFileSync } from "node:fs";
@@ -3530,7 +3530,8 @@ function createModelSwitch(deps) {
 //#region src/collaboration/model-levels.ts
 /** 文件形状版本号。形状变了才升。 */
 const FILE_VERSION = 1;
-join("collaboration", "model-levels.json");
+/** 文件相对 dataDir 的子路径。 */
+const FILE_RELATIVE = join("collaboration", "model-levels.json");
 let tmpSeq = 0;
 /** 生产用 node:fs/promises 适配器（与 roles.ts 同款）。 */
 function nodeFs() {
@@ -3742,7 +3743,8 @@ function flatten(levels) {
 /** 创建模型级别存储。dataDir 缺省 $DSH_HOME/router（调用方传入解析后的 dataDir）。 */
 function createModelLevelsStore(dataDir, deps = {}) {
 	const base = dataDir;
-	const path = join(base, "levels.json");
+	const path = join(base, FILE_RELATIVE);
+	const legacyPaths = [join(base, "levels.json"), join(base, "model-levels", "levels.json")];
 	const fs = deps.fs ?? nodeFs();
 	const guard = new PathGuard(fs, base);
 	/** 进程内写队列：完整写操作从调用入口排队，按提交顺序而非 IO 完成时刻排序。 */
@@ -3757,6 +3759,30 @@ function createModelLevelsStore(dataDir, deps = {}) {
 	let warnedIo = false;
 	return {
 		path,
+		async migrate() {
+			try {
+				try {
+					await guard.assertRegularFile(path, "模型能力级别文件");
+					return;
+				} catch (error) {
+					if (!(error instanceof CollaborationError)) return;
+					if (error.code !== "NOT_FOUND" && error.code !== "INVALID_INPUT") return;
+				}
+				for (const legacy of legacyPaths) {
+					let text;
+					try {
+						text = await fs.readFile(legacy);
+					} catch {
+						continue;
+					}
+					try {
+						await guard.assertDirChain(path);
+						await atomicWrite(fs, path, text);
+					} catch {}
+					return;
+				}
+			} catch {}
+		},
 		async read() {
 			try {
 				await guard.assertDirChain(path);
@@ -4527,7 +4553,13 @@ function apply(ctx, rawConfig) {
 		modelQuotas,
 		getLlm: () => llmFace,
 		modelCatalog: makeModelCatalogAccessor(() => scFace),
-		modelLevels: createModelLevelsStore(join(homedir(), ".dsh", "model-levels"))
+		modelLevels: (() => {
+			const store = createModelLevelsStore(runtime.dataDir);
+			store.migrate().catch((error) => {
+				console.warn("[dsh-router] model-levels 迁移失败（不挡装载）:", error instanceof Error ? error.message : String(error));
+			});
+			return store;
+		})()
 	};
 	const released = (!!ctx.root?.provide ? ctx.root.provide.bind(ctx.root) : ctx.provide.bind(ctx))("routerCollaboration", face);
 	const disposeService = typeof released === "function" ? released : () => {};

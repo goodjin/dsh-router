@@ -16,7 +16,8 @@ var CollaborationError = class extends Error {
 
 //#endregion
 //#region src/collaboration/model-levels.ts
-join("collaboration", "model-levels.json");
+/** 文件相对 dataDir 的子路径。 */
+const FILE_RELATIVE = join("collaboration", "model-levels.json");
 /**
 * 内置预填：只列高、低（中靠默认）。匹配口径：provider 精确、model 去空白后大小写不敏感。
 *
@@ -447,26 +448,25 @@ function registerCollaborationRoutes(ctx, deps) {
 			const installed = /* @__PURE__ */ new Set();
 			let catalogUnavailable = true;
 			const catalogGroups = [];
-			if (sc !== void 0 && typeof sc.modelCatalog === "function") {
-				try {
-					const catalog = await sc.modelCatalog();
-					if (catalog !== null && typeof catalog === "object" && Array.isArray(catalog.groups)) {
-						catalogUnavailable = false;
-						for (const group of catalog.groups) if (group !== null && typeof group === "object" && typeof group.id === "string") {
-							installed.add(group.id);
-							catalogGroups.push(group);
-						}
+			if (sc !== void 0 && typeof sc.modelCatalog === "function") try {
+				const catalog = await sc.modelCatalog();
+				if (catalog !== null && typeof catalog === "object" && Array.isArray(catalog.groups)) {
+					catalogUnavailable = false;
+					for (const group of catalog.groups) if (group !== null && typeof group === "object" && typeof group.id === "string") {
+						installed.add(group.id);
+						catalogGroups.push(group);
 					}
-				} catch {
-					catalogUnavailable = true;
 				}
-				if (typeof sc.listProviders === "function") try {
-					const providers = await sc.listProviders();
-					if (Array.isArray(providers)) {
-						for (const provider$1 of providers) if (provider$1 !== null && typeof provider$1 === "object" && typeof provider$1.id === "string") installed.add(provider$1.id);
-					}
-				} catch {}
+			} catch {
+				catalogUnavailable = true;
 			}
+			const llm = deps.llm?.();
+			if (llm !== void 0 && typeof llm.listProviders === "function") try {
+				const providers = await llm.listProviders();
+				if (Array.isArray(providers)) {
+					for (const provider$1 of providers) if (provider$1 !== null && typeof provider$1 === "object" && typeof provider$1.id === "string") installed.add(provider$1.id);
+				}
+			} catch {}
 			const pairKey = (provider$1, model$1) => `${provider$1}\0${model$1}`;
 			const catalogKeys = /* @__PURE__ */ new Set();
 			const merged = /* @__PURE__ */ new Map();
@@ -576,23 +576,31 @@ function apply(ctx) {
 		scWarned = true;
 		console.warn("[dsh-router] workbench: sessionController.modelCatalog 不可用，models 路由将返回 unavailable:true");
 	};
+	let llmFace;
 	const fibers = [];
 	const track = (fiber) => {
 		if (typeof fiber === "object" && fiber !== null) fibers.push(fiber);
 	};
 	const injectFn = ctx.inject;
 	if (typeof injectFn !== "function") warnScUnavailable();
-	else track(injectFn(["sessionController"], (child) => {
-		const sc = child.sessionController;
-		if (sc !== void 0 && typeof sc.modelCatalog === "function") scFace = sc;
-		else warnScUnavailable();
-	}));
+	else {
+		track(injectFn(["sessionController"], (child) => {
+			const sc = child.sessionController;
+			if (sc !== void 0 && typeof sc.modelCatalog === "function") scFace = sc;
+			else warnScUnavailable();
+		}));
+		track(injectFn(["llm"], (child) => {
+			const llm = child.llm;
+			if (llm !== void 0 && typeof llm.listProviders === "function" && typeof llm.listModels === "function") llmFace = llm;
+		}));
+	}
 	try {
 		registerCollaborationRoutes(ctx, {
 			records: ctx.routerCollaboration.records,
 			roles: ctx.routerCollaboration.roles,
 			routerPrompt: ctx.routerCollaboration.routerPrompt,
 			sessionController: () => scFace,
+			llm: () => llmFace,
 			modelLevels: ctx.routerCollaboration.modelLevels,
 			roleProblems: ctx.routerCollaboration.roleProblems
 		});
