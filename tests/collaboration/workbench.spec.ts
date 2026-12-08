@@ -4,7 +4,7 @@
  * 断言：
  *  - (a) workbench 模块 name/inject/Config 形状：name='router-workbench'，
  *    inject=['webServer','connection','routerCollaboration']（必需，缺失可见），Config 空对象；
- *  - (b) apply 后假 webServer 上恰好注册五条路由，路径与方法集合正确（用 405 allow 头验证）；
+ *  - (b) apply 后假 webServer 上恰好注册七条路由，路径与方法集合正确（用 405 allow 头验证）；
  *  - (c) 路由用的是注入的 routerCollaboration 同一 store（与工具行同实例：注入 store 存进去、
  *    路由读出来，证明不是新建副本）；
  *  - (d) sessionController 缺席时 models 路由返回 unavailable:true（降级不致命）；
@@ -22,12 +22,15 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { apply as workbenchApply, name as workbenchName, inject as workbenchInject, Config as workbenchConfig } from '../../src/workbench.ts'
 import { apply as entryApply } from '../../src/entry.ts'
+import { createModelLevelsStore } from '../../src/collaboration/model-levels.ts'
 import {
   COLLABORATION_RECORDS_PATH,
   COLLABORATION_RECORD_PATH,
   COLLABORATION_ROLES_PATH,
   COLLABORATION_MODELS_PATH,
   COLLABORATION_PROMPT_PATH,
+  COLLABORATION_MODEL_LEVELS_PATH,
+  COLLABORATION_ROLE_PROBLEMS_PATH,
 } from '../../src/collaboration/routes.ts'
 import { createCollaborationRuntime } from '../../src/collaboration/runtime.ts'
 
@@ -85,11 +88,17 @@ function fakeRequest(method: string, url = '/') {
 function workbenchCtx(runtime: ReturnType<typeof createCollaborationRuntime>, opts?: { invokeSessionController?: boolean }) {
   const { webServer, routes } = fakeWebServer()
   const injected: string[][] = []
+  // runtime 是轻量运行时（records/roles/dataDir），补上面板与坏文件告警两face。
+  const routerCollaboration = {
+    ...runtime,
+    modelLevels: createModelLevelsStore(runtime.dataDir),
+    roleProblems: async () => [],
+  }
   const ctx = {
     effect(factory: () => unknown) { return factory() },
     webServer,
     connection: fakeConnection(),
-    routerCollaboration: runtime,
+    routerCollaboration,
     inject(deps: string[], body: (child: unknown) => unknown) {
       injected.push([...deps])
       if (opts?.invokeSessionController) {
@@ -101,7 +110,7 @@ function workbenchCtx(runtime: ReturnType<typeof createCollaborationRuntime>, op
   return { ctx, routes, injected }
 }
 
-const ALL_PATHS = [COLLABORATION_RECORDS_PATH, COLLABORATION_RECORD_PATH, COLLABORATION_ROLES_PATH, COLLABORATION_MODELS_PATH, COLLABORATION_PROMPT_PATH]
+const ALL_PATHS = [COLLABORATION_RECORDS_PATH, COLLABORATION_RECORD_PATH, COLLABORATION_ROLES_PATH, COLLABORATION_MODELS_PATH, COLLABORATION_PROMPT_PATH, COLLABORATION_MODEL_LEVELS_PATH, COLLABORATION_ROLE_PROBLEMS_PATH]
 
 describe('workbench 独立行 — name/inject/Config 形状', () => {
   it('name 是 router-workbench；inject 是三个必需依赖；Config 空对象', () => {
@@ -112,15 +121,15 @@ describe('workbench 独立行 — name/inject/Config 形状', () => {
   })
 })
 
-describe('workbench apply — 假 webServer 上注册五条路由（路径与方法集合）', () => {
-  it('恰好注册五条路由，路径正确，方法集合正确（405 allow 头）', async () => {
+describe('workbench apply — 假 webServer 上注册七条路由（路径与方法集合）', () => {
+  it('恰好注册七条路由，路径正确，方法集合正确（405 allow 头）', async () => {
     const runtime = createCollaborationRuntime({ dataDir: '/tmp/router-workbench-routes' })
     const { ctx, routes } = workbenchCtx(runtime)
     const dispose = workbenchApply(ctx as never)
     expect(typeof dispose).toBe('function')
 
     expect(routes.map((r) => r.path).sort()).toEqual([...ALL_PATHS].sort())
-    expect(routes).toHaveLength(5)
+    expect(routes).toHaveLength(7)
 
     // 每条路由的 allow 集合（用 OPTIONS 触发 405 + allow 头，验证方法集合）。
     const allowByPath = new Map<string, string>()
@@ -173,7 +182,7 @@ describe('workbench apply — sessionController 缺席时 models 路由降级', 
 })
 
 describe('workbench 真实 cordis 挂载（entry + workbench + 假 webServer/connection）', () => {
-  it('entry 提供 routerCollaboration，workbench 经 inject 挂上五条路由', async () => {
+  it('entry 提供 routerCollaboration，workbench 经 inject 挂上七条路由', async () => {
     const ctx = new Context()
     const registered: Array<{ path: string }> = []
     ctx.provide('webServer', {
@@ -213,8 +222,8 @@ describe('workbench apply — sessionController 捕获不到打一次性警告�
       workbenchApply(ctx as never)
       expect(warnSpy).toHaveBeenCalledTimes(1)
       expect(String(warnSpy.mock.calls[0]?.[0])).toContain('unavailable')
-      // sessionController 缺席不挡挂载：五条路由照常注册。
-      expect(routes).toHaveLength(5)
+      // sessionController 缺席不挡挂载：七条路由照常注册。
+      expect(routes).toHaveLength(7)
     } finally {
       warnSpy.mockRestore()
     }
@@ -239,7 +248,7 @@ describe('workbench apply — sessionController 捕获不到打一次性警告�
       workbenchApply(ctx as never)
       expect(warnSpy).toHaveBeenCalledTimes(1)
       expect(String(warnSpy.mock.calls[0]?.[0])).toContain('unavailable')
-      expect(routes).toHaveLength(5)
+      expect(routes).toHaveLength(7)
     } finally {
       warnSpy.mockRestore()
     }

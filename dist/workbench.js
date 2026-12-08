@@ -1,4 +1,6 @@
 import Schema from "@deepseek-ai/schemastery";
+import "node:fs/promises";
+import { join } from "node:path";
 
 //#region src/collaboration/types.ts
 /** 协作域统一错误。 */
@@ -13,13 +15,160 @@ var CollaborationError = class extends Error {
 };
 
 //#endregion
+//#region src/collaboration/model-levels.ts
+join("collaboration", "model-levels.json");
+/**
+* 内置预填：只列高、低（中靠默认）。匹配口径：provider 精确、model 去空白后大小写不敏感。
+*
+* 每对的核实依据（2026-12-08 静态核实，对照各插件仓 cordis.patch.yml 的挂载行 models 白名单、
+* 目录源码兜底表，以及盘上的角色模板候选围栏；证据随对注明）：
+* - acp-zcode/glm-5.4：dsh-zcode/cordis.patch.yml 挂载行 models 只声明 GLM-5.3/GLM-5.3-Flash/
+*   GLM-5.2；glm-5.4 来自网关动态目录（models.ts 头注释实测到 glm-4.5 … glm-5.4）。
+*   —— 动态，实机核对。
+* - acp-acp-qwen-office/glm-5.4、glm-5.3：dsh-qwen-office/cordis.patch.yml 挂载行 models 白名单
+*   含 glm-5.4（第 46 行）、glm-5.3；FALLBACK_MODELS 两份都在。静态核实为真。
+*   注：step-5-preview 已从上游消失、不再列（qwen-office models.ts 头注释与 FALLBACK_MODELS
+*   均无），原预填表里的 step-5 对是幽灵对、已删。
+* - acp:acp-workbuddy/kimi-k3.1-pro：dsh-workbuddy/cordis.patch.yml 挂载行 models 白名单含
+*   kimi-k3.1-pro。静态核实为真。
+* - acp:acp-trae-cn/minimax-m4、acp:acp-trae-cn/glm-5.3：dsh-trae-cn/cordis.patch.yml 挂载行
+*   models: []（空占位，真实清单 entry 挂载时读 state.vscdb 覆盖，用 src/trae-cn/models.ts 的
+*   FALLBACK_MODELS 兜底）；FALLBACK_MODELS 含 minimax-m4、glm-5.3。静态核实为真。
+* - acp:acp-qoder-global/gmodel、acp:acp-qoder-global/kmodel_latest：qoder/cordis.patch.yml 挂载行 models
+*   白名单含 gmodel（GLM-5.3 x0.8，第 46 行）、kmodel_latest（Kimi-K3.1-Pro x1，第 67 行）。
+*   静态核实为真。别名换绑风险：上游把「最新/推荐」编成别名（gmodel→GLM-5.3、
+*   kmodel_latest→Kimi-K3.1-Pro；model-tiers.ts 头注释已记过），上游换绑会让预填静默
+*   错档——界面始终显示预填值、用户可覆盖，列为已知风险而非再加机制。
+* - acp:acp-qodercn/gmodel、acp:acp-qodercn/kmodel_latest：qodercn/cordis.patch.yml 挂载行
+*   models 白名单含 gmodel、kmodel_latest（第 103 行）。静态核实为真；别名换绑风险同 qoder。
+* - acp:acp-codex-global/gpt-6-astra：dsh-codex/cordis.patch.yml 挂载行 models 含 gpt-6-astra。
+*   静态核实为真。
+* - acp:grok-global/grok-4.7：dsh-grok/cordis.patch.yml 挂载行 models 第一条即 grok-4.7。
+*   静态核实为真。
+* - acp:opencode-global/step-5、gemini-4-argon、hy4：dsh-opencode/cordis.patch.yml 只声明
+*   presetId、无静态 models 白名单（官方全量清单动态拉取）。仓内快照文档
+*   （docs/opencode-go-models.snapshot.json）含 step-5-preview、gemini-4-argon、hy4 ——
+*   —— 动态，实机核对。
+* - iquest/IQuest-Q1：桌面 profile 直连模型（~/.dsh/profiles/desktop/cordis.patch.yml 与
+*   superpowers 预设用 iquest/IQuest-Q1，大小写并存）；宿主 apikey 型 provider，不在任何
+*   插件挂载行里。静态核实为真（以桌面 profile 为源）。
+* - acp:acp-qwen-office/qwen4-max：qwen-office/cordis.patch.yml 挂载行 models 含 qwen4-max。
+*   静态核实为真。
+* - acp:acp-trae-cn/mimo-v2.6-pro：trae-cn FALLBACK_MODELS 含 mimo-v2.6-pro。静态核实为真。
+* - acp:acp-workbuddy/mimo-v2.6-pro、acp:acp-workbuddy/hy4std：workbuddy/cordis.patch.yml 挂载行
+*   models 白名单含 mimo-v2.6-pro、hy4std（第 36 行；WorkBuddy 的 Hy4 即 hy4std，用户原话
+*   「hy=hy4」）。hy4free 不在昨天的池里 → 默认中。静态核实为真。
+* - acp:acp-qodercn/jmodel、qmodel_latest：qodercn/cordis.patch.yml 挂载行 models 含 jmodel
+*   （Step-5-Preview）、qmodel_latest（Qwen4-Max）。静态核实为真。
+*/
+const PRESET_MODEL_LEVELS = {
+	high: [
+		["acp:acp-zcode", "GLM-5.3"],
+		["acp:acp-zcode", "glm-5.4"],
+		["acp:acp-qwen-office", "glm-5.3"],
+		["acp:acp-qwen-office", "glm-5.4"],
+		["acp:acp-workbuddy", "glm-5.3"],
+		["acp:acp-workbuddy", "kimi-k3.1-pro"],
+		["acp:acp-trae-cn", "glm-5.3"],
+		["acp:acp-trae-cn", "minimax-m4"],
+		["acp:acp-qoder-global", "gmodel"],
+		["acp:acp-qoder-global", "kmodel_latest"],
+		["acp:acp-qodercn", "gmodel"],
+		["acp:acp-qodercn", "kmodel_latest"],
+		["acp:acp-codex-global", "gpt-6-astra"],
+		["acp:grok-global", "grok-4.7"]
+	],
+	low: [
+		["acp:opencode-global", "step-5"],
+		["acp:opencode-global", "gemini-4-argon"],
+		["acp:opencode-global", "hy4"],
+		["iquest", "IQuest-Q1"],
+		["acp:acp-qwen-office", "qwen4-max"],
+		["acp:acp-trae-cn", "mimo-v2.6-pro"],
+		["acp:acp-trae-cn", "step-5-preview"],
+		["acp:acp-trae-cn", "qwen4-max"],
+		["acp:acp-workbuddy", "mimo-v2.6-pro"],
+		["acp:acp-workbuddy", "hy4std"],
+		["acp:acp-qodercn", "jmodel"],
+		["acp:acp-qodercn", "qmodel_latest"]
+	]
+};
+/** 预填索引（进程内常量，启动时建一次）：provider → 小写 model → 级别。 */
+const PRESET_INDEX = (() => {
+	const byProvider = /* @__PURE__ */ new Map();
+	for (const [level, pairs] of Object.entries(PRESET_MODEL_LEVELS)) for (const [provider, model] of pairs) {
+		let byModel = byProvider.get(provider);
+		if (byModel === void 0) {
+			byModel = /* @__PURE__ */ new Map();
+			byProvider.set(provider, byModel);
+		}
+		byModel.set(model.trim().toLowerCase(), level);
+	}
+	return byProvider;
+})();
+/** 预填级别查询（派发与面板用）：某 (provider, model) 的预填级别；provider 精确、model 大小写不敏感。 */
+function presetLevel(provider, model) {
+	const byModel = PRESET_INDEX.get(provider);
+	if (byModel === void 0) return void 0;
+	return byModel.get(model.trim().toLowerCase());
+}
+/**
+* 某级别的预填对，且只返回 provider 在给定名单内的（派发与面板用：没装的提供方不算数）。
+* @param level 级别
+* @param providers 宿主认识的 provider 名单；省略 = 不限制
+*/
+function presetPairs(level, providers) {
+	const pairs = PRESET_MODEL_LEVELS[level];
+	if (providers === void 0) return pairs;
+	const allowed = new Set(providers);
+	return pairs.filter(([provider]) => allowed.has(provider));
+}
+/** 生效级别纯函数：显式标签 > 预填 > 默认 medium。 */
+function effectiveLevelOf(provider, model, explicit) {
+	if (explicit !== null && explicit !== void 0) return {
+		provider,
+		model,
+		level: explicit,
+		source: "explicit"
+	};
+	const preset = presetLevel(provider, model);
+	if (preset !== void 0) return {
+		provider,
+		model,
+		level: preset,
+		source: "preset"
+	};
+	return {
+		provider,
+		model,
+		level: "medium",
+		source: "default"
+	};
+}
+
+//#endregion
 //#region src/collaboration/routes.ts
+/** 给生效条目补显示名（缺省回落 id；GET 应答统一形状）。 */
+function withNames(entry, providerName, modelName) {
+	return {
+		provider: entry.provider,
+		model: entry.model,
+		level: entry.level,
+		source: entry.source,
+		providerName: providerName === "" ? entry.provider : providerName,
+		modelName: modelName === "" ? entry.model : modelName
+	};
+}
 /** 三条路由前缀（与客户端 api 一侧逐字对齐）。 */
 const COLLABORATION_RECORDS_PATH = "/router/collaboration/records";
 const COLLABORATION_RECORD_PATH = "/router/collaboration/record";
 const COLLABORATION_ROLES_PATH = "/router/collaboration/roles";
 const COLLABORATION_MODELS_PATH = "/router/collaboration/models";
 const COLLABORATION_PROMPT_PATH = "/router/collaboration/prompt";
+/** 模型能力级别（GET 一次读全部 / PUT 单条改；§3.5）。 */
+const COLLABORATION_MODEL_LEVELS_PATH = "/router/collaboration/model-levels";
+/** 坏角色文件清单（只读；不改 GET /roles 响应）。 */
+const COLLABORATION_ROLE_PROBLEMS_PATH = "/router/collaboration/role-problems";
 /** POST 体上限：1MiB（1024×1024）简单 UI 传输限（非源存储约束）；按累计字节计，非 string 长度。 */
 const BODY_LIMIT = 1024 * 1024;
 /**
@@ -274,6 +423,114 @@ function registerCollaborationRoutes(ctx, deps) {
 			};
 		}
 	});
+	/**
+	* 模型能力级别面板与 12 个消费仓行下拉共用的读模型（§3.5）：
+	*   entries = 可路由目录（sessionController）∪ 显式标签 ∪ 已安装 provider 的预填对；
+	*   catalogUnavailable：目录读不到（同 models 路由口径，不挡配置）；
+	*   problem：标签文件损坏（corrupt/io），按空表 + 提示；损坏时预填仍给（面板可改）。
+	* 预填对只在其 provider 出现在宿主名单（groups ∪ listProviders）里才算（没装的不显示）。
+	*/
+	handle(COLLABORATION_MODEL_LEVELS_PATH, ["GET", "PUT"], async (request) => {
+		if (request.method === "GET") {
+			const store$1 = deps.modelLevels;
+			if (store$1 === void 0) return {
+				status: 200,
+				body: JSON.stringify({
+					path: void 0,
+					catalogUnavailable: true,
+					entries: [],
+					problem: "model-levels store unavailable"
+				})
+			};
+			const read = await store$1.read();
+			const sc = deps.sessionController?.();
+			const installed = /* @__PURE__ */ new Set();
+			let catalogUnavailable = true;
+			const catalogGroups = [];
+			if (sc !== void 0 && typeof sc.modelCatalog === "function") try {
+				const catalog = await sc.modelCatalog();
+				if (catalog !== null && typeof catalog === "object" && Array.isArray(catalog.groups)) {
+					catalogUnavailable = false;
+					for (const group of catalog.groups) if (group !== null && typeof group === "object" && typeof group.id === "string") {
+						installed.add(group.id);
+						catalogGroups.push(group);
+					}
+				}
+			} catch {
+				catalogUnavailable = true;
+			}
+			const routable = [];
+			for (const group of catalogGroups) {
+				const providerName = typeof group.name === "string" && group.name !== "" ? group.name : group.id;
+				if (!Array.isArray(group.models)) continue;
+				for (const model$1 of group.models) {
+					if (model$1 === null || typeof model$1 !== "object" || typeof model$1.id !== "string" || typeof model$1.name !== "string") continue;
+					routable.push(withNames(effectiveLevelOf(group.id, model$1.id, void 0), providerName, model$1.name));
+				}
+			}
+			const explicit = read.entries.map((e) => withNames(e, e.provider, e.model));
+			const preset = [];
+			const seen = new Set(routable.map((e) => `${e.provider}\0${e.model}`));
+			for (const [provider$1, model$1] of [...presetPairs("high", [...installed]), ...presetPairs("low", [...installed])]) {
+				if (seen.has(`${provider$1}\0${model$1}`)) continue;
+				seen.add(`${provider$1}\0${model$1}`);
+				preset.push(withNames(effectiveLevelOf(provider$1, model$1, void 0), provider$1, model$1));
+			}
+			const entries = [
+				...routable,
+				...explicit,
+				...preset
+			];
+			const body$1 = {
+				path: read.path,
+				catalogUnavailable,
+				entries,
+				...read.problem === void 0 && read.problemIo === void 0 ? {} : { problem: read.problem ?? read.problemIo }
+			};
+			return {
+				status: 200,
+				body: JSON.stringify(body$1)
+			};
+		}
+		const store = deps.modelLevels;
+		if (store === void 0) throw new CollaborationError("INVALID_INPUT", "模型能力级别存储不可用");
+		const raw = await readBody(request);
+		let parsed;
+		try {
+			parsed = JSON.parse(raw);
+		} catch (error) {
+			throw new CollaborationError("INVALID_INPUT", `请求体不是合法 JSON：${error instanceof Error ? error.message : String(error)}`);
+		}
+		if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new CollaborationError("INVALID_INPUT", "请求体须为 JSON 对象");
+		const body = parsed;
+		const provider = typeof body.provider === "string" ? body.provider.trim() : "";
+		const model = typeof body.model === "string" ? body.model.trim() : "";
+		if (provider === "" || model === "") throw new CollaborationError("INVALID_INPUT", "provider 与 model 必填");
+		if (body.level !== null && body.level !== "high" && body.level !== "medium" && body.level !== "low") throw new CollaborationError("INVALID_INPUT", "level 须为 high / medium / low 或 null");
+		const level = body.level;
+		const result = await store.set({
+			provider,
+			model,
+			level
+		});
+		return {
+			status: 200,
+			body: JSON.stringify({ entry: {
+				provider: result.entry.provider,
+				model: result.entry.model,
+				level: result.entry.level,
+				source: result.entry.source
+			} })
+		};
+	});
+	/** 坏角色文件清单（只读；不改 GET /roles 的既有响应形状）。 */
+	handle(COLLABORATION_ROLE_PROBLEMS_PATH, ["GET"], async () => {
+		const problems = deps.roleProblems === void 0 ? [] : await deps.roleProblems();
+		return {
+			status: 200,
+			body: JSON.stringify({ problems })
+		};
+	});
 }
 
 //#endregion
@@ -317,9 +574,11 @@ function apply(ctx) {
 			records: ctx.routerCollaboration.records,
 			roles: ctx.routerCollaboration.roles,
 			routerPrompt: ctx.routerCollaboration.routerPrompt,
-			sessionController: () => scFace
+			sessionController: () => scFace,
+			modelLevels: ctx.routerCollaboration.modelLevels,
+			roleProblems: ctx.routerCollaboration.roleProblems
 		});
-		console.log("[dsh-router] workbench routes registered: /router/collaboration/records, /router/collaboration/record, /router/collaboration/roles, /router/collaboration/models, /router/collaboration/prompt");
+		console.log("[dsh-router] workbench routes registered: /router/collaboration/records, /router/collaboration/record, /router/collaboration/roles, /router/collaboration/models, /router/collaboration/prompt, /router/collaboration/model-levels, /router/collaboration/role-problems");
 	} catch (error) {
 		console.warn("[dsh-router] workbench routes registration failed:", error instanceof Error ? error.message : String(error));
 	}
