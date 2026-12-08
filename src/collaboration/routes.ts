@@ -410,7 +410,8 @@ export function registerCollaborationRoutes(
    *   problem：标签文件损坏（corrupt/io），按空表 + 提示；损坏时预填仍给（面板可改）。
    * 预填对只在其 provider 出现在宿主名单（groups ∪ listProviders）里才算（没装的不显示）。
    */
-  handle(COLLABORATION_MODEL_LEVELS_PATH, ['GET', 'PUT'], async (request) => {
+  /** 能力级别的读写逻辑：Router 自己的路由与插件侧的统一路径共用同一份实现。 */
+  const modelLevelsLogic = async (request: IncomingMessage) => {
     if (request.method === 'GET') {
       const store = deps.modelLevels
       if (store === undefined) {
@@ -534,7 +535,13 @@ export function registerCollaborationRoutes(
     const level = body.level as ModelLevel | null
     const result = await store.set({ provider, model, level })
     return { status: 200, body: JSON.stringify({ entry: { provider: result.entry.provider, model: result.entry.model, level: result.entry.level, source: result.entry.source } }) }
-  })
+  }
+
+  // 主路径：Router 工作台自己用。
+  handle(COLLABORATION_MODEL_LEVELS_PATH, ['GET', 'PUT'], modelLevelsLogic)
+  // 插件侧统一路径：各模型行插件的共享卡片（dsh-model-settings-ui）按这个相对路径读写；
+  // 同一个宿主的 webServer 上直接提供别名，免得每个插件各写一份代理路由。
+  handle('/model-levels/levels', ['GET', 'PUT'], modelLevelsLogic)
 
   /** 坏角色文件清单（只读；不改 GET /roles 的既有响应形状）。 */
   handle(COLLABORATION_ROLE_PROBLEMS_PATH, ['GET'], async () => {
