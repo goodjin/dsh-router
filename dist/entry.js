@@ -1,6 +1,6 @@
-import Schema from "@deepseek-ai/schemastery";
 import { homedir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
+import Schema from "@deepseek-ai/schemastery";
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { lstatSync, readFileSync } from "node:fs";
@@ -3741,8 +3741,8 @@ function flatten(levels) {
 }
 /** 创建模型级别存储。dataDir 缺省 $DSH_HOME/router（调用方传入解析后的 dataDir）。 */
 function createModelLevelsStore(dataDir, deps = {}) {
-	const base = join(dataDir, "collaboration");
-	const path = join(base, "model-levels.json");
+	const base = dataDir;
+	const path = join(base, "levels.json");
 	const fs = deps.fs ?? nodeFs();
 	const guard = new PathGuard(fs, base);
 	/** 进程内写队列：完整写操作从调用入口排队，按提交顺序而非 IO 完成时刻排序。 */
@@ -4527,7 +4527,7 @@ function apply(ctx, rawConfig) {
 		modelQuotas,
 		getLlm: () => llmFace,
 		modelCatalog: makeModelCatalogAccessor(() => scFace),
-		modelLevels: createModelLevelsStore(runtime.dataDir)
+		modelLevels: createModelLevelsStore(join(homedir(), ".dsh", "model-levels"))
 	};
 	const released = (!!ctx.root?.provide ? ctx.root.provide.bind(ctx.root) : ctx.provide.bind(ctx))("routerCollaboration", face);
 	const disposeService = typeof released === "function" ? released : () => {};
