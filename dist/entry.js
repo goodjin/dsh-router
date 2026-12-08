@@ -1710,6 +1710,7 @@ function createRoleStore(dataDir, deps = {}) {
 	* 只有角色目录本身读不到（readdir 失败）才整体抛错。
 	*/
 	const readAll = async () => {
+		problems = [];
 		let names;
 		try {
 			await guard.assertDirectory(rolesDir);
@@ -1731,7 +1732,7 @@ function createRoleStore(dataDir, deps = {}) {
 				if (isEnoent$2(error)) continue;
 				const message = error instanceof Error ? error.message : String(error);
 				rememberProblem({
-					file: filename,
+					file: base$1,
 					path,
 					code: error instanceof CollaborationError ? error.code : "IO_ERROR",
 					message
@@ -1744,8 +1745,11 @@ function createRoleStore(dataDir, deps = {}) {
 		}
 		return files;
 	};
-	/** 坏文件清单（进程内累积，按路径去重）：problems() 与 save 的新建 id 避让用。 */
-	const problems = [];
+	/**
+	* 坏文件清单（进程内按路径去重）：problems() 与 save 的新建 id 避让用。
+	* 每次 readAll 扫描后重建——只含当前仍坏的文件，修好后自然消失。
+	*/
+	let problems = [];
 	const warnedProblems = /* @__PURE__ */ new Set();
 	const rememberProblem = (problem) => {
 		if (!problems.some((row) => row.path === problem.path)) problems.push(problem);
@@ -3548,7 +3552,7 @@ function isEnoent(error) {
 function isRecord$2(value) {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
-/** 校验一个 (provider, model) 对：去两端空白后非空、无空字节、无路径分隔符。 */
+/** 校验一个 (provider, model) 对：去两端空白后非空、无空字节、无反斜杠、无超过 200 字符。允许正斜杠（OpenRouter 路由 id 如 openai/gpt-6.2-astra）。 */
 function validatePair(rawProvider, rawModel) {
 	if (typeof rawProvider !== "string" || typeof rawModel !== "string") return void 0;
 	const provider = rawProvider.trim();
@@ -3556,7 +3560,7 @@ function validatePair(rawProvider, rawModel) {
 	if (provider === "" || model === "") return void 0;
 	if (provider.length > 200 || model.length > 200) return void 0;
 	if (provider.includes("\0") || model.includes("\0")) return void 0;
-	if (provider.includes("/") || provider.includes("\\") || model.includes("/") || model.includes("\\")) return void 0;
+	if (provider.includes("\\") || model.includes("\\")) return void 0;
 	return {
 		provider,
 		model
@@ -3672,12 +3676,12 @@ function parseFile(text) {
 	if (parsed["version"] !== FILE_VERSION) throw new CollaborationError("CORRUPT_RECORD", `标签文件版本不是 ${FILE_VERSION}`);
 	const levels = parsed["levels"];
 	if (!isRecord$2(levels)) throw new CollaborationError("CORRUPT_RECORD", "标签文件的 levels 不是对象");
-	const normalized = {};
+	const normalized = Object.create(null);
 	for (const [rawProvider, models] of Object.entries(levels)) {
 		const pair = validatePair(rawProvider, rawProvider);
 		if (pair === void 0) throw new CollaborationError("CORRUPT_RECORD", `标签文件提供方名非法: ${rawProvider}`);
 		if (!isRecord$2(models)) throw new CollaborationError("CORRUPT_RECORD", `标签文件 ${rawProvider} 下的模型表不是对象`);
-		const table = {};
+		const table = Object.create(null);
 		for (const [rawModel, level] of Object.entries(models)) {
 			const entry = validatePair(pair.provider, rawModel);
 			if (entry === void 0) throw new CollaborationError("CORRUPT_RECORD", `标签文件模型名非法: ${rawProvider}/${rawModel}`);
@@ -3693,11 +3697,11 @@ function parseFile(text) {
 }
 /** 序列化：按 provider、model 排序，同一份内容永远同一份字节。 */
 function serializeFile(file) {
-	const levels = {};
+	const levels = Object.create(null);
 	for (const provider of Object.keys(file.levels).sort()) {
 		const table = file.levels[provider];
 		if (table === void 0) continue;
-		const sorted = {};
+		const sorted = Object.create(null);
 		for (const model of Object.keys(table).sort()) {
 			const level = table[model];
 			if (level !== void 0) sorted[model] = level;
@@ -3755,6 +3759,7 @@ function createModelLevelsStore(dataDir, deps = {}) {
 		path,
 		async read() {
 			try {
+				await guard.assertDirChain(path);
 				await guard.assertRegularFile(path, "模型能力级别文件");
 				const text = await fs.readFile(path);
 				try {
@@ -3843,11 +3848,11 @@ function createModelLevelsStore(dataDir, deps = {}) {
 				const current = await this.read();
 				if (current.problem === "corrupt") throw new CollaborationError("CORRUPT_RECORD", `模型能力级别文件已损坏，拒绝写入以免覆盖: ${path}（删除该文件即可恢复）`);
 				if (current.problemIo === "io") throw new CollaborationError("IO_ERROR", `模型能力级别文件不可读，拒绝写入: ${path}${current.ioReason === void 0 ? "" : `（${current.ioReason}）`}`);
-				const levels = {};
+				const levels = Object.create(null);
 				for (const entry of current.entries) {
 					let table = levels[entry.provider];
 					if (table === void 0) {
-						table = {};
+						table = Object.create(null);
 						levels[entry.provider] = table;
 					}
 					table[entry.model] = entry.level;
@@ -3861,7 +3866,7 @@ function createModelLevelsStore(dataDir, deps = {}) {
 				} else {
 					let table = levels[pair.provider];
 					if (table === void 0) {
-						table = {};
+						table = Object.create(null);
 						levels[pair.provider] = table;
 					}
 					table[pair.model] = input.level;
@@ -3870,6 +3875,7 @@ function createModelLevelsStore(dataDir, deps = {}) {
 					version: FILE_VERSION,
 					levels
 				};
+				await guard.assertDirChain(path);
 				await atomicWrite(fs, path, serializeFile(file));
 				return {
 					entry: effectiveLevelOf(pair.provider, pair.model, input.level),
@@ -3903,7 +3909,7 @@ function effectiveLevelOf(provider, model, explicit) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/constants.js
+//#region ../../../dsh-model-quota/lib/constants.js
 /**
 * 额度快照契约的常量。
 *
@@ -3935,7 +3941,7 @@ const DEFAULT_QUOTA_REFRESH_MS = 5 * 6e4;
 const QUOTA_SLUG_PATTERN = /^[a-z0-9-]{1,40}$/;
 
 //#endregion
-//#region ../dsh-model-quota/lib/paths.js
+//#region ../../../dsh-model-quota/lib/paths.js
 /** 判断 slug 是否合法（文件名白名单，防路径穿越）。 */
 function isValidQuotaSlug(slug) {
 	return typeof slug === "string" && QUOTA_SLUG_PATTERN.test(slug);
@@ -3956,7 +3962,7 @@ function quotaDirectory(options = {}) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/scrub.js
+//#region ../../../dsh-model-quota/lib/scrub.js
 /**
 * 脱敏工具：契约不允许出现绝对路径。
 *
@@ -4011,7 +4017,7 @@ function describeError(error) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/normalize.js
+//#region ../../../dsh-model-quota/lib/normalize.js
 const STATES = new Set(QUOTA_STATES);
 const WINDOW_KINDS = new Set(QUOTA_WINDOW_KINDS);
 /** stateDetail 的长度上限（契约要求 ≤200 字符）。 */
@@ -4168,7 +4174,7 @@ function normalizeSnapshot(raw) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/read.js
+//#region ../../../dsh-model-quota/lib/read.js
 /**
 * 读 `model-quota/` 目录下全部 `*.json` 快照。
 *
@@ -4475,10 +4481,20 @@ const name = "@goodjin2/dsh-router";
 const inject = [];
 /** 根配置：只有 dataDir，全部可缺省（缺省 DSH_HOME/router，运行时解析一次）。 */
 const Config = Schema.object({ dataDir: Schema.string().default("") });
-/** 派发用的宿主模型目录取用器（sessionController.modelCatalog 的可选包装）。 */
-const toModelCatalogFace = (sc) => {
-	if (sc === void 0) return void 0;
-	return () => ({ modelCatalog: () => sc.modelCatalog() });
+/**
+* 稳定的「取用器工厂」：face 始终暴露一个**按调用时**读取 scFace 的函数，而不是构造时
+* 把当时的 scFace（通常 undefined）冻进闭包。这样 sessionController 晚于 face 构造注入
+* （重启后模型行逐个注册的常态）也能取到目录。取用器在调用时读 live scFace：
+* - 已注入 → 返回真实目录面；
+* - 未注入 / 已被卸载置空 → 返回 undefined（派发据此拒绝，不留旧引用）。
+* 服务卸载时把 scFace 置 undefined，旧取用器随即返回 undefined，不再残留旧服务引用。
+*/
+const makeModelCatalogAccessor = (getSc) => {
+	return () => {
+		const sc = getSc();
+		if (sc === void 0 || typeof sc.modelCatalog !== "function") return void 0;
+		return { modelCatalog: () => sc.modelCatalog() };
+	};
 };
 /**
 * 装载入口：组装根服务并 provide，接线模型切换与会话事件。标准 Cordis 生命周期——
@@ -4510,7 +4526,7 @@ function apply(ctx, rawConfig) {
 		modelBreakers,
 		modelQuotas,
 		getLlm: () => llmFace,
-		modelCatalog: toModelCatalogFace(scFace),
+		modelCatalog: makeModelCatalogAccessor(() => scFace),
 		modelLevels: createModelLevelsStore(runtime.dataDir)
 	};
 	const released = (!!ctx.root?.provide ? ctx.root.provide.bind(ctx.root) : ctx.provide.bind(ctx))("routerCollaboration", face);
@@ -4559,6 +4575,10 @@ function apply(ctx, rawConfig) {
 	track(ctx.inject?.(["sessionController"], (child) => {
 		const sc = child.sessionController;
 		if (sc !== void 0 && typeof sc.modelCatalog === "function") scFace = sc;
+		const injected = sc;
+		child.effect?.(() => () => {
+			if (scFace === injected) scFace = void 0;
+		});
 	}));
 	track(ctx.inject?.(["llm"], (child) => {
 		const llm = child.llm;
@@ -4599,6 +4619,8 @@ function apply(ctx, rawConfig) {
 		if (disposed) return;
 		disposed = true;
 		watcher.abort();
+		scFace = void 0;
+		llmFace = void 0;
 		for (const off of offs) try {
 			off();
 		} catch (error) {

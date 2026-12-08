@@ -156,19 +156,23 @@ function parseModelCatalog(value) {
 		failures: Array.isArray(record.failures) ? record.failures.filter((f) => typeof f === "object" && f !== null && !Array.isArray(f)) : []
 	};
 }
+/** provider 是否在可路由名单里（groups 非空的提供方）。 */
+function routable(providers, provider) {
+	return providerListed(providers, provider);
+}
+/**
+* 判定核心（唯一口径）：拿预取到的 providers / models 判 present / missing / unlisted。
+* 调用方只有拿到 providers 与某 provider 的 models 后才调（派发按级别筛成员时用），
+* 判定口径与 judgeListed 一致：provider 不在名单 = unlisted；名单在而模型不在 = missing。
+*/
+function judgeRoutable(providers, models, provider, model) {
+	if (!routable(providers, provider)) return "unlisted";
+	if (models === void 0) return "unlisted";
+	return models.some((item) => item?.id === model) ? "present" : "missing";
+}
 /** provider 是否在目录名单里（判定的第一步；带缓存的取数方也用它决定要不要继续查该 provider 的清单）。 */
 function providerListed(providers, provider) {
 	return providers !== void 0 && providers.some((item) => item?.id === provider);
-}
-/**
-* 判定核心（唯一口径）：拿**预取到的** providers / models 判 present / missing / unreadable。
-* modelListed 取完数据走它；dispatch.ts 的 filterByCatalog 带缓存逐候选调它——两处共用同一份
-* 判定，不各写一份。undefined = 那份数据没取到（抛错 / 非数组 / 挂起超时）→ 判不了 → unreadable。
-*/
-function judgeListed(providers, models, provider, model) {
-	if (!providerListed(providers, provider)) return "unreadable";
-	if (models === void 0) return "unreadable";
-	return models.some((item) => item?.id === model) ? "present" : "missing";
 }
 
 //#endregion
@@ -574,12 +578,21 @@ function buildDispatchTool(deps) {
 											properties: {
 												provider: { type: "string" },
 												model: { type: "string" },
+												cause: {
+													type: "string",
+													enum: [
+														"quota",
+														"missing",
+														"provider-empty"
+													]
+												},
 												reason: { type: "string" },
 												observed: { type: "number" }
 											},
 											required: [
 												"provider",
 												"model",
+												"cause",
 												"reason"
 											]
 										}
@@ -780,17 +793,44 @@ function buildDispatchTool(deps) {
 			const level = a.level === void 0 ? "medium" : a.level;
 			if (level !== "high" && level !== "medium" && level !== "low") throw new CollaborationError("INVALID_INPUT", `level 必须是 ${DISPATCH_LEVELS.join(" / ")}（要换档位请传 level，不能传 provider/model）`);
 			const catalog = await readDispatchCatalog(deps.modelCatalog, signal);
-			const members = await levelMembers(level, catalog, deps.modelLevels, signal);
+			const explicitLevels = /* @__PURE__ */ new Map();
+			try {
+				const labels = await deps.modelLevels?.read();
+				if (!labels?.problem && !labels?.problemIo) for (const entry of labels?.entries ?? []) explicitLevels.set(`${entry.provider}\0${entry.model}`, entry.level);
+			} catch {}
+			const installed = new Set(catalog.read.routableProviders);
+			for (const failure of catalog.read.failures) if (failure.id) installed.add(failure.id);
+			try {
+				const llm = deps.llm?.();
+				if (llm?.listProviders) {
+					const providers = await withTimeout(Promise.resolve().then(() => llm.listProviders()));
+					if (Array.isArray(providers)) {
+						for (const provider of providers) if (provider.id) installed.add(provider.id);
+					}
+				}
+			} catch {}
+			const members = levelMembers(level, catalog, explicitLevels, installed);
 			const chain = level === "medium" ? ["medium"] : [level, "medium"];
 			const views = [];
 			let chosen;
 			let ignoreQuota = false;
 			for (let i = 0; i < chain.length; i++) {
 				const step = chain[i];
-				const view = await filterLevel(i === 0 ? members : await levelMembers(step, catalog, deps.modelLevels, signal), deps, signal);
+				const view = await filterLevel(i === 0 ? members : levelMembers(step, catalog, explicitLevels, installed), deps, signal, catalog, installed);
 				views.push(view);
 				if (view.routable.length === 0) {
-					if (i === chain.length - 1) throw new CollaborationError("INVALID_INPUT", rejectMessage(level, views, catalog));
+					if (i === chain.length - 1) {
+						const original = views[0];
+						if (original.routable.length > 0) {
+							ignoreQuota = true;
+							chosen = {
+								view: original,
+								sequence: shuffleCandidates(original.routable, deps.random)
+							};
+							break;
+						}
+						throw new CollaborationError("INVALID_INPUT", rejectMessage(level, views, catalog));
+					}
 					continue;
 				}
 				if (view.quotaSufficient.length > 0) {
@@ -812,10 +852,7 @@ function buildDispatchTool(deps) {
 			const used = chain[views.indexOf(picked.view)];
 			const breakerView = picked.view.breakerView;
 			const catalogView = picked.view.catalogView;
-			const quotaView = ignoreQuota ? {
-				skipped: [],
-				allSkipped: true
-			} : picked.view.quotaView;
+			const quotaView = picked.view.quotaView;
 			let taskId;
 			let createdTask = false;
 			if (a.taskId !== void 0) {
@@ -903,7 +940,7 @@ function buildDispatchTool(deps) {
 				...quotaView.allSkipped ? { allSkipped: true } : {},
 				note: quotaView.allSkipped ? "全部候选额度不足，已忽略额度预判、照常派" : `额度预判跳过了 ${quotaView.skipped.length} 个额度不足的候选`
 			} };
-			const levelInfo = buildLevelInfo(level, used, picked, views, views.length > 1 ? views.find((row) => row !== picked.view) : void 0, ignoreQuota);
+			const levelInfo = buildLevelInfo(level, used, picked, views, used !== level ? views[0] : void 0, ignoreQuota, explicitLevels);
 			try {
 				const saved = await deps.records.create(rootSessionId, {
 					kind: "assignment",
@@ -927,7 +964,7 @@ function buildDispatchTool(deps) {
 						path: saved.path
 					},
 					...sentModel,
-					...levelInfo,
+					level: levelInfo,
 					...breakerInfo,
 					...catalogInfo,
 					...quotaInfo
@@ -940,7 +977,7 @@ function buildDispatchTool(deps) {
 					createdTask,
 					recordError: `子会话已创建（${childId}），但分工记录登记失败：${message}——请用 router_record_create 补记并关联该子会话`,
 					...sentModel,
-					...levelInfo,
+					level: levelInfo,
 					...breakerInfo,
 					...catalogInfo,
 					...quotaInfo
@@ -1012,87 +1049,32 @@ function withTimeout(query) {
 		if (timer !== void 0) clearTimeout(timer);
 	});
 }
-/**
-* 目录过滤：把宿主模型目录里**已经不存在**的候选剔掉（不作为起点、不进回退链）。
-*
-* 判定只有一份：逐候选走 model-catalog.ts 的 judgeListed（modelListed 取完数据也走它）——
-* `missing`（provider 在名单、model 不在）才算「不在目录里」被剔除；`present` 保留；
-* `unreadable`（llm 缺席 / listProviders 抛错或非数组 / provider 不在名单 / listModels 抛错
-* 或非数组 / 查询挂起超时）→ **判不了 → 保留**，绝不因目录查询失败把候选剔光。
-*
-* 全部候选都 `missing` 时：这是「用户明确不要用这些模型」（目录里已不存在），不是熔断那种
-* 临时冷却（熔断全中仍照常派，见 filterTripped）。一个候选都不剩就没法派发，**拒绝派发**、逼
-* 使用者去改角色配置（删掉这些候选或换一个还在目录里的模型）。这里只如实标记 allMissing；
-* 真正的拒绝（抛 CollaborationError、不建子会话、不落记录）由 execute 在**建任务之前**做，
-* 免得留下孤儿任务。
-*
-* 性能：listProviders 一次派发只查一次；各 provider 的 listModels 也只查一次（按 provider 缓存；
-* provider 不在名单则不再查清单，与 modelListed 的取数短路同一判定 providerListed）。
-* 每次目录查询带 CATALOG_TIMEOUT_MS 超时（见 withTimeout），挂起按「没取到」处理；循环里每候选
-* 先看 signal.aborted，取消即停（已判完的保留，剩余原样保留）。
-*/
-async function filterByCatalog(sequence, catalog, signal) {
-	if (sequence.length === 0) return {
-		sequence: [],
-		skipped: [],
-		allMissing: false,
-		allHidden: false
-	};
-	if (catalog === void 0 || typeof catalog.listProviders !== "function" || typeof catalog.listModels !== "function") return {
-		sequence: [...sequence],
-		skipped: [],
-		allMissing: false,
-		allHidden: false
-	};
-	const providers = await withTimeout(Promise.resolve(catalog.listProviders())).then((listed) => Array.isArray(listed) ? listed : void 0);
-	const modelCache = /* @__PURE__ */ new Map();
-	const ensureModels = (provider) => {
-		const cached = modelCache.get(provider);
-		if (cached !== void 0) return cached;
-		const pending = providerListed(providers, provider) ? withTimeout(Promise.resolve(catalog.listModels(provider))).then((listed) => Array.isArray(listed) ? listed : void 0) : Promise.resolve(void 0);
-		modelCache.set(provider, pending);
-		return pending;
-	};
+/** 只按本次可路由目录快照求交；额外 provider 名单仅用于不可路由归因。 */
+function filterByCatalog(sequence, catalog, installed) {
 	const kept = [];
 	const skipped = [];
-	const allMissingOf = () => kept.length === 0 && skipped.length === sequence.length;
-	const allHiddenOf = () => allMissingOf() && skipped.every((row) => row.reason === "provider-empty");
+	const providers = catalog.read.routableProviders.map((id) => ({ id }));
 	for (const candidate of sequence) {
-		if (signal.aborted) return {
-			sequence: kept.length > 0 ? kept : [...sequence],
-			skipped,
-			allMissing: allMissingOf(),
-			allHidden: allHiddenOf()
-		};
-		const models = await ensureModels(candidate.provider);
-		if (judgeListed(providers, models, candidate.provider, candidate.model) === "missing") {
-			const reason = models !== void 0 && models.length === 0 ? "provider-empty" : "missing";
+		const models = catalog.read.groups.find((g) => g.id === candidate.provider)?.models;
+		const verdict = judgeRoutable(providers, models, candidate.provider, candidate.model);
+		if (verdict === "present") {
+			kept.push(candidate);
+			continue;
+		}
+		if (verdict === "missing" || installed.has(candidate.provider)) {
+			const reason = verdict === "missing" ? "missing" : "provider-empty";
 			skipped.push({
-				provider: candidate.provider,
-				model: candidate.model,
+				...candidate,
 				reason
 			});
 			console.log(`[dsh-router] 派发跳过：provider=${candidate.provider} model=${candidate.model} reason=${reason}`);
-		} else kept.push(candidate);
+		}
 	}
-	const allMissing = allMissingOf();
-	if (skipped.length === 0) return {
-		sequence: [...sequence],
-		skipped,
-		allMissing: false,
-		allHidden: false
-	};
-	if (kept.length === 0) return {
-		sequence: [...sequence],
-		skipped,
-		allMissing,
-		allHidden: allHiddenOf()
-	};
 	return {
 		sequence: kept,
 		skipped,
-		allMissing: false,
-		allHidden: false
+		allMissing: kept.length === 0,
+		allHidden: kept.length === 0 && skipped.length > 0 && skipped.every((row) => row.reason === "provider-empty")
 	};
 }
 /** 目录读取超时（毫秒）：整份目录逐模型 resolveModelInfo 很贵，5 秒上限（D7）。 */
@@ -1149,64 +1131,38 @@ function flattenCatalogSkipped(view) {
 	}));
 }
 /**
-* 计算某级别 L 的成员并走三道过滤（熔断 → 目录 → 额度）。
+* 计算某级别 L 的成员并走三道过滤（目录 → 熔断 → 额度）。
 * 成员 = 目录中生效级别为 L 的对 ∪ 显式标签为 L 的对 ∪ 预填为 L 的对（预填对只在 provider
 * 出现在宿主名单里时才算）。角色围栏不参与派发。
 */
-async function filterLevel(candidates, deps, signal) {
-	const breakerView = filterTripped(candidates, deps.breakers);
-	const catalogView = await filterByCatalog(breakerView.sequence, void 0, signal);
-	const quotaView = await filterByQuota(catalogView.sequence, deps.modelQuotas, signal);
+async function filterLevel(candidates, deps, signal, catalog, installed) {
+	const catalogView = filterByCatalog(candidates, catalog, installed);
+	const breakerView = filterTripped(catalogView.sequence, deps.breakers);
+	const quotaView = await filterByQuota(breakerView.sequence, deps.modelQuotas, signal);
 	return {
-		routable: catalogView.sequence,
-		quotaSufficient: quotaView.sequence,
+		routable: [...breakerView.sequence],
+		quotaSufficient: quotaView.allSkipped ? [] : quotaView.sequence,
 		catalogView,
 		quotaView,
 		breakerView
 	};
 }
-/**
-* 计算级别 L 的成员（不去重、不洗牌——过滤在 filterLevel 里做，洗牌只在最终选中后做一遍）。
-* 目录对：catalog 里每个 (provider, model) 的生效级别 == L。显式标签：modelLevels 读出来的
-* entries 里 level == L。预填：presetPairs(L) 且 provider 在 catalog.routableProviders 里。
-*/
-async function levelMembers(level, catalog, modelLevels, signal) {
-	const members = [];
-	const seen = /* @__PURE__ */ new Set();
+/** 全集按二元组去重后统一计算显式 > 预填 > 默认；整条退让链复用一次标签快照。 */
+function levelMembers(level, catalog, explicitLevels, installed) {
+	const pairs = /* @__PURE__ */ new Map();
 	const add = (provider, model) => {
-		const key = `${provider}\0${model}`;
-		if (seen.has(key)) return;
-		seen.add(key);
-		members.push({
+		pairs.set(`${provider}\0${model}`, {
 			provider,
 			model
 		});
 	};
-	if (catalog.read.problem === void 0) for (const group of catalog.read.groups) for (const model of group.models) {
-		if (typeof model.id !== "string") continue;
-		effectiveLevelOf(group.id, model.id, void 0);
+	for (const group of catalog.read.groups) for (const model of group.models) if (typeof model.id === "string") add(group.id, model.id);
+	for (const key of explicitLevels.keys()) {
+		const [provider, model] = key.split("\0");
+		add(provider, model);
 	}
-	if (modelLevels !== void 0) try {
-		const read = await modelLevels.read();
-		for (const entry of read.entries) if (entry.level === level) add(entry.provider, entry.model);
-	} catch {}
-	if (level !== "medium") {
-		const routable$1 = new Set(catalog.read.routableProviders);
-		for (const [provider, model] of presetPairs(level)) if (routable$1.has(provider)) add(provider, model);
-	}
-	if (catalog.read.problem === void 0) {
-		const explicitLevels = /* @__PURE__ */ new Map();
-		if (modelLevels !== void 0) try {
-			const read = await modelLevels.read();
-			for (const entry of read.entries) explicitLevels.set(`${entry.provider}\0${entry.model}`, entry.level);
-		} catch {}
-		for (const group of catalog.read.groups) for (const model of group.models) {
-			if (typeof model.id !== "string") continue;
-			const explicit = explicitLevels.get(`${group.id}\0${model.id}`);
-			if (effectiveLevelOf(group.id, model.id, explicit ?? null).level === level) add(group.id, model.id);
-		}
-	}
-	return members;
+	for (const preset of ["high", "low"]) for (const [provider, model] of presetPairs(preset)) if (installed.has(provider)) add(provider, model);
+	return [...pairs.values()].filter((pair) => effectiveLevelOf(pair.provider, pair.model, explicitLevels.get(`${pair.provider}\0${pair.model}`)).level === level);
 }
 /** 构造退让时的 fallback（skipped 合并目录与额度归因）。 */
 function buildFallback(from, reason, catalogSkipped, quotaSkipped) {
@@ -1222,10 +1178,12 @@ function buildFallback(from, reason, catalogSkipped, quotaSkipped) {
 	return {
 		from,
 		reason,
-		skipped: [...catalogSkipped, ...quotaSkipped.map((r) => ({
-			provider: r.provider,
-			model: r.model,
-			reason: "quota"
+		skipped: [...catalogSkipped.map((r) => ({
+			...r,
+			cause: r.reason
+		})), ...quotaSkipped.map((r) => ({
+			...r,
+			cause: "quota"
 		}))],
 		note
 	};
@@ -1239,12 +1197,12 @@ function levelFallbackLine(info) {
 	return `${LEVEL_FALLBACK_MARKER}${info.fallback.note}。`;
 }
 /** 构造 level 返回值块。 */
-function buildLevelInfo(requested, used, picked, views, fallbackView, ignoreQuota) {
-	const first = picked.view.routable[0];
+function buildLevelInfo(requested, used, picked, views, fallbackView, ignoreQuota, explicitLevels) {
+	const first = picked.sequence[0];
 	const info = {
 		requested,
 		used,
-		source: first === void 0 ? "default" : effectiveLevelOf(first.provider, first.model, void 0).source,
+		source: first === void 0 ? "default" : effectiveLevelOf(first.provider, first.model, explicitLevels.get(`${first.provider}\0${first.model}`)).source,
 		note: used === requested ? `按「${fromLabel(used)}」派发` : `已退到「${fromLabel(used)}」派发`
 	};
 	if (fallbackView !== void 0) {
@@ -1252,12 +1210,17 @@ function buildLevelInfo(requested, used, picked, views, fallbackView, ignoreQuot
 		const quotaSkipped = fallbackView.quotaView.skipped;
 		info.fallback = buildFallback(requested, fallbackView.routable.length === 0 ? "no-routable" : "no-quota-sufficient", catalogSkipped, quotaSkipped);
 		info.note = `本次按「${fromLabel(used)}」派发；${info.fallback.note}`;
-	} else if (ignoreQuota) info.note = `「${fromLabel(used)}」全部额度不足，已忽略额度预判照常派`;
+	} else if (ignoreQuota) info.note = views.length > 1 && used === requested ? `「中」没有可路由模型，已忽略额度预判、按请求级别派发` : `「${fromLabel(used)}」全部额度不足，已忽略额度预判照常派`;
 	return info;
 }
 /** 拒绝派发消息（链上两级都没有可路由候选）。 */
 function rejectMessage(requested, views, catalog) {
 	const lines = [];
+	if (catalog.problem !== void 0) {
+		lines.push("派发已拒绝：模型目录为空或当前全部不可路由，已无法创建子会话（这通常是宿主模型目录服务未就绪，而非级别选错）。");
+		lines.push("请稍后重试，或在模型设置里确认模型行已接入可路由目录后重试。");
+		return lines.join(" ");
+	}
 	lines.push("派发已拒绝：所选级别及其退让链上没有任何可路由的模型，已无法创建子会话。");
 	for (const view of views) {
 		const skipped = flattenCatalogSkipped(view.catalogView);

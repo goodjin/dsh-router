@@ -447,40 +447,58 @@ function registerCollaborationRoutes(ctx, deps) {
 			const installed = /* @__PURE__ */ new Set();
 			let catalogUnavailable = true;
 			const catalogGroups = [];
-			if (sc !== void 0 && typeof sc.modelCatalog === "function") try {
-				const catalog = await sc.modelCatalog();
-				if (catalog !== null && typeof catalog === "object" && Array.isArray(catalog.groups)) {
-					catalogUnavailable = false;
-					for (const group of catalog.groups) if (group !== null && typeof group === "object" && typeof group.id === "string") {
-						installed.add(group.id);
-						catalogGroups.push(group);
+			if (sc !== void 0 && typeof sc.modelCatalog === "function") {
+				try {
+					const catalog = await sc.modelCatalog();
+					if (catalog !== null && typeof catalog === "object" && Array.isArray(catalog.groups)) {
+						catalogUnavailable = false;
+						for (const group of catalog.groups) if (group !== null && typeof group === "object" && typeof group.id === "string") {
+							installed.add(group.id);
+							catalogGroups.push(group);
+						}
 					}
+				} catch {
+					catalogUnavailable = true;
 				}
-			} catch {
-				catalogUnavailable = true;
+				if (typeof sc.listProviders === "function") try {
+					const providers = await sc.listProviders();
+					if (Array.isArray(providers)) {
+						for (const provider$1 of providers) if (provider$1 !== null && typeof provider$1 === "object" && typeof provider$1.id === "string") installed.add(provider$1.id);
+					}
+				} catch {}
 			}
-			const routable = [];
+			const pairKey = (provider$1, model$1) => `${provider$1}\0${model$1}`;
+			const catalogKeys = /* @__PURE__ */ new Set();
+			const merged = /* @__PURE__ */ new Map();
 			for (const group of catalogGroups) {
 				const providerName = typeof group.name === "string" && group.name !== "" ? group.name : group.id;
 				if (!Array.isArray(group.models)) continue;
 				for (const model$1 of group.models) {
 					if (model$1 === null || typeof model$1 !== "object" || typeof model$1.id !== "string" || typeof model$1.name !== "string") continue;
-					routable.push(withNames(effectiveLevelOf(group.id, model$1.id, void 0), providerName, model$1.name));
+					catalogKeys.add(pairKey(group.id, model$1.id));
+					merged.set(pairKey(group.id, model$1.id), withNames(effectiveLevelOf(group.id, model$1.id, void 0), providerName, model$1.name));
 				}
 			}
-			const explicit = read.entries.map((e) => withNames(e, e.provider, e.model));
-			const preset = [];
-			const seen = new Set(routable.map((e) => `${e.provider}\0${e.model}`));
-			for (const [provider$1, model$1] of [...presetPairs("high", [...installed]), ...presetPairs("low", [...installed])]) {
-				if (seen.has(`${provider$1}\0${model$1}`)) continue;
-				seen.add(`${provider$1}\0${model$1}`);
-				preset.push(withNames(effectiveLevelOf(provider$1, model$1, void 0), provider$1, model$1));
+			for (const e of read.entries) {
+				const key = pairKey(e.provider, e.model);
+				const existing = merged.get(key);
+				const entry = withNames(e, e.provider, e.model);
+				if (existing !== void 0) merged.set(key, {
+					...entry,
+					providerName: existing.providerName,
+					modelName: existing.modelName
+				});
+				else merged.set(key, entry);
 			}
-			const entries = [
-				...routable,
-				...explicit,
-				...preset
-			];
+			for (const [provider$1, model$1] of [...presetPairs("high", [...installed]), ...presetPairs("low", [...installed])]) {
+				const key = pairKey(provider$1, model$1);
+				if (merged.has(key)) continue;
+				merged.set(key, withNames(effectiveLevelOf(provider$1, model$1, void 0), provider$1, model$1));
+			}
+			const entries = [...merged.values()].map((entry) => ({
+				...entry,
+				routable: catalogKeys.has(pairKey(entry.provider, entry.model))
+			}));
 			const body$1 = {
 				path: read.path,
 				catalogUnavailable,
