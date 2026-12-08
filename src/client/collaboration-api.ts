@@ -23,6 +23,32 @@ export const COLLABORATION_API_RECORD_PATH = '/router/collaboration/record'
 export const COLLABORATION_API_ROLES_PATH = '/router/collaboration/roles'
 export const COLLABORATION_API_MODELS_PATH = '/router/collaboration/models'
 export const COLLABORATION_API_PROMPT_PATH = '/router/collaboration/prompt'
+export const COLLABORATION_API_MODEL_LEVELS_PATH = '/router/collaboration/model-levels'
+export const COLLABORATION_API_ROLE_PROBLEMS_PATH = '/router/collaboration/role-problems'
+
+/** GET /model-levels 快照（面板数据源；key-type 提供方也在此）。 */
+export interface CollaborationModelLevelsSnapshot {
+  path: string | undefined
+  catalogUnavailable: boolean
+  entries: Array<{
+    provider: string
+    providerName: string
+    model: string
+    modelName: string
+    level: 'high' | 'medium' | 'low'
+    source: 'explicit' | 'preset' | 'default'
+    routable: boolean
+  }>
+  problem?: string
+}
+
+/** GET /role-problems 的一个坏角色文件条目。 */
+export interface CollaborationRoleProblem {
+  file: string
+  path: string
+  code: string
+  message: string
+}
 
 /** GET /models 的页面清单。只用 id 与 name。 */
 export interface CollaborationModelCatalog {
@@ -63,6 +89,8 @@ export interface CollaborationApi {
   listRoles(): Promise<RoleTemplate[]>
   saveRole(input: { id?: string; name: string; description: string; models?: RoleModelCandidate[] }): Promise<RoleTemplate>
   listModelCatalog(): Promise<CollaborationModelCatalog>
+  readModelLevels(): Promise<CollaborationModelLevelsSnapshot>
+  listRoleProblems(): Promise<CollaborationRoleProblem[]>
   readRouterPrompt(): Promise<string>
   saveRouterPrompt(text: string): Promise<string>
 }
@@ -165,6 +193,27 @@ export function createCollaborationApi(deps: CollaborationApiDeps = {}): Collabo
         throw new CollaborationApiError('router: models response missing catalog')
       }
       return body as CollaborationModelCatalog
+    },
+
+    async readModelLevels(): Promise<CollaborationModelLevelsSnapshot> {
+      const body = await request(COLLABORATION_API_MODEL_LEVELS_PATH, { headers: { accept: 'application/json' } })
+      if (
+        body === null
+        || typeof body !== 'object'
+        || typeof (body as { catalogUnavailable?: unknown }).catalogUnavailable !== 'boolean'
+        || !Array.isArray((body as { entries?: unknown }).entries)
+      ) {
+        throw new CollaborationApiError('router: model-levels response missing snapshot')
+      }
+      return body as CollaborationModelLevelsSnapshot
+    },
+
+    async listRoleProblems(): Promise<CollaborationRoleProblem[]> {
+      const body = await request(COLLABORATION_API_ROLE_PROBLEMS_PATH, { headers: { accept: 'application/json' } })
+      if (body === null || typeof body !== 'object' || !Array.isArray((body as { problems?: unknown }).problems)) {
+        throw new CollaborationApiError('router: role-problems response missing problems')
+      }
+      return body as CollaborationRoleProblem[]
     },
 
     async readRouterPrompt(): Promise<string> {

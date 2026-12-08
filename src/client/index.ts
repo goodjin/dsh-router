@@ -19,6 +19,7 @@ import { createCollaborationApi } from './collaboration-api.ts'
 import type { CollaborationStore } from './collaboration-store.ts'
 import { startCollaborationStore } from './collaboration-store.ts'
 import { registerCollaborationView } from './collaboration-view.tsx'
+import { ModelLevelsPanel, registerModelLevelsPanel } from './model-levels-panel.tsx'
 
 /** Loader 行与诊断里看到的插件名；与 cordis.patch.yml 的裸包名行一致。 */
 export const name = '@goodjin2/dsh-router'
@@ -278,5 +279,13 @@ function applyWorkbench(ctx?: PluginContext): void {
     registerCollaborationView(slots!, { store, uiWorkspace, refreshProjection })
   } catch (error) {
     log.warn(`collaboration view failed to register: ${errorMessageOf(error)}`)
+  }
+
+  // 模型能力级别统一面板（settings.models.footer 插槽，order=200，跨 provider 配置）。
+  // 面板自己用共享包 controller + 同源 fetch 取数，失败可见、不挡设置页其余部分。
+  try {
+    registerModelLevelsPanel(slots!, { api: createCollaborationApi() })
+  } catch (error) {
+    log.warn(`model-levels panel failed to register: ${errorMessageOf(error)}`)
   }
 }
