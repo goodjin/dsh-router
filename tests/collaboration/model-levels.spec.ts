@@ -1,0 +1,240 @@
+/**
+ * 模型能力级别标签（model-levels.ts）测试：存储、预填表与生效级别纯函数。
+ *
+ * 覆盖设计 §7.1：缺文件=空；写后读回；rename 失败保旧文件；并发 20 次 set 不丢更新；
+ * 坏 JSON / 错版本 / 坏条目 / 符号链接 → corrupt 且读不抛；corrupt 时写被拒；
+ * 预填大小写不敏感匹配；生效级别 显式>预填>默认；默认中；set null 回落。
+ * 测试用临时目录（mkdtemp + afterAll 清理），不读写真实的 ~/.dsh。
+ */
+
+import { afterAll, describe, expect, it } from 'vitest'
+import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import {
+  createModelLevelsStore,
+  effectiveLevelOf,
+  PRESET_MODEL_LEVELS,
+  presetLevel,
+  presetPairs,
+} from '../../src/collaboration/model-levels.ts'
+import { makeCollabFs } from './collab-test-fs.ts'
+
+const roots: string[] = []
+async function makeStore(): Promise<{ dir: string; store: ReturnType<typeof createModelLevelsStore>; collab: ReturnType<typeof makeCollabFs> }> {
+  const dir = await mkdtemp(join(tmpdir(), 'router-model-levels-'))
+  roots.push(dir)
+  const collab = makeCollabFs()
+  const store = createModelLevelsStore(dir, { fs: collab.fs })
+  return { dir, store, collab }
+}
+
+afterAll(async () => {
+  await Promise.all(roots.map((r) => rm(r, { recursive: true, force: true })))
+})
+
+describe('预填表', () => {
+  it('共 23 对（删掉幽灵对 acp:acp-qwen-office/step-5 后：高 12 + 低 11）', () => {
+    const high = PRESET_MODEL_LEVELS.high.length
+    const low = PRESET_MODEL_LEVELS.low.length
+    expect(high).toBe(12)
+    expect(low).toBe(11)
+    expect(high + low).toBe(23)
+    const all = [...PRESET_MODEL_LEVELS.high, ...PRESET_MODEL_LEVELS.low]
+    for (const [provider, model] of all) {
+      expect([provider, model]).not.toEqual(['acp:acp-qwen-office', 'step-5'])
+    }
+    expect(PRESET_MODEL_LEVELS.high.some(([, m]) => m === 'GLM-5.3')).toBe(true)
+  })
+
+  it('provider 精确、model 去空白后大小写不敏感', () => {
+    expect(presetLevel('acp:acp-zcode', 'glm-5.3')).toBe('high')
+    expect(presetLevel('acp:acp-zcode', '  GLM-5.3 ')).toBe('high')
+    expect(presetLevel('acp:acp-zcode', 'GLM-5.3-Flash')).toBeUndefined()
+    expect(presetLevel('acp:opencode-global', 'STEP-5')).toBe('low')
+    expect(presetLevel('iquest', 'IQuest-Q1')).toBe('low')
+    expect(presetLevel('iquest', 'iquest-q1')).toBe('low') // model 大小写不敏感：与 IQuest-Q1 同一条
+    expect(presetLevel('unknown-provider', 'whatever')).toBeUndefined()
+  })
+
+  it('presetPairs 按级别给对，且只在指定 provider 名单内的才算', () => {
+    expect(presetPairs('high')).toEqual(PRESET_MODEL_LEVELS.high)
+    const filtered = presetPairs('low', ['iquest', 'acp:acp-qodercn'])
+    expect(filtered).toEqual([
+      ['iquest', 'IQuest-Q1'],
+      ['acp:acp-qodercn', 'jmodel'],
+      ['acp:acp-qodercn', 'qmodel_latest'],
+    ])
+    expect(presetPairs('low', ['iquest'])).toEqual([['iquest', 'IQuest-Q1']])
+  })
+})
+
+describe('生效级别（纯函数：显式 > 预填 > 默认）', () => {
+  it('显式标签覆盖预填与默认', () => {
+    expect(effectiveLevelOf('acp:acp-zcode', 'GLM-5.3', 'low')).toMatchObject({ level: 'low', source: 'explicit' })
+    expect(effectiveLevelOf('iquest', 'IQuest-Q1', 'high')).toMatchObject({ level: 'high', source: 'explicit' })
+  })
+  it('无显式时回落预填（大小写无关）', () => {
+    expect(effectiveLevelOf('acp:acp-zcode', 'glm-5.3', null)).toMatchObject({ level: 'high', source: 'preset' })
+    expect(effectiveLevelOf('acp:acp-workbuddy', 'KIMI-K3.1-PRO', null)).toMatchObject({ level: 'high', source: 'preset' })
+  })
+  it('都不是时默认 medium、source=default', () => {
+    expect(effectiveLevelOf('some-provider', 'some-model', null)).toMatchObject({ level: 'medium', source: 'default' })
+    expect(effectiveLevelOf('acp:acp-zcode', 'GLM-5.3-Flash', undefined)).toMatchObject({ level: 'medium', source: 'default' })
+  })
+})
+
+describe('读：缺文件 = 空', () => {
+  it('文件不存在 → entries 空、无 problem', async () => {
+    const { store } = await makeStore()
+    const result = await store.read()
+    expect(result.entries).toEqual([])
+    expect(result.problem).toBeUndefined()
+    expect(result.problemIo).toBeUndefined()
+    expect(result.path).toContain('model-levels.json')
+  })
+})
+
+describe('写：set 后读回', () => {
+  it('写显式标签后 read 看到，且生效级别为 explicit', async () => {
+    const { store } = await makeStore()
+    await store.set({ provider: 'acp:acp-zcode', model: 'GLM-5.3', level: 'low' })
+    const result = await store.read()
+    expect(result.entries).toEqual([{ provider: 'acp:acp-zcode', model: 'GLM-5.3', level: 'low', source: 'explicit' }])
+    // 覆盖预填：显式 low 压过内置 high
+    expect(effectiveLevelOf('acp:acp-zcode', 'GLM-5.3', 'low')).toMatchObject({ level: 'low', source: 'explicit' })
+  })
+
+  it('set medium 也落盘（默认中只是不写；显式 medium 是用户设置，要存）', async () => {
+    const { store } = await makeStore()
+    await store.set({ provider: 'p', model: 'm', level: 'medium' })
+    const result = await store.read()
+    expect(result.entries).toEqual([{ provider: 'p', model: 'm', level: 'medium', source: 'explicit' }])
+  })
+
+  it('写出的文件按 provider、model 排序，形状为 {version:1, levels:{...}}', async () => {
+    const { dir, store } = await makeStore()
+    await store.set({ provider: 'b-prov', model: 'z-model', level: 'high' })
+    await store.set({ provider: 'a-prov', model: 'm-model', level: 'low' })
+    const text = await (await import('node:fs/promises')).readFile(join(dir, 'collaboration', 'model-levels.json'), 'utf8')
+    const parsed = JSON.parse(text)
+    expect(parsed.version).toBe(1)
+    expect(Object.keys(parsed.levels)).toEqual(['a-prov', 'b-prov'])
+    expect(Object.keys(parsed.levels['a-prov'])).toEqual(['m-model'])
+    expect(Object.keys(parsed.levels['b-prov'])).toEqual(['z-model'])
+  })
+
+  it('rename 失败 → 旧文件不动、临时文件清掉', async () => {
+    const { dir, store, collab } = await makeStore()
+    await store.set({ provider: 'p', model: 'm1', level: 'high' })
+    collab.failRename()
+    await expect(store.set({ provider: 'p', model: 'm2', level: 'low' })).rejects.toMatchObject({ code: 'IO_ERROR' })
+    collab.healRename()
+    const result = await store.read()
+    expect(result.entries).toEqual([{ provider: 'p', model: 'm1', level: 'high', source: 'explicit' }])
+    // 目录里只剩最终文件，没有残留临时文件
+    const { readdir } = await import('node:fs/promises')
+    const names = await readdir(join(dir, 'collaboration'))
+    expect(names.filter((n) => n.includes('.tmp-'))).toEqual([])
+  })
+
+  it('并发 20 次 set 不丢更新（进程内写队列串行）', async () => {
+    const { store } = await makeStore()
+    await Promise.all(
+      Array.from({ length: 20 }, (_, i) => store.set({ provider: 'p', model: `m${String(i).padStart(2, '0')}`, level: i % 2 === 0 ? 'high' : 'low' })),
+    )
+    const result = await store.read()
+    expect(result.entries).toHaveLength(20)
+    const models = new Set(result.entries.map((e) => e.model))
+    for (let i = 0; i < 20; i++) expect(models.has(`m${String(i).padStart(2, '0')}`)).toBe(true)
+  })
+
+  it('set null = 删该条回落预填/默认', async () => {
+    const { store } = await makeStore()
+    await store.set({ provider: 'acp:acp-zcode', model: 'GLM-5.3', level: 'low' })
+    await store.set({ provider: 'p', model: 'm', level: 'high' })
+    await store.set({ provider: 'acp:acp-zcode', model: 'GLM-5.3', level: null })
+    await store.set({ provider: 'p', model: 'm', level: null })
+    const result = await store.read()
+    expect(result.entries).toEqual([])
+    // 删除后回落：GLM-5.3 回到预填 high，p/m 回默认
+    expect(effectiveLevelOf('acp:acp-zcode', 'GLM-5.3', null)).toMatchObject({ level: 'high', source: 'preset' })
+    expect(effectiveLevelOf('p', 'm', null)).toMatchObject({ level: 'medium', source: 'default' })
+  })
+
+  it('set 形状不合法 → INVALID_INPUT，不入队', async () => {
+    const { store } = await makeStore()
+    await expect(store.set({ provider: '', model: 'm', level: 'high' })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    await expect(store.set({ provider: 'p', model: 'm', level: 'ultra' as unknown as 'high' })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    await expect(store.set({ provider: 'p', model: '../escape', level: 'high' })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    // 什么都没写
+    expect((await store.read()).entries).toEqual([])
+  })
+})
+
+describe('坏文件：读不抛、按空处理、写被拒', () => {
+  it('坏 JSON → problem=corrupt，读不抛', async () => {
+    const { dir, store } = await makeStore()
+    await (await import('node:fs/promises')).mkdir(join(dir, 'collaboration'), { recursive: true })
+    await (await import('node:fs/promises')).writeFile(join(dir, 'collaboration', 'model-levels.json'), '{not json')
+    const result = await store.read()
+    expect(result.entries).toEqual([])
+    expect(result.problem).toBe('corrupt')
+  })
+
+  it('错版本 → corrupt', async () => {
+    const { dir, store } = await makeStore()
+    await (await import('node:fs/promises')).mkdir(join(dir, 'collaboration'), { recursive: true })
+    await (await import('node:fs/promises')).writeFile(join(dir, 'collaboration', 'model-levels.json'), JSON.stringify({ version: 2, levels: {} }))
+    const result = await store.read()
+    expect(result.problem).toBe('corrupt')
+  })
+
+  it('坏条目（级别不在枚举）→ corrupt', async () => {
+    const { dir, store } = await makeStore()
+    await (await import('node:fs/promises')).mkdir(join(dir, 'collaboration'), { recursive: true })
+    await (await import('node:fs/promises')).writeFile(join(dir, 'collaboration', 'model-levels.json'), JSON.stringify({ version: 1, levels: { p: { m: 'ultra' } } }))
+    const result = await store.read()
+    expect(result.problem).toBe('corrupt')
+  })
+
+  it('形状不对（levels 不是对象）→ corrupt', async () => {
+    const { dir, store } = await makeStore()
+    await (await import('node:fs/promises')).mkdir(join(dir, 'collaboration'), { recursive: true })
+    await (await import('node:fs/promises')).writeFile(join(dir, 'collaboration', 'model-levels.json'), JSON.stringify({ version: 1, levels: [] }))
+    const result = await store.read()
+    expect(result.problem).toBe('corrupt')
+  })
+
+  it('符号链接（最终文件是软链）→ io，读不抛、按空', async () => {
+    const { dir, store } = await makeStore()
+    const fsp = await import('node:fs/promises')
+    await fsp.mkdir(join(dir, 'collaboration'), { recursive: true })
+    await fsp.writeFile(join(dir, 'target.json'), '{}')
+    await symlink(join(dir, 'target.json'), join(dir, 'collaboration', 'model-levels.json'))
+    const result = await store.read()
+    expect(result.entries).toEqual([])
+    expect(result.problemIo).toBe('io')
+  })
+
+  it('corrupt 时 set 被拒（CORRUPT_RECORD，不覆盖坏文件）', async () => {
+    const { dir, store } = await makeStore()
+    await (await import('node:fs/promises')).mkdir(join(dir, 'collaboration'), { recursive: true })
+    const bad = '{not json'
+    await (await import('node:fs/promises')).writeFile(join(dir, 'collaboration', 'model-levels.json'), bad)
+    await expect(store.set({ provider: 'p', model: 'm', level: 'high' })).rejects.toMatchObject({ code: 'CORRUPT_RECORD' })
+    // 坏文件原样保留（没被覆盖）
+    const text = await (await import('node:fs/promises')).readFile(join(dir, 'collaboration', 'model-levels.json'), 'utf8')
+    expect(text).toBe(bad)
+  })
+
+  it('io 时 set 被拒（IO_ERROR）', async () => {
+    const { dir, store } = await makeStore()
+    const fsp = await import('node:fs/promises')
+    await fsp.mkdir(join(dir, 'collaboration'), { recursive: true })
+    await fsp.writeFile(join(dir, 'target.json'), '{}')
+    await symlink(join(dir, 'target.json'), join(dir, 'collaboration', 'model-levels.json'))
+    await expect(store.set({ provider: 'p', model: 'm', level: 'high' })).rejects.toMatchObject({ code: 'IO_ERROR' })
+  })
+})
