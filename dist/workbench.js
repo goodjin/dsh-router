@@ -447,17 +447,25 @@ function registerCollaborationRoutes(ctx, deps) {
 			const installed = /* @__PURE__ */ new Set();
 			let catalogUnavailable = true;
 			const catalogGroups = [];
-			if (sc !== void 0 && typeof sc.modelCatalog === "function") try {
-				const catalog = await sc.modelCatalog();
-				if (catalog !== null && typeof catalog === "object" && Array.isArray(catalog.groups)) {
-					catalogUnavailable = false;
-					for (const group of catalog.groups) if (group !== null && typeof group === "object" && typeof group.id === "string") {
-						installed.add(group.id);
-						catalogGroups.push(group);
+			if (sc !== void 0 && typeof sc.modelCatalog === "function") {
+				try {
+					const catalog = await sc.modelCatalog();
+					if (catalog !== null && typeof catalog === "object" && Array.isArray(catalog.groups)) {
+						catalogUnavailable = false;
+						for (const group of catalog.groups) if (group !== null && typeof group === "object" && typeof group.id === "string") {
+							installed.add(group.id);
+							catalogGroups.push(group);
+						}
 					}
+				} catch {
+					catalogUnavailable = true;
 				}
-			} catch {
-				catalogUnavailable = true;
+				if (typeof sc.listProviders === "function") try {
+					const providers = await sc.listProviders();
+					if (Array.isArray(providers)) {
+						for (const provider$1 of providers) if (provider$1 !== null && typeof provider$1 === "object" && typeof provider$1.id === "string") installed.add(provider$1.id);
+					}
+				} catch {}
 			}
 			const pairKey = (provider$1, model$1) => `${provider$1}\0${model$1}`;
 			const catalogKeys = /* @__PURE__ */ new Set();

@@ -795,6 +795,84 @@ describe('GET/PUT /router/collaboration/model-levels — 面板读模型与设�
     expect(glm!.routable).toBe(false)
   })
 
+  // R2（独立评审 d6e7001c）：installed-provider 列表必须真正来自宿主 provider-list 方法
+  // （dispatch 用的同一个），不能只看 catalog.groups。已安装但无 group 的 provider 要靠
+  // listProviders 进 installed，其预填对才补进来。本测试**不**预先在 modelLevels 里写死
+  // 该 provider 的 preset 对（靠预填表补），并断言 listProviders 确实被调用过——旧实现只从
+  // catalog.groups 取 installed、从不调 listProviders，所以这条 preset 对不会出现，测试在旧实现上失败。
+  it('R2 installed 来自宿主 listProviders：已安装无 group 的 provider 经预填表补对，routable=false', async () => {
+    const dataDir = await freshDir()
+    const modelLevels = createModelLevelsStore(dataDir)
+    // 不预写 acp:acp-zcode/GLM-5.3 —— 它必须经预填表补（证明 installed 来自 listProviders，不是 explicit）。
+    let listProvidersCalls = 0
+    const { invoke } = harness({
+      records: createRecordStore(dataDir),
+      roles: createRoleStore(dataDir),
+      modelLevels,
+      // 目录只装 deepseek；acp:acp-zcode 不在 groups，只由 listProviders 提供。
+      sessionController: (() => ({
+        modelCatalog: async () => ({
+          routableProviders: ['deepseek'],
+          groups: [{ id: 'deepseek', name: 'DeepSeek', models: [{ id: 'deepseek-chat', name: 'Chat' }] }],
+          failures: [],
+        }),
+        listProviders: async () => {
+          listProvidersCalls += 1
+          return [{ id: 'deepseek' }, { id: 'acp:acp-zcode' }]
+        },
+      })) as unknown as () => CollaborationSessionController,
+    })
+    const res = await invoke('GET', COLLABORATION_MODEL_LEVELS_PATH)
+    const body = JSON.parse(res.body) as { catalogUnavailable: boolean; entries: Array<{ provider: string; model: string; routable: boolean; level: string; source: string }> }
+    // 宿主 provider-list 方法确实被调用过（不是靠预先写死的 explicit label）。
+    expect(listProvidersCalls).toBeGreaterThan(0)
+    expect(body.catalogUnavailable).toBe(false)
+    const byKey = new Map(body.entries.map((e) => [`${e.provider}\0${e.model}`, e]))
+    // 目录内 → true。
+    expect(byKey.get('deepseek\0deepseek-chat')?.routable).toBe(true)
+    // acp:acp-zcode 已安装（listProviders）但无 group：预填对 GLM-5.3 经预填表补进来，routable=false。
+    const glm = byKey.get('acp:acp-zcode\0GLM-5.3')
+    expect(glm).toBeTruthy()
+    expect(glm!.routable).toBe(false)
+    // 该对来自预填表，不是 explicit（modelLevels 里没写过）。
+    expect(glm!.source).not.toBe('explicit')
+  })
+
+  it('R2 显式标签与预填共存：显式条目进 entries（routable=false、source=explicit），不因它存在才让预填出现', async () => {
+    const dataDir = await freshDir()
+    const modelLevels = createModelLevelsStore(dataDir)
+    // 再写一条显式标签（acp:acp-zcode/zcode-chat，不在预填表）——与预填对 GLM-5.3 共存。
+    await modelLevels.set({ provider: 'acp:acp-zcode', model: 'zcode-chat', level: 'low' })
+    let listProvidersCalls = 0
+    const { invoke } = harness({
+      records: createRecordStore(dataDir),
+      roles: createRoleStore(dataDir),
+      modelLevels,
+      // 目录空；acp:acp-zcode 只由 listProviders 提供。
+      sessionController: (() => ({
+        modelCatalog: async () => ({ routableProviders: [], groups: [], failures: [] }),
+        listProviders: async () => {
+          listProvidersCalls += 1
+          return [{ id: 'acp:acp-zcode', name: 'ZCode' }]
+        },
+      })) as unknown as () => CollaborationSessionController,
+    })
+    const res = await invoke('GET', COLLABORATION_MODEL_LEVELS_PATH)
+    const body = JSON.parse(res.body) as { entries: Array<{ provider: string; model: string; routable: boolean; level: string; source: string }> }
+    expect(listProvidersCalls).toBeGreaterThan(0)
+    const byKey = new Map(body.entries.map((e) => [`${e.provider}\0${e.model}`, e]))
+    // 显式条目在 entries 里、routable=false、source=explicit。
+    const explicit = byKey.get('acp:acp-zcode\0zcode-chat')
+    expect(explicit).toBeTruthy()
+    expect(explicit!.routable).toBe(false)
+    expect(explicit!.source).toBe('explicit')
+    // 预填对 GLM-5.3 也在（不依赖显式条目而存在）。
+    const preset = byKey.get('acp:acp-zcode\0GLM-5.3')
+    expect(preset).toBeTruthy()
+    expect(preset!.routable).toBe(false)
+    expect(preset!.source).not.toBe('explicit')
+  })
+
   it('P1-8 catalogUnavailable 降级：目录读不到时所有条目 routable=false，显式仍给', async () => {
     const dataDir = await freshDir()
     const modelLevels = createModelLevelsStore(dataDir)

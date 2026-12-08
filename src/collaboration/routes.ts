@@ -108,6 +108,12 @@ export interface ModelCatalog {
 /** 会话控制器最小面（models 路由用；可选依赖，缺席即清单 unavailable）。 */
 export interface CollaborationSessionController {
   modelCatalog(): Promise<ModelCatalog> | ModelCatalog
+  /**
+   * 宿主 provider-list 方法（dispatch 侧用同一个 llm.listProviders）。可选：缺席时 model-levels
+   * GET 的 installed 集合只由 catalog.groups ∪ failures 构成，已安装但无 group 的 provider 会丢预填对。
+   * 提供它才能把「已安装 provider」名单补全——与 dispatch 的取法一致。
+   */
+  listProviders?(): Promise<ReadonlyArray<{ id: string; name: string }>> | ReadonlyArray<{ id: string; name: string }>
 }
 
 /** POST 体上限：1MiB（1024×1024）简单 UI 传输限（非源存储约束）；按累计字节计，非 string 长度。 */
@@ -430,6 +436,21 @@ export function registerCollaborationRoutes(
           }
         } catch {
           catalogUnavailable = true
+        }
+        // R2（独立评审 d6e7001c）：installed 名单要真正来自宿主 provider-list 方法（dispatch 用的
+        // 同一个），不能只看 catalog.groups——已安装但无 group 的 provider（隐藏 / 分组失败）也要进
+        // installed，否则它的预填对补不进来。listProviders 是可选能力：缺席时退回只用 groups/failures。
+        if (typeof sc.listProviders === 'function') {
+          try {
+            const providers: unknown = await sc.listProviders()
+            if (Array.isArray(providers)) {
+              for (const provider of providers) {
+                if (provider !== null && typeof provider === 'object' && typeof (provider as { id?: unknown }).id === 'string') {
+                  installed.add((provider as { id: string }).id)
+                }
+              }
+            }
+          } catch { /* 额外名单只为补全 installed，绝不扩大可路由集合；失败按原样继续。 */ }
         }
       }
       // ── 按 (provider, model) 唯一合并：可路由目录 ∪ 显式标签 ∪ 已安装 provider 的预填对 ──

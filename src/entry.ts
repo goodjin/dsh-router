@@ -265,11 +265,25 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
   }
   // sessionController 与 llm 分开注入（同 workbench 的做法）：两者都就绪各自生效，
   // 互不拖累。sessionController 提供 modelCatalog（派发候选全集），是可选能力。
+  // R3（独立评审 d6e7001c）：cb 是 ctx.inject 的简写——cordis 里 inject(deps,cb)=
+  // plugin({inject,apply:cb})，cb 作为插件体在 (ctx, config) 下运行（cb 第一个参数就是 ctx，
+  // effect/on 已在 ctx 上 mixin）。当 sessionController 变化/消失时该 inject fiber 卸载、
+  // 其 effect disposer 逆序执行；重新注入时旧 fiber 卸载、新 fiber 运行。所以在这个 cb 里
+  // 注册一个 effect，disposer 在 fiber 卸载时把 scFace 清掉——但**只清当前这次注入的那一份**
+  // （身份守卫），避免误清新注入的更新的 sessionController。这样 sessionController 单独卸载
+  // 后取用器不再残留旧目录；整 router dispose 仍由外层 disposer 兜底置空。
   track(ctx.inject?.(['sessionController'], (child) => {
     const sc = (child as { sessionController?: SessionControllerFace }).sessionController
     if (sc !== undefined && typeof sc.modelCatalog === 'function') {
       scFace = sc
     }
+    // per-inject 清理：fiber 卸载（sessionController 变化/消失）时执行 disposer。
+    // 身份守卫确保只清掉本次注入的这份，不误清新注入的更新引用。
+    const injected = sc
+    const childCtx = child as { effect?: (factory: () => unknown) => (() => void) | undefined }
+    childCtx.effect?.(() => () => {
+      if (scFace === injected) scFace = undefined
+    })
   }))
   track(ctx.inject?.(['llm'], (child) => {
     const llm = (child as { llm?: EntryLlmFace }).llm

@@ -297,3 +297,65 @@ describe('ModelLevelsPanel — P1-9 快照驱动显示与保存反馈', () => {
     expect(container.querySelector('[data-router-model-levels-model="deepseek-chat"]')).not.toBeNull()
   })
 })
+
+// R1（独立评审 d6e7001c）：显示与筛选必须同源——都从当前 snapshot（每次 GET/保存后更新）派生，
+// 不能显示用 controller.getRow、筛选用裸 snapshot.entry.level。旧实现 seedFetch 闭包冻住首次
+// 快照、筛选读裸快照 level，保存后显示更新但筛选不更新 → 按新级别筛选时该行消失。还有：
+// 刷新必须让第二次 GET 响应覆盖旧快照（两次不同响应，第二次赢）。
+describe('ModelLevelsPanel — R1 显示与筛选同源、刷新替换快照', () => {
+  it('保存成功后按新级别筛选，该行仍在（筛选与显示同源，不读裸快照）', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT })
+    await mount(makeApi(f.fetch), f.fetch)
+    // Chat 原 medium，改成 high。
+    const select = levelSelect('能力级别（Chat）') as HTMLSelectElement
+    await act(async () => {
+      select.value = 'high'
+      select.dispatchEvent(new Event('change', { bubbles: true }))
+      await Promise.resolve()
+    })
+    await flush()
+    // 显示已是 high。
+    const chatRow = container.querySelector('[data-router-model-levels-model="deepseek-chat"]')!
+    expect(chatRow.getAttribute('data-router-model-levels-level')).toBe('high')
+    // 按 high 筛选：该行必须仍在（筛选从 controller.getRow 取级别，与显示同源）。
+    const filter = container.querySelector<HTMLSelectElement>('[data-router-model-levels-filter]')!
+    await act(async () => {
+      filter.value = 'high'
+      filter.dispatchEvent(new Event('change', { bubbles: true }))
+      await Promise.resolve()
+    })
+    await flush()
+    expect(container.querySelector('[data-router-model-levels-model="deepseek-chat"]')).not.toBeNull()
+    expect(container.textContent).toContain('Chat')
+  })
+
+  it('刷新用第二次 GET 响应替换旧快照（两次不同响应，第二次赢）', async () => {
+    // 第一次 GET：Chat=medium；第二次 GET（刷新）：Chat=low。第二次必须赢。
+    let call = 0
+    const baseFetch = makeFetch({ snapshot: SNAPSHOT }).fetch
+    const fetchImpl = (async (input: string, init?: Readonly<{ headers?: Record<string, string>; body?: string }>) => {
+      if (init?.body !== undefined) {
+        return baseFetch(input, init)
+      }
+      call += 1
+      if (call === 1) return baseFetch(input, init)
+      // 第二次（刷新）起：Chat 变 low。
+      const snap = await baseFetch(input, init) as { json(): Promise<CollaborationModelLevelsSnapshot> }
+      const body = await snap.json()
+      return { ok: true, status: 200, json: async () => ({ ...body, entries: body.entries.map((e) => e.model === 'deepseek-chat' ? { ...e, level: 'low' } : e) }) }
+    }) as typeof baseFetch
+    await mount(makeApi(fetchImpl), fetchImpl)
+    // 首次：Chat=medium。
+    let chatRow = container.querySelector('[data-router-model-levels-model="deepseek-chat"]')!
+    expect(chatRow.getAttribute('data-router-model-levels-level')).toBe('medium')
+    // 刷新：第二次 GET 赢 → Chat=low。
+    const refresh = container.querySelector<HTMLButtonElement>('[data-router-model-levels-refresh]')!
+    await act(async () => {
+      refresh.dispatchEvent(new Event('click', { bubbles: true }))
+      await Promise.resolve()
+    })
+    await flush()
+    chatRow = container.querySelector('[data-router-model-levels-model="deepseek-chat"]')!
+    expect(chatRow.getAttribute('data-router-model-levels-level')).toBe('low')
+  })
+})
