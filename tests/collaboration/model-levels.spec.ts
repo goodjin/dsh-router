@@ -95,7 +95,7 @@ describe('读：缺文件 = 空', () => {
     expect(result.entries).toEqual([])
     expect(result.problem).toBeUndefined()
     expect(result.problemIo).toBeUndefined()
-    expect(result.path).toContain('model-levels.json')
+    expect(result.path).toContain('levels.json')
   })
 })
 
@@ -120,7 +120,7 @@ describe('写：set 后读回', () => {
     const { dir, store } = await makeStore()
     await store.set({ provider: 'b-prov', model: 'z-model', level: 'high' })
     await store.set({ provider: 'a-prov', model: 'm-model', level: 'low' })
-    const text = await (await import('node:fs/promises')).readFile(join(dir, 'collaboration', 'model-levels.json'), 'utf8')
+    const text = await (await import('node:fs/promises')).readFile(join(dir, 'levels.json'), 'utf8')
     const parsed = JSON.parse(text)
     expect(parsed.version).toBe(1)
     expect(Object.keys(parsed.levels)).toEqual(['a-prov', 'b-prov'])
@@ -138,7 +138,7 @@ describe('写：set 后读回', () => {
     expect(result.entries).toEqual([{ provider: 'p', model: 'm1', level: 'high', source: 'explicit' }])
     // 目录里只剩最终文件，没有残留临时文件
     const { readdir } = await import('node:fs/promises')
-    const names = await readdir(join(dir, 'collaboration'))
+    const names = await readdir(join(dir))
     expect(names.filter((n) => n.includes('.tmp-'))).toEqual([])
   })
 
@@ -207,8 +207,8 @@ describe('写：set 后读回', () => {
 describe('坏文件：读不抛、按空处理、写被拒', () => {
   it('坏 JSON → problem=corrupt，读不抛', async () => {
     const { dir, store } = await makeStore()
-    await (await import('node:fs/promises')).mkdir(join(dir, 'collaboration'), { recursive: true })
-    await (await import('node:fs/promises')).writeFile(join(dir, 'collaboration', 'model-levels.json'), '{not json')
+    await (await import('node:fs/promises')).mkdir(join(dir), { recursive: true })
+    await (await import('node:fs/promises')).writeFile(join(dir, 'levels.json'), '{not json')
     const result = await store.read()
     expect(result.entries).toEqual([])
     expect(result.problem).toBe('corrupt')
@@ -216,24 +216,24 @@ describe('坏文件：读不抛、按空处理、写被拒', () => {
 
   it('错版本 → corrupt', async () => {
     const { dir, store } = await makeStore()
-    await (await import('node:fs/promises')).mkdir(join(dir, 'collaboration'), { recursive: true })
-    await (await import('node:fs/promises')).writeFile(join(dir, 'collaboration', 'model-levels.json'), JSON.stringify({ version: 2, levels: {} }))
+    await (await import('node:fs/promises')).mkdir(join(dir), { recursive: true })
+    await (await import('node:fs/promises')).writeFile(join(dir, 'levels.json'), JSON.stringify({ version: 2, levels: {} }))
     const result = await store.read()
     expect(result.problem).toBe('corrupt')
   })
 
   it('坏条目（级别不在枚举）→ corrupt', async () => {
     const { dir, store } = await makeStore()
-    await (await import('node:fs/promises')).mkdir(join(dir, 'collaboration'), { recursive: true })
-    await (await import('node:fs/promises')).writeFile(join(dir, 'collaboration', 'model-levels.json'), JSON.stringify({ version: 1, levels: { p: { m: 'ultra' } } }))
+    await (await import('node:fs/promises')).mkdir(join(dir), { recursive: true })
+    await (await import('node:fs/promises')).writeFile(join(dir, 'levels.json'), JSON.stringify({ version: 1, levels: { p: { m: 'ultra' } } }))
     const result = await store.read()
     expect(result.problem).toBe('corrupt')
   })
 
   it('形状不对（levels 不是对象）→ corrupt', async () => {
     const { dir, store } = await makeStore()
-    await (await import('node:fs/promises')).mkdir(join(dir, 'collaboration'), { recursive: true })
-    await (await import('node:fs/promises')).writeFile(join(dir, 'collaboration', 'model-levels.json'), JSON.stringify({ version: 1, levels: [] }))
+    await (await import('node:fs/promises')).mkdir(join(dir), { recursive: true })
+    await (await import('node:fs/promises')).writeFile(join(dir, 'levels.json'), JSON.stringify({ version: 1, levels: [] }))
     const result = await store.read()
     expect(result.problem).toBe('corrupt')
   })
@@ -241,9 +241,9 @@ describe('坏文件：读不抛、按空处理、写被拒', () => {
   it('符号链接（最终文件是软链）→ io，读不抛、按空', async () => {
     const { dir, store } = await makeStore()
     const fsp = await import('node:fs/promises')
-    await fsp.mkdir(join(dir, 'collaboration'), { recursive: true })
+    await fsp.mkdir(join(dir), { recursive: true })
     await fsp.writeFile(join(dir, 'target.json'), '{}')
-    await symlink(join(dir, 'target.json'), join(dir, 'collaboration', 'model-levels.json'))
+    await symlink(join(dir, 'target.json'), join(dir, 'levels.json'))
     const result = await store.read()
     expect(result.entries).toEqual([])
     expect(result.problemIo).toBe('io')
@@ -251,21 +251,21 @@ describe('坏文件：读不抛、按空处理、写被拒', () => {
 
   it('corrupt 时 set 被拒（CORRUPT_RECORD，不覆盖坏文件）', async () => {
     const { dir, store } = await makeStore()
-    await (await import('node:fs/promises')).mkdir(join(dir, 'collaboration'), { recursive: true })
+    await (await import('node:fs/promises')).mkdir(join(dir), { recursive: true })
     const bad = '{not json'
-    await (await import('node:fs/promises')).writeFile(join(dir, 'collaboration', 'model-levels.json'), bad)
+    await (await import('node:fs/promises')).writeFile(join(dir, 'levels.json'), bad)
     await expect(store.set({ provider: 'p', model: 'm', level: 'high' })).rejects.toMatchObject({ code: 'CORRUPT_RECORD' })
     // 坏文件原样保留（没被覆盖）
-    const text = await (await import('node:fs/promises')).readFile(join(dir, 'collaboration', 'model-levels.json'), 'utf8')
+    const text = await (await import('node:fs/promises')).readFile(join(dir, 'levels.json'), 'utf8')
     expect(text).toBe(bad)
   })
 
   it('io 时 set 被拒（IO_ERROR）', async () => {
     const { dir, store } = await makeStore()
     const fsp = await import('node:fs/promises')
-    await fsp.mkdir(join(dir, 'collaboration'), { recursive: true })
+    await fsp.mkdir(join(dir), { recursive: true })
     await fsp.writeFile(join(dir, 'target.json'), '{}')
-    await symlink(join(dir, 'target.json'), join(dir, 'collaboration', 'model-levels.json'))
+    await symlink(join(dir, 'target.json'), join(dir, 'levels.json'))
     await expect(store.set({ provider: 'p', model: 'm', level: 'high' })).rejects.toMatchObject({ code: 'IO_ERROR' })
   })
 
@@ -275,10 +275,11 @@ describe('坏文件：读不抛、按空处理、写被拒', () => {
     // 在 dir 外建真实目录，把 collaboration 做成指向它的符号链接
     const realDir = join(dir, 'real-collab')
     await fsp.mkdir(realDir, { recursive: true })
-    await fsp.writeFile(join(realDir, 'model-levels.json'), JSON.stringify({ version: 1, levels: { p: { m: 'high' } } }))
-    await symlink(realDir, join(dir, 'collaboration'))
-    // 重新建 store（同一 dir），read 应判 io（父链符号链接）
-    const store2 = createModelLevelsStore(dir, { fs: makeCollabFs().fs })
+    await fsp.writeFile(join(realDir, 'levels.json'), JSON.stringify({ version: 1, levels: { p: { m: 'high' } } }))
+    // 把 storage 根做成指向外部的符号链接：store 根就是链接本身，read 应判 io。
+    const linkedBase = join(dir, 'linked-base')
+    await symlink(realDir, linkedBase)
+    const store2 = createModelLevelsStore(linkedBase, { fs: makeCollabFs().fs })
     const result = await store2.read()
     expect(result.entries).toEqual([])
     expect(result.problemIo).toBe('io')
@@ -289,12 +290,13 @@ describe('坏文件：读不抛、按空处理、写被拒', () => {
     const fsp = await import('node:fs/promises')
     const realDir = join(dir, 'real-collab')
     await fsp.mkdir(realDir, { recursive: true })
-    await fsp.writeFile(join(realDir, 'model-levels.json'), JSON.stringify({ version: 1, levels: {} }))
-    await symlink(realDir, join(dir, 'collaboration'))
-    const store2 = createModelLevelsStore(dir, { fs: makeCollabFs().fs })
+    await fsp.writeFile(join(realDir, 'levels.json'), JSON.stringify({ version: 1, levels: {} }))
+    const linkedBase = join(dir, 'linked-base')
+    await symlink(realDir, linkedBase)
+    const store2 = createModelLevelsStore(linkedBase, { fs: makeCollabFs().fs })
     await expect(store2.set({ provider: 'p', model: 'm', level: 'high' })).rejects.toMatchObject({ code: 'IO_ERROR' })
     // 符号链接外的文件未被写入
-    const text = await fsp.readFile(join(realDir, 'model-levels.json'), 'utf8')
+    const text = await fsp.readFile(join(realDir, 'levels.json'), 'utf8')
     expect(text).toBe(JSON.stringify({ version: 1, levels: {} }))
   })
 })

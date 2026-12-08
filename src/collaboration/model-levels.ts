@@ -8,7 +8,7 @@
  * 一并透出，界面据此显示「预填 / 默认」标记。级别值用英文 id（high/medium/low），
  * 与现有 mode/kind 参数一致，避开编码与大小写问题。
  *
- * 文件：<dataDir>/collaboration/model-levels.json（dataDir 缺省 $DSH_HOME/router，
+ * 文件：<dataDir>/levels.json（dataDir 缺省 $DSH_HOME/model-levels，
  * 与 RecordStore/RoleStore 同一个根）。形状 { version: 1, levels: { provider: { model: level } } }，
  * 只存显式条目——默认中由代码给、不落盘；预填是代码常量、永远不落盘。用户手改坏了
  * 这份文件不影响派发（读坏按空表 + 进程内告警一次），写入则被拒绝，不覆盖可能
@@ -309,8 +309,10 @@ function flatten(levels: Record<string, Record<string, ModelLevel>>): ModelLevel
 
 /** 创建模型级别存储。dataDir 缺省 $DSH_HOME/router（调用方传入解析后的 dataDir）。 */
 export function createModelLevelsStore(dataDir: string, deps: { fs?: CollaborationFs } = {}) {
-  const base = join(dataDir, 'collaboration')
-  const path = join(base, 'model-levels.json')
+  // 与独立提供方插件（@goodjin2/dsh-model-levels）共用同一份文件：
+  // 级别数据只有一份，谁写谁读都落在 <dataDir>/levels.json，不存在两套账。
+  const base = dataDir
+  const path = join(base, 'levels.json')
   const fs = deps.fs ?? nodeFs()
   const guard = new PathGuard(fs, base)
 

@@ -16,6 +16,9 @@
  * 不起引擎；存储真正做 IO 时才碰文件系统。
  */
 
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+
 import Schema from '@deepseek-ai/schemastery'
 
 import { createCollaborationRuntime } from './collaboration/runtime.ts'
@@ -180,7 +183,8 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
     getLlm: () => llmFace,
     // 按调用时读 live scFace：sessionController 晚注入也取得到；卸载后置 undefined → 取用器返回 undefined。
     modelCatalog: makeModelCatalogAccessor(() => scFace),
-    modelLevels: createModelLevelsStore(runtime.dataDir),
+    // 级别存储跟着独立提供方插件走：同一份 $DSH_HOME/model-levels/levels.json。
+    modelLevels: createModelLevelsStore(join(homedir(), '.dsh', 'model-levels')),
   }
   // 服务必须发布到根作用域：预设内部插件（tools/context 行）经 isolate 符号解析服务，
   // 只有根级 provide 才能让所有子上下文（含预设 realm）看见。ctx.provide 只发布到
