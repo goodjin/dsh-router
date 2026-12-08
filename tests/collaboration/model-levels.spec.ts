@@ -170,9 +170,37 @@ describe('写：set 后读回', () => {
     const { store } = await makeStore()
     await expect(store.set({ provider: '', model: 'm', level: 'high' })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
     await expect(store.set({ provider: 'p', model: 'm', level: 'ultra' as unknown as 'high' })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
-    await expect(store.set({ provider: 'p', model: '../escape', level: 'high' })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    await expect(store.set({ provider: 'p', model: 'm\\n', level: 'high' })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
     // 什么都没写
     expect((await store.read()).entries).toEqual([])
+  })
+
+  it('P2-11: 含斜杠的 provider/model 能存能读能删（OpenRouter 路由 id）', async () => {
+    const { store } = await makeStore()
+    // provider 含斜杠
+    await store.set({ provider: 'acp/openrouter', model: 'openai/gpt-6.2-astra', level: 'high' })
+    const read = await store.read()
+    const entry = read.entries.find((e) => e.model === 'openai/gpt-6.2-astra')
+    expect(entry).toBeDefined()
+    expect(entry!.provider).toBe('acp/openrouter')
+    expect(entry!.level).toBe('high')
+    // 删
+    await store.set({ provider: 'acp/openrouter', model: 'openai/gpt-6.2-astra', level: null })
+    expect((await store.read()).entries).toEqual([])
+  })
+
+  it('P2-11: __proto__ 键不污染 Object.prototype', async () => {
+    const { store } = await makeStore()
+    await store.set({ provider: '__proto__', model: 'polluted', level: 'high' })
+    // 不应污染 Object.prototype
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined()
+    // 能读回
+    const entry = (await store.read()).entries.find((e) => e.provider === '__proto__')
+    expect(entry).toBeDefined()
+    expect(entry!.level).toBe('high')
+    // 能删
+    await store.set({ provider: '__proto__', model: 'polluted', level: null })
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined()
   })
 })
 
@@ -239,5 +267,34 @@ describe('坏文件：读不抛、按空处理、写被拒', () => {
     await fsp.writeFile(join(dir, 'target.json'), '{}')
     await symlink(join(dir, 'target.json'), join(dir, 'collaboration', 'model-levels.json'))
     await expect(store.set({ provider: 'p', model: 'm', level: 'high' })).rejects.toMatchObject({ code: 'IO_ERROR' })
+  })
+
+  it('P2-15: collaboration 目录是符号链接 → read 判 io/合规处理', async () => {
+    const { dir } = await makeStore()
+    const fsp = await import('node:fs/promises')
+    // 在 dir 外建真实目录，把 collaboration 做成指向它的符号链接
+    const realDir = join(dir, 'real-collab')
+    await fsp.mkdir(realDir, { recursive: true })
+    await fsp.writeFile(join(realDir, 'model-levels.json'), JSON.stringify({ version: 1, levels: { p: { m: 'high' } } }))
+    await symlink(realDir, join(dir, 'collaboration'))
+    // 重新建 store（同一 dir），read 应判 io（父链符号链接）
+    const store2 = createModelLevelsStore(dir, { fs: makeCollabFs().fs })
+    const result = await store2.read()
+    expect(result.entries).toEqual([])
+    expect(result.problemIo).toBe('io')
+  })
+
+  it('P2-15: collaboration 目录是符号链接 → set 被拒（IO_ERROR，不写链接外）', async () => {
+    const { dir } = await makeStore()
+    const fsp = await import('node:fs/promises')
+    const realDir = join(dir, 'real-collab')
+    await fsp.mkdir(realDir, { recursive: true })
+    await fsp.writeFile(join(realDir, 'model-levels.json'), JSON.stringify({ version: 1, levels: {} }))
+    await symlink(realDir, join(dir, 'collaboration'))
+    const store2 = createModelLevelsStore(dir, { fs: makeCollabFs().fs })
+    await expect(store2.set({ provider: 'p', model: 'm', level: 'high' })).rejects.toMatchObject({ code: 'IO_ERROR' })
+    // 符号链接外的文件未被写入
+    const text = await fsp.readFile(join(realDir, 'model-levels.json'), 'utf8')
+    expect(text).toBe(JSON.stringify({ version: 1, levels: {} }))
   })
 })

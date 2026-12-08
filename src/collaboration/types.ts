@@ -127,7 +127,7 @@ export interface RoleStore {
 
 /** 一个坏角色文件的问题（readAll 逐文件容错跳过时记录）。 */
 export interface RoleProblem {
-  /** 文件名（= 角色 ID 主干；read(坏文件 id) 按它命中）。 */
+  /** 角色 ID 主干（= 文件名去掉 .md；read(坏文件 id) 按它命中、save 新建避让用它）。 */
   file: string
   /** 绝对路径。 */
   path: string

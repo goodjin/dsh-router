@@ -498,10 +498,10 @@ describe('角色库逐文件容错（§4.5）：坏角色围栏不拖垮其余�
     // list 只返回完好角色
     const list = await h.store.list()
     expect(list.map((r) => r.name)).toEqual(['完好角色'])
-    // problems() 列出坏文件
+    // problems() 列出坏文件（file = 文件名去掉 .md = 角色 ID 主干）
     const problems = await h.store.problems()
     expect(problems).toHaveLength(1)
-    expect(problems[0]!.file).toBe('坏角色.md')
+    expect(problems[0]!.file).toBe('坏角色')
     expect(problems[0]!.message).toBeTruthy()
   })
 
@@ -524,12 +524,10 @@ describe('角色库逐文件容错（§4.5）：坏角色围栏不拖垮其余�
   it('read(坏文件 id) → NOT_FOUND 带路径与原因', async () => {
     const h = await makeStore()
     await writeBadRoleFile(h.rolesDir, 'broken-role.md', `${ROLE_FENCE_START}\n{bad\n${ROLE_FENCE_END}\n`)
-    // readAll 把坏文件记入 problems（file = 文件名含扩展名），read(key) 按文件名匹配。
-    // 传文件名主干（不含 .md）时不命中 problems → 返回笼统 NOT_FOUND；
-    // 传完整文件名时命中 → 返回带原因的 NOT_FOUND。
-    await expect(h.store.read('broken-role.md')).rejects.toMatchObject({ code: 'NOT_FOUND' })
+    // problems.file = 文件名去掉 .md（= 角色 ID 主干），read(key) 按它命中。
+    await expect(h.store.read('broken-role')).rejects.toMatchObject({ code: 'NOT_FOUND' })
     try {
-      await h.store.read('broken-role.md')
+      await h.store.read('broken-role')
     } catch (e) {
       expect((e as Error).message).toContain('角色文件损坏')
       expect((e as Error).message).toContain('broken-role.md')
@@ -542,6 +540,37 @@ describe('角色库逐文件容错（§4.5）：坏角色围栏不拖垮其余�
     // 新建一个角色，其派生 id 不应是 taken-id
     const saved = await h.store.save({ name: '新角色', description: '职责' })
     expect(saved.id).not.toBe('taken-id')
+  })
+
+  it('P1-10: 损坏文件名主干 == 派生 id 时，新建同角色不覆盖坏文件', async () => {
+    const h = await makeStore()
+    // deriveRoleId('新角色') 产生一个带 hex 后缀的 id，用它做坏文件名主干
+    const derivedId = deriveRoleId('新角色')
+    await writeBadRoleFile(h.rolesDir, `${derivedId}.md`, `${ROLE_FENCE_START}\n{bad json\n${ROLE_FENCE_END}\n`)
+    // 新建一个名为「新角色」的角色，派生 id 也是 derivedId
+    const saved = await h.store.save({ name: '新角色', description: '新职责' })
+    // id 应避让为 derivedId-2
+    expect(saved.id).toBe(`${derivedId}-2`)
+    // 坏文件原样保留，不被覆盖
+    const text = await readFile(join(h.rolesDir, `${derivedId}.md`), 'utf8')
+    expect(text).toContain('{bad json')
+  })
+
+  it('P2-14: 坏文件修复后 problems() 清空', async () => {
+    const h = await makeStore()
+    await writeBadRoleFile(h.rolesDir, 'fixable.md', `${ROLE_FENCE_START}\n{bad\n${ROLE_FENCE_END}\n`)
+    expect((await h.store.problems()).length).toBe(1)
+    // 修复文件（写入合法角色围栏）
+    await writeFile(join(h.rolesDir, 'fixable.md'), `${ROLE_FENCE_START}\n{"id":"fixable","name":"fixable"}\n${ROLE_FENCE_END}\n`, 'utf8')
+    expect((await h.store.problems()).length).toBe(0)
+  })
+
+  it('P2-14: 坏文件删除后 problems() 清空', async () => {
+    const h = await makeStore()
+    await writeBadRoleFile(h.rolesDir, 'removable.md', `${ROLE_FENCE_START}\n{bad\n${ROLE_FENCE_END}\n`)
+    expect((await h.store.problems()).length).toBe(1)
+    await rm(join(h.rolesDir, 'removable.md'))
+    expect((await h.store.problems()).length).toBe(0)
   })
 
   it('save 按 id 更新坏文件 → NOT_FOUND（不覆盖用户想修复的文件）', async () => {
@@ -581,6 +610,6 @@ describe('角色库逐文件容错（§4.5）：坏角色围栏不拖垮其余�
     const problems = await h.store.problems()
     expect(problems).toHaveLength(2)
     const files = problems.map((p) => p.file).sort()
-    expect(files).toEqual(['坏1.md', '坏2.md'])
+    expect(files).toEqual(['坏1', '坏2'])
   })
 })

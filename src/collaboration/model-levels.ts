@@ -93,7 +93,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-/** 校验一个 (provider, model) 对：去两端空白后非空、无空字节、无路径分隔符。 */
+/** 校验一个 (provider, model) 对：去两端空白后非空、无空字节、无反斜杠、无超过 200 字符。允许正斜杠（OpenRouter 路由 id 如 openai/gpt-6.2-astra）。 */
 function validatePair(rawProvider: unknown, rawModel: unknown): { provider: string; model: string } | undefined {
   if (typeof rawProvider !== 'string' || typeof rawModel !== 'string') return undefined
   const provider = rawProvider.trim()
@@ -101,7 +101,7 @@ function validatePair(rawProvider: unknown, rawModel: unknown): { provider: stri
   if (provider === '' || model === '') return undefined
   if (provider.length > 200 || model.length > 200) return undefined
   if (provider.includes('\0') || model.includes('\0')) return undefined
-  if (provider.includes('/') || provider.includes('\\') || model.includes('/') || model.includes('\\')) return undefined
+  if (provider.includes('\\') || model.includes('\\')) return undefined
   return { provider, model }
 }
 
@@ -249,12 +249,12 @@ function parseFile(text: string): ModelLevelsFile {
   }
   const levels = parsed['levels']
   if (!isRecord(levels)) throw new CollaborationError('CORRUPT_RECORD', '标签文件的 levels 不是对象')
-  const normalized: Record<string, Record<string, ModelLevel>> = {}
+  const normalized: Record<string, Record<string, ModelLevel>> = Object.create(null)
   for (const [rawProvider, models] of Object.entries(levels)) {
     const pair = validatePair(rawProvider, rawProvider)
     if (pair === undefined) throw new CollaborationError('CORRUPT_RECORD', `标签文件提供方名非法: ${rawProvider}`)
     if (!isRecord(models)) throw new CollaborationError('CORRUPT_RECORD', `标签文件 ${rawProvider} 下的模型表不是对象`)
-    const table: Record<string, ModelLevel> = {}
+    const table: Record<string, ModelLevel> = Object.create(null)
     for (const [rawModel, level] of Object.entries(models)) {
       const entry = validatePair(pair.provider, rawModel)
       if (entry === undefined) throw new CollaborationError('CORRUPT_RECORD', `标签文件模型名非法: ${rawProvider}/${rawModel}`)
@@ -268,11 +268,11 @@ function parseFile(text: string): ModelLevelsFile {
 
 /** 序列化：按 provider、model 排序，同一份内容永远同一份字节。 */
 function serializeFile(file: ModelLevelsFile): string {
-  const levels: Record<string, Record<string, ModelLevel>> = {}
+  const levels: Record<string, Record<string, ModelLevel>> = Object.create(null)
   for (const provider of Object.keys(file.levels).sort()) {
     const table = file.levels[provider]
     if (table === undefined) continue
-    const sorted: Record<string, ModelLevel> = {}
+    const sorted: Record<string, ModelLevel> = Object.create(null)
     for (const model of Object.keys(table).sort()) {
       const level = table[model]
       if (level !== undefined) sorted[model] = level
@@ -333,6 +333,7 @@ export function createModelLevelsStore(dataDir: string, deps: { fs?: Collaborati
     /** 现读不缓存：文件不存在 = 空；坏 JSON/版本/形状/枚举/键 → corrupt；其它读错误 → io。读不抛。 */
     async read(): Promise<ModelLevelsRead> {
       try {
+        await guard.assertDirChain(path) // 父链符号链接防护
         await guard.assertRegularFile(path, '模型能力级别文件')
         const text = await fs.readFile(path)
         try {
@@ -406,11 +407,11 @@ export function createModelLevelsStore(dataDir: string, deps: { fs?: Collaborati
           throw new CollaborationError('IO_ERROR', `模型能力级别文件不可读，拒绝写入: ${path}${current.ioReason === undefined ? '' : `（${current.ioReason}）`}`)
         }
         // 从读到的显式表重建（保证未动过的其它条目原样保留、序列化稳定）。
-        const levels: Record<string, Record<string, ModelLevel>> = {}
+        const levels = Object.create(null) as Record<string, Record<string, ModelLevel>>
         for (const entry of current.entries) {
           let table = levels[entry.provider]
           if (table === undefined) {
-            table = {}
+            table = Object.create(null) as Record<string, ModelLevel>
             levels[entry.provider] = table
           }
           table[entry.model] = entry.level
@@ -430,6 +431,7 @@ export function createModelLevelsStore(dataDir: string, deps: { fs?: Collaborati
           table[pair.model] = input.level
         }
         const file: ModelLevelsFile = { version: FILE_VERSION, levels }
+        await guard.assertDirChain(path) // 父链符号链接防护：写前校验
         await atomicWrite(fs, path, serializeFile(file))
         return { entry: effectiveLevelOf(pair.provider, pair.model, input.level), file }
       })
