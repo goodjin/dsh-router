@@ -130,10 +130,13 @@ function isModelLevel(value: unknown): value is ModelLevel {
  * - acp:acp-trae-cn/minimax-m4、acp:acp-trae-cn/glm-5.3：dsh-trae-cn/cordis.patch.yml 挂载行
  *   models: []（空占位，真实清单 entry 挂载时读 state.vscdb 覆盖，用 src/trae-cn/models.ts 的
  *   FALLBACK_MODELS 兜底）；FALLBACK_MODELS 含 minimax-m4、glm-5.3。静态核实为真。
- * - acp:acp-qoder-global/gmodel、acp:acp-qodercn/gmodel：qoder/cordis.patch.yml 挂载行 models
- *   白名单含 gmodel（GLM-5.3 x0.8）；qodercn/cordis.patch.yml 同。静态核实为真。
- *   别名换绑风险：上游把「最新」编成别名（model-tiers.ts 头注释已记过），上游换绑会静默
+ * - acp:acp-qoder-global/gmodel、acp:acp-qoder-global/kmodel_latest：qoder/cordis.patch.yml 挂载行 models
+ *   白名单含 gmodel（GLM-5.3 x0.8，第 46 行）、kmodel_latest（Kimi-K3.1-Pro x1，第 67 行）。
+ *   静态核实为真。别名换绑风险：上游把「最新/推荐」编成别名（gmodel→GLM-5.3、
+ *   kmodel_latest→Kimi-K3.1-Pro；model-tiers.ts 头注释已记过），上游换绑会让预填静默
  *   错档——界面始终显示预填值、用户可覆盖，列为已知风险而非再加机制。
+ * - acp:acp-qodercn/gmodel、acp:acp-qodercn/kmodel_latest：qodercn/cordis.patch.yml 挂载行
+ *   models 白名单含 gmodel、kmodel_latest（第 103 行）。静态核实为真；别名换绑风险同 qoder。
  * - acp:acp-codex-global/gpt-6-astra：dsh-codex/cordis.patch.yml 挂载行 models 含 gpt-6-astra。
  *   静态核实为真。
  * - acp:grok-global/grok-4.7：dsh-grok/cordis.patch.yml 挂载行 models 第一条即 grok-4.7。
@@ -148,8 +151,9 @@ function isModelLevel(value: unknown): value is ModelLevel {
  * - acp:acp-qwen-office/qwen4-max：qwen-office/cordis.patch.yml 挂载行 models 含 qwen4-max。
  *   静态核实为真。
  * - acp:acp-trae-cn/mimo-v2.6-pro：trae-cn FALLBACK_MODELS 含 mimo-v2.6-pro。静态核实为真。
- * - acp:acp-workbuddy/mimo-v2.6-pro：workbuddy/cordis.patch.yml 挂载行 models 含
- *   mimo-v2.6-pro。静态核实为真。
+ * - acp:acp-workbuddy/mimo-v2.6-pro、acp:acp-workbuddy/hy4std：workbuddy/cordis.patch.yml 挂载行
+ *   models 白名单含 mimo-v2.6-pro、hy4std（第 36 行；WorkBuddy 的 Hy4 即 hy4std，用户原话
+ *   「hy=hy4」）。hy4free 不在昨天的池里 → 默认中。静态核实为真。
  * - acp:acp-qodercn/jmodel、qmodel_latest：qodercn/cordis.patch.yml 挂载行 models 含 jmodel
  *   （Step-5-Preview）、qmodel_latest（Qwen4-Max）。静态核实为真。
  */
@@ -164,7 +168,9 @@ export const PRESET_MODEL_LEVELS: Readonly<Record<'high' | 'low', ReadonlyArray<
     ['acp:acp-trae-cn', 'glm-5.3'],
     ['acp:acp-trae-cn', 'minimax-m4'],
     ['acp:acp-qoder-global', 'gmodel'],
+    ['acp:acp-qoder-global', 'kmodel_latest'],
     ['acp:acp-qodercn', 'gmodel'],
+    ['acp:acp-qodercn', 'kmodel_latest'],
     ['acp:acp-codex-global', 'gpt-6-astra'],
     ['acp:grok-global', 'grok-4.7'],
   ],
@@ -178,6 +184,7 @@ export const PRESET_MODEL_LEVELS: Readonly<Record<'high' | 'low', ReadonlyArray<
     ['acp:acp-trae-cn', 'step-5-preview'],
     ['acp:acp-trae-cn', 'qwen4-max'],
     ['acp:acp-workbuddy', 'mimo-v2.6-pro'],
+    ['acp:acp-workbuddy', 'hy4std'],
     ['acp:acp-qodercn', 'jmodel'],
     ['acp:acp-qodercn', 'qmodel_latest'],
   ],
