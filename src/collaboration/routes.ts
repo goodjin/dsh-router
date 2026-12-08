@@ -432,27 +432,48 @@ export function registerCollaborationRoutes(
           catalogUnavailable = true
         }
       }
-      // 目录里的可路由对：source 由显式/预填/默认决定（effectiveLevelOf 现算现读）。
-      const routable: ModelLevelEntryWithNames[] = []
+      // ── 按 (provider, model) 唯一合并：可路由目录 ∪ 显式标签 ∪ 已安装 provider 的预填对 ──
+      // 规则（顺序即优先级，显式覆盖目录、预填只补目录没有的）：
+      //   1) 目录里的可路由对：routable=true，带 providerName/modelName；
+      //   2) 显式标签：覆盖同键的目录条目（保留 routable 标志与名称），其余新增（routable=false）；
+      //   3) 已安装 provider 的预填对：只补目录/显式都没有的键，routable 按是否在目录给。
+      // 这样同一 (provider, model) 只出一条，不再出现「目录一条 + 显式一条」的重复。
+      const pairKey = (provider: string, model: string): string => `${provider}\0${model}`
+      // 目录键集合（用于判 routable）：目录里出现过的 (provider, model)。
+      const catalogKeys = new Set<string>()
+      // 已合并条目：key → 条目（带 routable）。
+      const merged = new Map<string, ModelLevelEntryWithNames>()
+      // 1) 目录可路由对。
       for (const group of catalogGroups) {
         const providerName = typeof group.name === 'string' && group.name !== '' ? group.name : group.id
         if (!Array.isArray(group.models)) continue
         for (const model of group.models) {
           if (model === null || typeof model !== 'object' || typeof model.id !== 'string' || typeof model.name !== 'string') continue
-          routable.push(withNames(effectiveLevelOf(group.id, model.id, undefined), providerName, model.name))
+          catalogKeys.add(pairKey(group.id, model.id))
+          merged.set(pairKey(group.id, model.id), withNames(effectiveLevelOf(group.id, model.id, undefined), providerName, model.name))
         }
       }
-      // 显式标签（含 provider 不在目录的：面板要显示「已设置但不在可路由目录」）。
-      const explicit: ModelLevelEntryWithNames[] = read.entries.map(e => withNames(e, e.provider, e.model))
-      // 已安装 provider 的预填对（目录里没有的补上；目录里的已由 routable 覆盖）。
-      const preset: ModelLevelEntryWithNames[] = []
-      const seen = new Set(routable.map(e => `${e.provider}\0${e.model}`))
-      for (const [provider, model] of [...presetPairs('high', [...installed]), ...presetPairs('low', [...installed])]) {
-        if (seen.has(`${provider}\0${model}`)) continue
-        seen.add(`${provider}\0${model}`)
-        preset.push(withNames(effectiveLevelOf(provider, model, undefined), provider, model))
+      // 2) 显式标签（覆盖同键目录条目；保留其 routable 与名称）。显式对里不在目录的标 routable=false。
+      //    名称回落：显式条目自带 providerName/modelName（GET 应答里 read.entries 已带）。
+      for (const e of read.entries) {
+        const key = pairKey(e.provider, e.model)
+        const existing = merged.get(key)
+        const entry = withNames(e, e.provider, e.model)
+        if (existing !== undefined) {
+          // 显式级别覆盖目录；routable 与名称保留目录的（目录里的才是「可路由、有真实名称」）。
+          merged.set(key, { ...entry, providerName: existing.providerName, modelName: existing.modelName })
+        } else {
+          merged.set(key, entry)
+        }
       }
-      const entries = [...routable, ...explicit, ...preset]
+      // 3) 已安装 provider 的预填对：只补合并结果里还没有的键（目录/显式都没覆盖才补）。
+      for (const [provider, model] of [...presetPairs('high', [...installed]), ...presetPairs('low', [...installed])]) {
+        const key = pairKey(provider, model)
+        if (merged.has(key)) continue
+        merged.set(key, withNames(effectiveLevelOf(provider, model, undefined), provider, model))
+      }
+      // 给每条按「是否在目录」补 routable 两态（显式覆盖目录的同键仍 routable=true；只在显式/预填里的 false）。
+      const entries = [...merged.values()].map((entry) => ({ ...entry, routable: catalogKeys.has(pairKey(entry.provider, entry.model)) }))
       const body = {
         path: read.path,
         catalogUnavailable,

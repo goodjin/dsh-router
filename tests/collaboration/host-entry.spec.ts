@@ -283,3 +283,77 @@ describe('routerCollaboration 重挂', () => {
     )
   })
 })
+
+// d92c3002 P1-1：真实入口目录接线——face 必须按**调用时**取 modelCatalog，不能把 apply 当刻
+// 的（通常 undefined）目录冻进闭包。覆盖三种现场：①注入时已就绪；②晚到（重启后模型行逐个注册）；
+// ③卸载后不残留旧引用（取用器返回 undefined）。这条测试在旧 toModelCatalogFace(undefined) 实现上会失败。
+describe('P1-1 modelCatalog 取用器按调用时取值', () => {
+  interface Catalog { groups: unknown[]; routableProviders: string[]; failures: unknown[] }
+  function catalogFace(catalog: Catalog) {
+    return { modelCatalog: () => Promise.resolve(catalog) }
+  }
+
+  it('apply 后先取是 undefined；sessionController 晚注入后取用器读到当前目录', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'router-catalog-late-'))
+    seededRoots.push(dir)
+    const provided: Array<[string, unknown]> = []
+    const injected: Array<{ sessionController?: unknown }> = []
+    // 捕获 entry 注册的 sessionController inject 回调，便于「晚到」时手动再触发一次。
+    let scInjectCb: ((child: unknown) => unknown) | undefined
+    const ctx = {
+      provide(name: string, value: unknown) { provided.push([name, value]); return () => {} },
+      effect: () => () => {},
+      inject(names: string[], cb: (child: unknown) => unknown) {
+        if (names.includes('sessionController')) scInjectCb = cb
+        // apply 时先给一个不含 sessionController 的 child。
+        cb(injected[injected.length - 1] ?? {})
+        return { dispose() {} }
+      },
+    }
+    const dispose = entryApply(ctx as never, { dataDir: dir })
+    const face = provided.find(([n]) => n === 'routerCollaboration')![1] as {
+      modelCatalog?: () => Promise<unknown> | undefined
+    }
+    // 注入前：取用器存在但读不到目录（sessionController 缺席）。
+    expect(typeof face.modelCatalog).toBe('function')
+    expect(await face.modelCatalog!()).toBeUndefined()
+    // 晚到：模型行逐个注册 → 宿主再次注入带 sessionController 的 child（触发 inject 回调）。
+    const catalog: Catalog = { groups: [{ id: 'g1', models: [{ id: 'm1' }] }], routableProviders: ['g1'], failures: [] }
+    injected.push({ sessionController: catalogFace(catalog) })
+    scInjectCb!(injected[injected.length - 1]) // 用最新 child 触发一次回调（晚到现场）
+    // 取用器按调用时读 live scFace → 读到当前目录（经 face 包装取到内层 modelCatalog 结果）。
+    const wrapped = await face.modelCatalog!() as { modelCatalog: () => Promise<Catalog> } | undefined
+    expect(wrapped).toBeDefined()
+    expect(await wrapped!.modelCatalog()).toEqual(catalog)
+    dispose()
+    // 卸载后：scFace 置空 → 取用器返回 undefined，不残留旧引用。
+    expect(await face.modelCatalog!()).toBeUndefined()
+  })
+
+  it('注入时已就绪：apply 后即可读到目录', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'router-catalog-ready-'))
+    seededRoots.push(dir)
+    const provided: Array<[string, unknown]> = []
+    const catalog: Catalog = { groups: [], routableProviders: [], failures: [] }
+    const ctx = {
+      provide(name: string, value: unknown) { provided.push([name, value]); return () => {} },
+      effect: () => () => {},
+      inject(_names: string[], cb: (child: unknown) => unknown) {
+        cb({ sessionController: catalogFace(catalog) }) // 注入时已就绪
+        return { dispose() {} }
+      },
+    }
+    const dispose = entryApply(ctx as never, { dataDir: dir })
+    // entryApply 后台种入角色；等它落盘再让 afterAll 删临时目录，避免清理与写文件竞态。
+    const face0 = provided.find(([n]) => n === 'routerCollaboration')![1] as { roles: { list(): Promise<unknown[]> } }
+    await waitUntil(async () => (await face0.roles.list()).length >= PRESET_ROLE_TEMPLATES.length)
+    const face = provided.find(([n]) => n === 'routerCollaboration')![1] as {
+      modelCatalog?: () => Promise<unknown> | undefined
+    }
+    const wrapped = await face.modelCatalog!() as { modelCatalog: () => Promise<Catalog> } | undefined
+    expect(wrapped).toBeDefined()
+    expect(await wrapped!.modelCatalog()).toEqual(catalog)
+    dispose()
+    expect(await face.modelCatalog!()).toBeUndefined()
+  })
+})

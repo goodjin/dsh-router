@@ -1090,3 +1090,163 @@ describe('dispatch quota filter — 派发前额度预判（W2）', () => {
     expect(result.quota?.skipped).toEqual([{ provider: 'g1', model: 'm2', reason: 'balance', observed: 10 }])
   })
 })
+
+// d92c3002 P1-2/3/4、P2-12：目录与标签均由依赖注入，不绕到真实配置。
+describe('review regressions: level dispatch', () => {
+  async function fixture(pairs: Array<[string, string]>, entries: Array<{provider: string; model: string; level: 'high' | 'medium' | 'low'}> = [], insufficient: string[] = []) {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '测试职责' })
+    const runs = new Map<string, import('../../src/collaboration/model-switch.ts').ChildModelRun>()
+    const read = vi.fn(modelLevelsStore(entries).read)
+    const startActivation = vi.fn(async () => ({ childId: 'review-child' }))
+    const tool = buildDispatchTool({ records, roles, childModelRuns: runs, random: () => 0,
+      modelCatalog: dispatchableCatalog(pairs), modelLevels: { read },
+      modelQuotas: { judge: async (_p: string, m: string) => insufficient.includes(m) ? { insufficient: 'balance', observed: 0 } : 'sufficient' } as QuotaService,
+      subagents: { startActivation },
+    })
+    return { tool, runs, read, startActivation, records }
+  }
+
+  it('P1-2 ghost不派，也不进回退链；只从目录退到中', async () => {
+    const f = await fixture([['live', 'good']], [{ provider: 'not-installed', model: 'ghost', level: 'high' }])
+    const result = await run(f.tool, { ...BASE_ARGS, level: 'high' })
+    expect(result).toMatchObject({ model: { provider: 'live', model: 'good' } })
+    expect(f.runs.get('review-child')?.sequence).toEqual([{ provider: 'live', model: 'good' }])
+  })
+
+  it('P1-2 隐藏、failures与missing均剔除；退让保留归因，未安装不报', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '测试' })
+    const listProviders = vi.fn(() => [{ id: 'hidden' }, { id: 'live' }])
+    const llm = { listProviders, resolveModelInfo: async () => ({}) }
+    const tool = buildDispatchTool({ records, roles, llm: () => llm,
+      modelCatalog: modelCatalog({ groups: [{ id: 'live', models: [{ id: 'good' }] }], routableProviders: ['live'], failures: [{ id: 'failed' }] }),
+      modelLevels: modelLevelsStore(['hidden', 'failed', 'live', 'absent'].map((provider) => ({ provider, model: 'gone', level: 'high' }))),
+      subagents: fakeSubagents().face,
+    })
+    const result = await run(tool, { ...BASE_ARGS, level: 'high' })
+    expect(result).toMatchObject({ model: { provider: 'live', model: 'good' }, level: { fallback: { reason: 'no-routable', skipped: [
+      { provider: 'hidden', model: 'gone', cause: 'provider-empty', reason: 'provider-empty' },
+      { provider: 'failed', model: 'gone', cause: 'provider-empty', reason: 'provider-empty' },
+      { provider: 'live', model: 'gone', cause: 'missing', reason: 'missing' },
+    ] } } })
+    expect(result).not.toHaveProperty('catalog')
+    expect(listProviders).toHaveBeenCalledTimes(1)
+  })
+
+  it('P1-2 两级目录均空则拒绝且不建任务、不派子会话', async () => {
+    const f = await fixture([], [{ provider: 'absent', model: 'ghost', level: 'high' }])
+    await expect(run(f.tool, { ...BASE_ARGS, level: 'high' })).rejects.toThrow('没有任何可路由')
+    expect(f.startActivation).not.toHaveBeenCalled()
+    expect(await f.records.list('root-1')).toEqual([])
+  })
+
+  // d92c3002 P1-1：目录读不到（problem）与目录能读但全部不可路由，要给出不同文案，
+  // 且两种都在建任务之前拒绝（不留孤儿任务）。
+  it('P1-1 目录读不到（缺席）→ 文案说明「目录为空/服务未就绪」而非级别选错，且不建任务', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '测试职责' })
+    const startActivation = vi.fn(async () => ({ childId: 'review-child' }))
+    // deps.modelCatalog 缺席 → readDispatchCatalog 返回 problem:'absent'
+    const tool = buildDispatchTool({ records, roles, childModelRuns: new Map(), random: () => 0,
+      modelLevels: modelLevelsStore([]), subagents: { startActivation },
+    } as never)
+    let message = ''
+    try { await run(tool, { ...BASE_ARGS, level: 'high' }) } catch (error) { message = error instanceof Error ? error.message : String(error) }
+    expect(message).toContain('模型目录为空或当前全部不可路由')
+    expect(message).toContain('而非级别选错')
+    expect(message).not.toContain('没有任何可路由的模型')
+    expect(startActivation).not.toHaveBeenCalled()
+    // 拒绝发生在建任务之前：root-1 下没有自动建的孤儿任务。
+    expect(await records.list('root-1')).toEqual([])
+  })
+
+  it('P1-1 目录能读但形状不对（problem:shape）→ 同样归为「目录为空」并拒绝，不建任务', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '测试职责' })
+    const startActivation = vi.fn(async () => ({ childId: 'review-child' }))
+    // modelCatalog() 返回非对象（数组）→ parseModelCatalog problem:'shape'
+    const tool = buildDispatchTool({ records, roles, childModelRuns: new Map(), random: () => 0,
+      modelCatalog: modelCatalog({ groups: 'not-an-array', routableProviders: [] } as never), modelLevels: modelLevelsStore([]), subagents: { startActivation },
+    } as never)
+    let message = ''
+    try { await run(tool, { ...BASE_ARGS, level: 'high' }) } catch (error) { message = error instanceof Error ? error.message : String(error) }
+    expect(message).toContain('模型目录为空或当前全部不可路由')
+    expect(startActivation).not.toHaveBeenCalled()
+    expect(await records.list('root-1')).toEqual([])
+  })
+
+  it('P1-1 目录能读但全部不可路由 → 文案是「没有任何可路由的模型」，不建任务', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '测试职责' })
+    const startActivation = vi.fn(async () => ({ childId: 'review-child' }))
+    // 目录有组但 routableProviders 为空 → problem===undefined、全部不可路由
+    const tool = buildDispatchTool({ records, roles, childModelRuns: new Map(), random: () => 0,
+      modelCatalog: modelCatalog({ groups: [{ id: 'g1', models: [{ id: 'm1' }] }], routableProviders: [] }),
+      modelLevels: modelLevelsStore([]), subagents: { startActivation },
+    } as never)
+    let message = ''
+    try { await run(tool, { ...BASE_ARGS, level: 'high' }) } catch (error) { message = error instanceof Error ? error.message : String(error) }
+    expect(message).toContain('没有任何可路由的模型')
+    expect(message).not.toContain('宿主模型目录服务未就绪')
+    expect(startActivation).not.toHaveBeenCalled()
+    expect(await records.list('root-1')).toEqual([])
+  })
+
+  it('P1-2 预填离线候选不进入回退链', async () => {
+    const f = await fixture([['acp:acp-zcode', 'GLM-5.3']])
+    const result = await run(f.tool, { ...BASE_ARGS, level: 'high' })
+    expect(f.runs.get('review-child')?.sequence).toEqual([{ provider: 'acp:acp-zcode', model: 'GLM-5.3' }])
+    expect(result).toMatchObject({ catalog: { skipped: [{ provider: 'acp:acp-zcode', model: 'glm-5.4', reason: 'missing' }] } })
+  })
+
+  it.each(['low', 'medium'] as const)('P1-3 预填high显式%s后不留在high，标签只读一次', async (level) => {
+    const f = await fixture([['acp:acp-zcode', 'GLM-5.3'], ['p', 'h']], [
+      { provider: 'acp:acp-zcode', model: 'GLM-5.3', level }, { provider: 'p', model: 'h', level: 'high' },
+    ])
+    await run(f.tool, { ...BASE_ARGS, level: 'high' })
+    expect(f.runs.get('review-child')?.sequence).toEqual([{ provider: 'p', model: 'h' }])
+    expect(f.read).toHaveBeenCalledTimes(1)
+  })
+
+  it('P1-4 全high额度不足退medium，保留额度原因与观测值', async () => {
+    const f = await fixture([['p', 'h'], ['p', 'm']], [{ provider: 'p', model: 'h', level: 'high' }], ['h'])
+    const result = await run(f.tool, { ...BASE_ARGS, level: 'high' })
+    expect(result).toMatchObject({ model: { model: 'm' }, level: { requested: 'high', used: 'medium', fallback: {
+      reason: 'no-quota-sufficient', skipped: [{ provider: 'p', model: 'h', cause: 'quota', reason: 'balance', observed: 0 }],
+    } } })
+    expect(result).not.toHaveProperty('quota')
+  })
+
+  it('P1-4 中档也不足时从中档忽略额度；不回high', async () => {
+    const f = await fixture([['p', 'h'], ['p', 'm']], [{ provider: 'p', model: 'h', level: 'high' }], ['h', 'm'])
+    expect(await run(f.tool, { ...BASE_ARGS, level: 'high' })).toMatchObject({ model: { model: 'm' }, level: { used: 'medium' }, quota: { allSkipped: true, skipped: [{ model: 'm', reason: 'balance', observed: 0 }] } })
+  })
+
+  it('P1-4 中档为空而high全不足，回原档忽略额度并说明', async () => {
+    const f = await fixture([['p', 'h']], [{ provider: 'p', model: 'h', level: 'high' }], ['h'])
+    const result = await run(f.tool, { ...BASE_ARGS, level: 'high' })
+    expect(result).toMatchObject({ model: { model: 'h' }, level: { used: 'high', note: expect.stringContaining('中') }, quota: { allSkipped: true } })
+    expect(result).not.toHaveProperty('level.fallback')
+  })
+
+  it('P2-12 返回嵌套level且source来自洗牌后的实际模型，符合输出schema', async () => {
+    const f = await fixture([['p', 'default'], ['p', 'explicit']], [{ provider: 'p', model: 'explicit', level: 'medium' }])
+    const result = await run(f.tool, BASE_ARGS)
+    expect(result).toMatchObject({ model: { model: 'explicit' }, level: { requested: 'medium', used: 'medium', source: 'explicit' } })
+    // 递归验证本工具使用的 JSON schema 子集，尤其 additionalProperties:false。
+    const check = (schema: any, value: any): void => {
+      if (schema.type === 'object') {
+        expect(value).toBeTypeOf('object')
+        for (const key of schema.required ?? []) expect(value).toHaveProperty(key)
+        for (const [key, item] of Object.entries(value)) {
+          if (schema.additionalProperties === false) expect(schema.properties).toHaveProperty(key)
+          if (schema.properties?.[key]) check(schema.properties[key], item)
+        }
+      } else if (schema.type === 'array') { expect(Array.isArray(value)).toBe(true); value.forEach((v: unknown) => check(schema.items, v)) }
+      else if (schema.type) expect(typeof value).toBe(schema.type)
+      if (schema.enum) expect(schema.enum).toContain(value)
+    }
+    check(f.tool.output!.schema, result)
+  })
+})

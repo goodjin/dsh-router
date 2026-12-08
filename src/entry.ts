@@ -67,10 +67,20 @@ interface SessionControllerFace {
   modelCatalog(): Promise<unknown>
 }
 
-/** 派发用的宿主模型目录取用器（sessionController.modelCatalog 的可选包装）。 */
-const toModelCatalogFace = (sc: SessionControllerFace | undefined): (() => ModelCatalogReaderFace | undefined) | undefined => {
-  if (sc === undefined) return undefined
-  return () => ({ modelCatalog: () => sc.modelCatalog() })
+/**
+ * 稳定的「取用器工厂」：face 始终暴露一个**按调用时**读取 scFace 的函数，而不是构造时
+ * 把当时的 scFace（通常 undefined）冻进闭包。这样 sessionController 晚于 face 构造注入
+ * （重启后模型行逐个注册的常态）也能取到目录。取用器在调用时读 live scFace：
+ * - 已注入 → 返回真实目录面；
+ * - 未注入 / 已被卸载置空 → 返回 undefined（派发据此拒绝，不留旧引用）。
+ * 服务卸载时把 scFace 置 undefined，旧取用器随即返回 undefined，不再残留旧服务引用。
+ */
+const makeModelCatalogAccessor = (getSc: () => SessionControllerFace | undefined): (() => ModelCatalogReaderFace | undefined) | undefined => {
+  return () => {
+    const sc = getSc()
+    if (sc === undefined || typeof sc.modelCatalog !== 'function') return undefined
+    return { modelCatalog: () => sc.modelCatalog() }
+  }
 }
 
 /** 根服务对外暴露的面（tools/context 行经作用域链取用）。 */
@@ -168,7 +178,8 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
     modelBreakers,
     modelQuotas,
     getLlm: () => llmFace,
-    modelCatalog: toModelCatalogFace(scFace),
+    // 按调用时读 live scFace：sessionController 晚注入也取得到；卸载后置 undefined → 取用器返回 undefined。
+    modelCatalog: makeModelCatalogAccessor(() => scFace),
     modelLevels: createModelLevelsStore(runtime.dataDir),
   }
   // 服务必须发布到根作用域：预设内部插件（tools/context 行）经 isolate 符号解析服务，
@@ -301,6 +312,9 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
     if (disposed) return
     disposed = true
     watcher.abort()
+    // 撤销旧服务引用：scFace/llmFace 置空，face 上的取用器随即返回 undefined，不再残留旧引用。
+    scFace = undefined
+    llmFace = undefined
     for (const off of offs) {
       try {
         off()
