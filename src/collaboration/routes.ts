@@ -24,8 +24,39 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
 
-import { CollaborationError, type RecordQuery, type RecordStore, type RoleStore } from './types.ts'
+import { CollaborationError, type RecordQuery, type RecordStore, type RoleProblem, type RoleStore } from './types.ts'
 import type { RouterPromptService } from './router-prompt.ts'
+import {
+  createModelLevelsStore,
+  effectiveLevelOf,
+  presetPairs,
+  type ModelLevel,
+  type ModelLevelEntry,
+  type ModelLevelsRead,
+} from './model-levels.ts'
+
+/**
+ * GET model-levels 应答里的一个条目：在生效结果上带显示名。
+ * `ModelLevelEntry`（model-levels.ts）不带名字；这里按「provider 有名字就用名字、
+ * 否则回落 id」补出，面板直接渲染。
+ */
+type ModelLevelEntryWithNames = ModelLevelEntry & { providerName: string; modelName: string }
+
+/** 给生效条目补显示名（缺省回落 id；GET 应答统一形状）。 */
+function withNames(
+  entry: ModelLevelEntry,
+  providerName: string,
+  modelName: string,
+): ModelLevelEntryWithNames {
+  return {
+    provider: entry.provider,
+    model: entry.model,
+    level: entry.level,
+    source: entry.source,
+    providerName: providerName === '' ? entry.provider : providerName,
+    modelName: modelName === '' ? entry.model : modelName,
+  }
+}
 
 /** 三条路由前缀（与客户端 api 一侧逐字对齐）。 */
 export const COLLABORATION_RECORDS_PATH = '/router/collaboration/records'
@@ -33,6 +64,10 @@ export const COLLABORATION_RECORD_PATH = '/router/collaboration/record'
 export const COLLABORATION_ROLES_PATH = '/router/collaboration/roles'
 export const COLLABORATION_MODELS_PATH = '/router/collaboration/models'
 export const COLLABORATION_PROMPT_PATH = '/router/collaboration/prompt'
+/** 模型能力级别（GET 一次读全部 / PUT 单条改；§3.5）。 */
+export const COLLABORATION_MODEL_LEVELS_PATH = '/router/collaboration/model-levels'
+/** 坏角色文件清单（只读；不改 GET /roles 响应）。 */
+export const COLLABORATION_ROLE_PROBLEMS_PATH = '/router/collaboration/role-problems'
 
 /** 模型切换（派发时自动选模型）用的 llm 最小面。不要放进 webServer 那组必需 inject。 */
 export interface CollaborationLlm {
@@ -112,6 +147,10 @@ export interface CollaborationRouteDeps {
   routerPrompt?: RouterPromptService
   /** 请求时再读，好让 sessionController 的机会式 inject 晚于路由注册也能用。缺席则清单 unavailable。 */
   sessionController?: () => CollaborationSessionController | undefined
+  /** 模型能力级别存储（GET/PUT model-levels 用；缺省 = 面板不可用时面板给空）。 */
+  modelLevels?: ReturnType<typeof createModelLevelsStore>
+  /** 坏角色文件清单（GET role-problems 用）。缺省 = 空清单。 */
+  roleProblems?: () => Promise<RoleProblem[]>
 }
 
 /** CollaborationError.code → HTTP 状态。 */
@@ -357,5 +396,106 @@ export function registerCollaborationRoutes(
     } catch {
       return { status: 200, body: JSON.stringify({ unavailable: true, providers: [] }) }
     }
+  })
+
+  /**
+   * 模型能力级别面板与 12 个消费仓行下拉共用的读模型（§3.5）：
+   *   entries = 可路由目录（sessionController）∪ 显式标签 ∪ 已安装 provider 的预填对；
+   *   catalogUnavailable：目录读不到（同 models 路由口径，不挡配置）；
+   *   problem：标签文件损坏（corrupt/io），按空表 + 提示；损坏时预填仍给（面板可改）。
+   * 预填对只在其 provider 出现在宿主名单（groups ∪ listProviders）里才算（没装的不显示）。
+   */
+  handle(COLLABORATION_MODEL_LEVELS_PATH, ['GET', 'PUT'], async (request) => {
+    if (request.method === 'GET') {
+      const store = deps.modelLevels
+      if (store === undefined) {
+        return { status: 200, body: JSON.stringify({ path: undefined, catalogUnavailable: true, entries: [], problem: 'model-levels store unavailable' }) }
+      }
+      const read: ModelLevelsRead = await store.read()
+      const sc = deps.sessionController?.()
+      const installed = new Set<string>()
+      let catalogUnavailable = true
+      const catalogGroups: ModelProviderGroup[] = []
+      if (sc !== undefined && typeof sc.modelCatalog === 'function') {
+        try {
+          const catalog: unknown = await sc.modelCatalog()
+          if (catalog !== null && typeof catalog === 'object' && Array.isArray((catalog as { groups?: unknown }).groups)) {
+            catalogUnavailable = false
+            for (const group of (catalog as { groups: readonly ModelProviderGroup[] }).groups) {
+              if (group !== null && typeof group === 'object' && typeof group.id === 'string') {
+                installed.add(group.id)
+                catalogGroups.push(group)
+              }
+            }
+          }
+        } catch {
+          catalogUnavailable = true
+        }
+      }
+      // 目录里的可路由对：source 由显式/预填/默认决定（effectiveLevelOf 现算现读）。
+      const routable: ModelLevelEntryWithNames[] = []
+      for (const group of catalogGroups) {
+        const providerName = typeof group.name === 'string' && group.name !== '' ? group.name : group.id
+        if (!Array.isArray(group.models)) continue
+        for (const model of group.models) {
+          if (model === null || typeof model !== 'object' || typeof model.id !== 'string' || typeof model.name !== 'string') continue
+          routable.push(withNames(effectiveLevelOf(group.id, model.id, undefined), providerName, model.name))
+        }
+      }
+      // 显式标签（含 provider 不在目录的：面板要显示「已设置但不在可路由目录」）。
+      const explicit: ModelLevelEntryWithNames[] = read.entries.map(e => withNames(e, e.provider, e.model))
+      // 已安装 provider 的预填对（目录里没有的补上；目录里的已由 routable 覆盖）。
+      const preset: ModelLevelEntryWithNames[] = []
+      const seen = new Set(routable.map(e => `${e.provider}\0${e.model}`))
+      for (const [provider, model] of [...presetPairs('high', [...installed]), ...presetPairs('low', [...installed])]) {
+        if (seen.has(`${provider}\0${model}`)) continue
+        seen.add(`${provider}\0${model}`)
+        preset.push(withNames(effectiveLevelOf(provider, model, undefined), provider, model))
+      }
+      const entries = [...routable, ...explicit, ...preset]
+      const body = {
+        path: read.path,
+        catalogUnavailable,
+        entries,
+        ...(read.problem === undefined && read.problemIo === undefined
+          ? {}
+          : { problem: read.problem ?? read.problemIo! }),
+      }
+      return { status: 200, body: JSON.stringify(body) }
+    }
+
+    // PUT：{ provider, model, level }（level 为 high/medium/low 或 null = 恢复预填/默认）。
+    const store = deps.modelLevels
+    if (store === undefined) {
+      throw new CollaborationError('INVALID_INPUT', '模型能力级别存储不可用')
+    }
+    const raw = await readBody(request)
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw)
+    } catch (error) {
+      throw new CollaborationError('INVALID_INPUT', `请求体不是合法 JSON：${error instanceof Error ? error.message : String(error)}`)
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new CollaborationError('INVALID_INPUT', '请求体须为 JSON 对象')
+    }
+    const body = parsed as { provider?: unknown; model?: unknown; level?: unknown }
+    const provider = typeof body.provider === 'string' ? body.provider.trim() : ''
+    const model = typeof body.model === 'string' ? body.model.trim() : ''
+    if (provider === '' || model === '') {
+      throw new CollaborationError('INVALID_INPUT', 'provider 与 model 必填')
+    }
+    if (body.level !== null && body.level !== 'high' && body.level !== 'medium' && body.level !== 'low') {
+      throw new CollaborationError('INVALID_INPUT', 'level 须为 high / medium / low 或 null')
+    }
+    const level = body.level as ModelLevel | null
+    const result = await store.set({ provider, model, level })
+    return { status: 200, body: JSON.stringify({ entry: { provider: result.entry.provider, model: result.entry.model, level: result.entry.level, source: result.entry.source } }) }
+  })
+
+  /** 坏角色文件清单（只读；不改 GET /roles 的既有响应形状）。 */
+  handle(COLLABORATION_ROLE_PROBLEMS_PATH, ['GET'], async () => {
+    const problems = deps.roleProblems === undefined ? [] : await deps.roleProblems()
+    return { status: 200, body: JSON.stringify({ problems }) }
   })
 }

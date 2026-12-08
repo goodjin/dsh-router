@@ -23,6 +23,7 @@ import {
 } from './collaboration/routes.ts'
 import type { RecordStore, RoleStore } from './collaboration/types.ts'
 import type { RouterPromptService } from './collaboration/router-prompt.ts'
+import { createModelLevelsStore } from './collaboration/model-levels.ts'
 
 /** 本入口的插件名（诊断显示用）。 */
 export const name = 'router-workbench'
@@ -42,6 +43,11 @@ interface WorkbenchContext {
     records: RecordStore
     roles: RoleStore
     routerPrompt: RouterPromptService
+    dataDir: string
+    /** 模型能力级别存储（GET/PUT model-levels 用）。 */
+    modelLevels: ReturnType<typeof createModelLevelsStore>
+    /** 坏角色文件清单（GET role-problems 用）。 */
+    roleProblems: () => Promise<import('./collaboration/types.ts').RoleProblem[]>
   }
   inject?(deps: string[], body: (child: unknown) => unknown): unknown
 }
@@ -83,16 +89,18 @@ export function apply(ctx: WorkbenchContext): () => void {
     }))
   }
 
-  // 注册五条路由；失败（例如宿主 webServer 契约不匹配）打警告日志——不再静默。
+  // 注册路由；失败（例如宿主 webServer 契约不匹配）打警告日志——不再静默。
   try {
     registerCollaborationRoutes(ctx, {
       records: ctx.routerCollaboration.records,
       roles: ctx.routerCollaboration.roles,
       routerPrompt: ctx.routerCollaboration.routerPrompt,
       sessionController: () => scFace,
+      modelLevels: ctx.routerCollaboration.modelLevels,
+      roleProblems: ctx.routerCollaboration.roleProblems,
     })
     console.log(
-      '[dsh-router] workbench routes registered: /router/collaboration/records, /router/collaboration/record, /router/collaboration/roles, /router/collaboration/models, /router/collaboration/prompt',
+      '[dsh-router] workbench routes registered: /router/collaboration/records, /router/collaboration/record, /router/collaboration/roles, /router/collaboration/models, /router/collaboration/prompt, /router/collaboration/model-levels, /router/collaboration/role-problems',
     )
   } catch (error) {
     console.warn(

@@ -79,6 +79,8 @@ function scriptedApi(overrides: {
     listModelCatalog: async () => ({ unavailable: true, providers: [] }),
     readRouterPrompt: async () => '',
     saveRouterPrompt: async (text) => text,
+    readModelLevels: async () => ({ path: undefined, catalogUnavailable: true, entries: [], problem: undefined }),
+    listRoleProblems: async () => [],
   }
   return { api, setRecords: (r) => { records = r } }
 }
@@ -198,6 +200,8 @@ function catalogApi(catalog: CollaborationModelCatalog, overrides?: Partial<Coll
     }),
     readRouterPrompt: async () => '',
     saveRouterPrompt: async (text) => text,
+    readModelLevels: async () => ({ path: undefined, catalogUnavailable: true, entries: [], problem: undefined }),
+    listRoleProblems: async () => [],
     ...overrides,
   }
 }
@@ -354,6 +358,8 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
       },
       readRouterPrompt: async () => '',
       saveRouterPrompt: async (text) => text,
+      readModelLevels: async () => ({ path: undefined, catalogUnavailable: true, entries: [], problem: undefined }),
+      listRoleProblems: async () => [],
     }
     return { api, posts, roles }
   }
@@ -378,6 +384,8 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
     const api = catalogApi({ unavailable: true, providers: [] }, {
       readRouterPrompt: async () => text,
       saveRouterPrompt: async (next) => { text = next; return next },
+      readModelLevels: async () => ({ path: undefined, catalogUnavailable: true, entries: [], problem: undefined }),
+      listRoleProblems: async () => [],
     })
     const store = startCollaborationStore({ api })
     const props = baseProps(store)
@@ -1529,6 +1537,8 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
       saveRole: async (input) => { saves += 1; return { id: input.id ?? `id-${input.name}`, name: input.name, description: input.description } },
       readRouterPrompt: async () => '',
       saveRouterPrompt: async (text) => text,
+      readModelLevels: async () => ({ path: undefined, catalogUnavailable: true, entries: [], problem: undefined }),
+      listRoleProblems: async () => [],
     }
     const store = startCollaborationStore({ api })
     const props = baseProps(store)
@@ -1564,6 +1574,8 @@ describe('staleasyncresultsignored — 切换根后旧响应不落地', () => {
       listModelCatalog: async () => ({ unavailable: true, providers: [] }),
       readRouterPrompt: async () => '',
       saveRouterPrompt: async (text) => text,
+      readModelLevels: async () => ({ path: undefined, catalogUnavailable: true, entries: [], problem: undefined }),
+      listRoleProblems: async () => [],
     }
     const store = startCollaborationStore({ api })
     store.setCurrentSession('root-A')

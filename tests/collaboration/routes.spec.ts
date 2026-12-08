@@ -19,10 +19,12 @@ import { join } from 'node:path'
 
 import { createRecordStore } from '../../src/collaboration/records.ts'
 import { createRoleStore } from '../../src/collaboration/roles.ts'
+import { createModelLevelsStore } from '../../src/collaboration/model-levels.ts'
+import type { RoleProblem } from '../../src/collaboration/types.ts'
 import { CollaborationError, type RecordStore, type RoleStore } from '../../src/collaboration/types.ts'
 import { createRouterPromptService, type RouterPromptService } from '../../src/collaboration/router-prompt.ts'
 import { registerCollaborationRoutes, type CollaborationRouteContext } from '../../src/collaboration/routes.ts'
-import { COLLABORATION_RECORDS_PATH, COLLABORATION_RECORD_PATH, COLLABORATION_ROLES_PATH, COLLABORATION_MODELS_PATH, COLLABORATION_PROMPT_PATH, type CollaborationSessionController } from '../../src/collaboration/routes.ts'
+import { COLLABORATION_RECORDS_PATH, COLLABORATION_RECORD_PATH, COLLABORATION_ROLES_PATH, COLLABORATION_MODELS_PATH, COLLABORATION_PROMPT_PATH, COLLABORATION_MODEL_LEVELS_PATH, COLLABORATION_ROLE_PROBLEMS_PATH, type CollaborationSessionController } from '../../src/collaboration/routes.ts'
 
 const scratch: string[] = []
 afterAll(async () => {
@@ -90,6 +92,8 @@ function harness(opts: {
   routerPrompt?: RouterPromptService
   sessionController?: () => CollaborationSessionController | undefined
   admit?: (request: unknown) => { rejection: number } | { peer: unknown }
+  modelLevels?: ReturnType<typeof createModelLevelsStore>
+  roleProblems?: () => Promise<RoleProblem[]>
 }): {
   ctx: CollaborationRouteContext
   routes: RegisteredRoute[]
@@ -108,7 +112,7 @@ function harness(opts: {
       admit: (request) => opts.admit?.(request) ?? { peer: {} },
     },
   }
-  registerCollaborationRoutes(ctx, { records: opts.records, roles: opts.roles, routerPrompt: opts.routerPrompt, sessionController: opts.sessionController })
+  registerCollaborationRoutes(ctx, { records: opts.records, roles: opts.roles, routerPrompt: opts.routerPrompt, sessionController: opts.sessionController, modelLevels: opts.modelLevels, roleProblems: opts.roleProblems })
   const invoke = async (method: string, pathAndQuery: string, body?: string | Buffer[]) => {
     const [path, query] = pathAndQuery.split('?')
     const route = routes.find((r) => r.path === path)
@@ -125,11 +129,11 @@ function harness(opts: {
 }
 
 describe('routes_reuse_store — UI 模板保存与模型工具共享同一 RoleStore，控制路由不注册', () => {
-  it('注册恰好五条协作路由（records/record/roles/models/prompt），旧控制路由未注册', async () => {
+  it('注册恰好七条协作路由（records/record/roles/models/prompt/model-levels/role-problems），旧控制路由未注册', async () => {
     const dataDir = await freshDir()
     const { routes } = harness({ records: createRecordStore(dataDir), roles: createRoleStore(dataDir) })
     const paths = routes.map((r) => r.path).sort()
-    expect(paths).toEqual([COLLABORATION_RECORDS_PATH, COLLABORATION_RECORD_PATH, COLLABORATION_ROLES_PATH, COLLABORATION_MODELS_PATH, COLLABORATION_PROMPT_PATH].sort())
+    expect(paths).toEqual([COLLABORATION_RECORDS_PATH, COLLABORATION_RECORD_PATH, COLLABORATION_ROLES_PATH, COLLABORATION_MODELS_PATH, COLLABORATION_PROMPT_PATH, COLLABORATION_MODEL_LEVELS_PATH, COLLABORATION_ROLE_PROBLEMS_PATH].sort())
     // 旧事务协议控制路由一概不挂（首版工作台只读，记录修改由工具负责）。
     for (const legacy of ['/router/tasks/control', '/router/breaker/unfreeze', '/router/emergency-pause', '/router/state']) {
       expect(paths).not.toContain(legacy)
@@ -537,6 +541,204 @@ describe('POST /roles models', () => {
     expect(rolesJson).toHaveLength(1)
     expect(rolesJson[0]!.name).toBe('高级执行者')
     expect(rolesJson[0]!.id).toBe(createdRole.id)
+  })
+})
+
+describe('GET/PUT /router/collaboration/model-levels — 面板读模型与设置（§3.5）', () => {
+  it('GET 没有 modelLevels 依赖时 200 + catalogUnavailable，entries 空（不抛）', async () => {
+    const dataDir = await freshDir()
+    const { invoke } = harness({ records: createRecordStore(dataDir), roles: createRoleStore(dataDir) })
+    const res = await invoke('GET', COLLABORATION_MODEL_LEVELS_PATH)
+    expect(res.status).toBe(200)
+    expect(JSON.parse(res.body)).toMatchObject({ catalogUnavailable: true, entries: [] })
+  })
+
+  it('GET 组合显式 ∪ 可路由目录 ∪ 预填，source 分别标注 explicit/preset/default', async () => {
+    const dataDir = await freshDir()
+    const modelLevels = createModelLevelsStore(dataDir)
+    // 显式：deepseek-chat=low；另一个不在目录的 provider 显式标签（面板要显示「设了但不在目录」）。
+    await modelLevels.set({ provider: 'deepseek', model: 'deepseek-chat', level: 'low' })
+    await modelLevels.set({ provider: 'ghost', model: 'ghost-model', level: 'high' })
+    const { invoke } = harness({
+      records: createRecordStore(dataDir),
+      roles: createRoleStore(dataDir),
+      modelLevels,
+      sessionController: () => ({
+        modelCatalog: async () => ({
+          default: { provider: 'deepseek', model: 'deepseek-chat' },
+          routableProviders: ['deepseek'],
+          groups: [
+            { id: 'deepseek', name: 'DeepSeek', models: [{ id: 'deepseek-chat', name: 'Chat' }, { id: 'deepseek-reasoner', name: 'Reasoner' }] },
+          ],
+          failures: [],
+        }),
+      }),
+    })
+    const res = await invoke('GET', COLLABORATION_MODEL_LEVELS_PATH)
+    expect(res.status).toBe(200)
+    const body = JSON.parse(res.body) as { catalogUnavailable: boolean; entries: Array<{ provider: string; model: string; level: string; source: string }> }
+    expect(body.catalogUnavailable).toBe(false)
+    const byKey = new Map(body.entries.map((e) => [`${e.provider}\0${e.model}`, e]))
+    // 显式标签覆盖目录与预填。
+    expect(byKey.get('deepseek\0deepseek-chat')).toMatchObject({ level: 'low', source: 'explicit' })
+    // 目录里没显式标签的：source 为 preset 或 default（deepseek-reasoner 是否预填取决于内置表，只断言非 explicit）。
+    const reasoner = byKey.get('deepseek\0deepseek-reasoner')
+    expect(reasoner).toBeTruthy()
+    expect(reasoner!.source).not.toBe('explicit')
+    // 不在目录的显式标签也显示。
+    expect(byKey.get('ghost\0ghost-model')).toMatchObject({ level: 'high', source: 'explicit' })
+    // 每条都带显示名（面板行用）。
+    expect(body.entries.every((e) => typeof e.provider === 'string' && typeof e.model === 'string')).toBe(true)
+  })
+
+  it('GET 目录读不到时 catalogUnavailable=true，但仍给显式 ∪ 预填（不挡配置）', async () => {
+    const dataDir = await freshDir()
+    const modelLevels = createModelLevelsStore(dataDir)
+    await modelLevels.set({ provider: 'deepseek', model: 'deepseek-chat', level: 'high' })
+    const { invoke } = harness({
+      records: createRecordStore(dataDir),
+      roles: createRoleStore(dataDir),
+      modelLevels,
+      sessionController: () => ({ modelCatalog: async () => { throw new Error('catalog down') } }),
+    })
+    const res = await invoke('GET', COLLABORATION_MODEL_LEVELS_PATH)
+    expect(res.status).toBe(200)
+    const body = JSON.parse(res.body) as { catalogUnavailable: boolean; entries: Array<{ provider: string; model: string; source: string }> }
+    expect(body.catalogUnavailable).toBe(true)
+    expect(body.entries.some((e) => e.provider === 'deepseek' && e.model === 'deepseek-chat' && e.source === 'explicit')).toBe(true)
+  })
+
+  it('GET 标签文件损坏 → 200 + problem，按空表继续（预填仍给，不抛）', async () => {
+    const dataDir = await freshDir()
+    const modelLevels = createModelLevelsStore(dataDir, {
+      fs: {
+        mkdirp: async () => {},
+        readFile: async () => '{ not json',
+        readdir: async () => [],
+        writeFile: async () => {},
+        rename: async () => {},
+        remove: async () => {},
+        lstat: async () => ({ isSymbolicLink: () => false, isFile: () => true }),
+      },
+    })
+    const { invoke } = harness({ records: createRecordStore(dataDir), roles: createRoleStore(dataDir), modelLevels })
+    const res = await invoke('GET', COLLABORATION_MODEL_LEVELS_PATH)
+    expect(res.status).toBe(200)
+    const body = JSON.parse(res.body) as { problem?: string; entries: unknown[] }
+    expect(body.problem).toBe('corrupt')
+    expect(Array.isArray(body.entries)).toBe(true)
+  })
+
+  it('PUT 设置成功 → 200 {entry:{...,source:explicit}}，落到同一 store', async () => {
+    const dataDir = await freshDir()
+    const modelLevels = createModelLevelsStore(dataDir)
+    const { invoke } = harness({ records: createRecordStore(dataDir), roles: createRoleStore(dataDir), modelLevels })
+    const res = await invoke('PUT', COLLABORATION_MODEL_LEVELS_PATH, JSON.stringify({ provider: 'deepseek', model: 'deepseek-chat', level: 'high' }))
+    expect(res.status).toBe(200)
+    expect(JSON.parse(res.body)).toMatchObject({ entry: { provider: 'deepseek', model: 'deepseek-chat', level: 'high', source: 'explicit' } })
+    const read = await modelLevels.read()
+    expect(read.entries).toEqual([{ provider: 'deepseek', model: 'deepseek-chat', level: 'high', source: 'explicit' }])
+  })
+
+  it('PUT level=null 恢复预填/默认 → 200 source 非 explicit', async () => {
+    const dataDir = await freshDir()
+    const modelLevels = createModelLevelsStore(dataDir)
+    await modelLevels.set({ provider: 'deepseek', model: 'deepseek-chat', level: 'low' })
+    const { invoke } = harness({ records: createRecordStore(dataDir), roles: createRoleStore(dataDir), modelLevels })
+    const res = await invoke('PUT', COLLABORATION_MODEL_LEVELS_PATH, JSON.stringify({ provider: 'deepseek', model: 'deepseek-chat', level: null }))
+    expect(res.status).toBe(200)
+    expect((JSON.parse(res.body) as { entry: { source: string } }).entry.source).not.toBe('explicit')
+    expect(await modelLevels.read()).toMatchObject({ entries: [] })
+  })
+
+  it('PUT 坏输入 → 400 INVALID_INPUT（缺字段 / level 越界 / 非对象）', async () => {
+    const dataDir = await freshDir()
+    const modelLevels = createModelLevelsStore(dataDir)
+    const { invoke } = harness({ records: createRecordStore(dataDir), roles: createRoleStore(dataDir), modelLevels })
+    const missing = await invoke('PUT', COLLABORATION_MODEL_LEVELS_PATH, JSON.stringify({ provider: 'deepseek', level: 'high' }))
+    expect(missing.status).toBe(400)
+    expect(JSON.parse(missing.body).error.code).toBe('INVALID_INPUT')
+    const badLevel = await invoke('PUT', COLLABORATION_MODEL_LEVELS_PATH, JSON.stringify({ provider: 'deepseek', model: 'deepseek-chat', level: 'ultra' }))
+    expect(badLevel.status).toBe(400)
+    const notObject = await invoke('PUT', COLLABORATION_MODEL_LEVELS_PATH, JSON.stringify([1, 2]))
+    expect(notObject.status).toBe(400)
+    // 失败不落盘。
+    expect(await modelLevels.read()).toMatchObject({ entries: [] })
+  })
+
+  it('PUT 无 modelLevels 依赖 → 400 INVALID_INPUT', async () => {
+    const dataDir = await freshDir()
+    const { invoke } = harness({ records: createRecordStore(dataDir), roles: createRoleStore(dataDir) })
+    const res = await invoke('PUT', COLLABORATION_MODEL_LEVELS_PATH, JSON.stringify({ provider: 'deepseek', model: 'deepseek-chat', level: 'high' }))
+    expect(res.status).toBe(400)
+    expect(JSON.parse(res.body).error.code).toBe('INVALID_INPUT')
+  })
+
+  it('坏方法（DELETE）返回 405 且带 allow 头', async () => {
+    const dataDir = await freshDir()
+    const { invoke, routes } = harness({ records: createRecordStore(dataDir), roles: createRoleStore(dataDir), modelLevels: createModelLevelsStore(dataDir) })
+    const res = await invoke('DELETE', COLLABORATION_MODEL_LEVELS_PATH)
+    expect(res.status).toBe(405)
+    const allow = String(res.headers['allow'] ?? '')
+    expect(allow).toContain('GET')
+    expect(allow).toContain('PUT')
+    expect(routes.find((r) => r.path === COLLABORATION_MODEL_LEVELS_PATH)).toBeTruthy()
+  })
+
+  it('admit 拒绝时 model-levels/role-problems 零 IO', async () => {
+    const dataDir = await freshDir()
+    let readCalled = false
+    const modelLevels = createModelLevelsStore(dataDir, {
+      fs: {
+        mkdirp: async () => {},
+        readFile: async () => { readCalled = true; throw new Error('nope') },
+        readdir: async () => { readCalled = true; return [] },
+        writeFile: async () => {},
+        rename: async () => {},
+        remove: async () => {},
+        lstat: async () => ({ isSymbolicLink: () => false, isFile: () => true }),
+      },
+    })
+    const { invoke } = harness({
+      records: createRecordStore(dataDir),
+      roles: createRoleStore(dataDir),
+      modelLevels,
+      roleProblems: async () => { readCalled = true; return [] },
+      admit: () => ({ rejection: 403 }),
+    })
+    expect((await invoke('GET', COLLABORATION_MODEL_LEVELS_PATH)).status).toBe(403)
+    expect((await invoke('GET', COLLABORATION_ROLE_PROBLEMS_PATH)).status).toBe(403)
+    expect(readCalled).toBe(false)
+  })
+})
+
+describe('GET /router/collaboration/role-problems — 角色页坏文件告警源', () => {
+  it('200 {problems:[...]}，缺依赖时为空数组', async () => {
+    const dataDir = await freshDir()
+    const { invoke } = harness({ records: createRecordStore(dataDir), roles: createRoleStore(dataDir) })
+    const res = await invoke('GET', COLLABORATION_ROLE_PROBLEMS_PATH)
+    expect(res.status).toBe(200)
+    expect(JSON.parse(res.body)).toEqual({ problems: [] })
+  })
+
+  it('透出 roleProblems() 的坏文件清单', async () => {
+    const dataDir = await freshDir()
+    const { invoke } = harness({
+      records: createRecordStore(dataDir),
+      roles: createRoleStore(dataDir),
+      roleProblems: async () => [{ file: 'broken', path: '/x/broken.json', code: 'INVALID_INPUT', message: '围栏坏' }],
+    })
+    const res = await invoke('GET', COLLABORATION_ROLE_PROBLEMS_PATH)
+    expect(res.status).toBe(200)
+    expect(JSON.parse(res.body)).toEqual({ problems: [{ file: 'broken', path: '/x/broken.json', code: 'INVALID_INPUT', message: '围栏坏' }] })
+  })
+
+  it('坏方法（POST）返回 405 且带 allow 头', async () => {
+    const dataDir = await freshDir()
+    const { invoke } = harness({ records: createRecordStore(dataDir), roles: createRoleStore(dataDir) })
+    const res = await invoke('POST', COLLABORATION_ROLE_PROBLEMS_PATH)
+    expect(res.status).toBe(405)
+    expect(res.headers['allow']).toContain('GET')
   })
 })
 

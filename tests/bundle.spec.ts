@@ -307,6 +307,7 @@ describe('lib/client.js 是页面能装的产物', () => {
     expect(() => (loaded.apply as (ctx: unknown) => void)(ctx)).not.toThrow()
     expect([...captured.injected].sort()).toEqual([
       'conversation.view',
+      'settings.models.footer',
     ].sort())
     expect(captured.injected, '旧浮窗/设置段/头部按钮已退役，不得再注入').not.toContain('shell.overlay')
     expect(captured.injected).not.toContain('settings.section')
@@ -314,6 +315,7 @@ describe('lib/client.js 是页面能装的产物', () => {
     const ids = captured.registered.map((entry) => entry.id)
     expect(ids).toEqual([
       'router-collaboration',
+      'router-model-levels',
     ])
     expect(ids, '产物不得再登记旧表面').not.toContain('router-workbench-tabs')
     expect(ids).not.toContain('router-settings')

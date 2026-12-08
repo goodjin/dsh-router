@@ -414,6 +414,11 @@ export function RolesTab(props: { store: CollaborationStore }): ReactNode {
     void props.store.refreshModelCatalog()
   }, [props.store])
 
+  // 坏角色文件清单（GET /role-problems）：进角色页拉一次，顶部告警。
+  useEffect(() => {
+    void props.store.refreshRoleProblems()
+  }, [props.store])
+
   useEffect(() => {
     if (selected !== ROUTER_SELECTION) return
     void props.store.refreshRouterPrompt()
@@ -701,6 +706,17 @@ export function RolesTab(props: { store: CollaborationStore }): ReactNode {
 
   return (
     <div data-router-collab-roles-tab style={LAYOUT_STYLE}>
+      {state.roleProblems.length > 0 ? (
+        <div data-router-collab-role-problems style={{ ...ERROR_STYLE, width: '100%' }}>
+          <span style={{ flex: 1 }}>
+            {state.roleProblems.length} 个角色文件损坏，已跳过（其余角色照常可用）：
+            {state.roleProblems.map((p) => `${p.file}（${p.code}）`).join('、')}
+          </span>
+          <button type="button" data-router-collab-role-problems-retry style={BUTTON_STYLE} onClick={() => { void props.store.refreshRoleProblems() }}>
+            重新检查
+          </button>
+        </div>
+      ) : null}
       <aside data-router-collab-role-list style={LIST_STYLE}>
         <button
           type="button"

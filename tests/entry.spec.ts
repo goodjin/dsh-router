@@ -24,14 +24,16 @@ describe('浏览器半边 src/client/index.ts：协作视图页单一表面', ()
   it('apply 注册协作视图页：会话标签行（conversation.view）的「协作」页，旧表面一概不注册', () => {
     const { ctx, captured } = recordingCtx()
     expect(() => clientApply(ctx)).not.toThrow()
-    expect([...captured.injected].sort()).toEqual(['conversation.view'].sort())
+    expect([...captured.injected].sort()).toEqual(['conversation.view', 'settings.models.footer'].sort())
     // 旧表面已退役，不得再注入。
     expect(captured.injected, '旧浮层/标签条/设置段已退役，不得再注入').not.toContain('shell.overlay')
     expect(captured.injected).not.toContain('settings.section')
     expect(captured.injected).not.toContain('conversation.session.header.actions')
     expect(captured.registered).toEqual([
       { name: 'conversation.view', id: 'router-collaboration', order: 50, label: '协作' },
+      { name: 'settings.models.footer', id: 'router-model-levels', order: 200, label: expect.any(Function) },
     ])
+    expect((captured.registered[1]!.label as () => string)()).toBe('模型能力级别')
     for (const pair of captured.pairs) {
       expect(pair.names, `表面 ${pair.key} 的 registration name 应为槽位键本身`).toContain(pair.key)
     }
@@ -74,42 +76,42 @@ describe('I3 客户端激活守卫 — 服务 getter/method 抛错不穿透 appl
     const { ctx, captured } = recordingCtx()
     defineThrowing(ctx as unknown as Record<string, unknown>, 'uiSession', 'uiSession')
     expect(() => clientApply(ctx)).not.toThrow()
-    expect(captured.registered.map((r) => r.id)).toEqual(['router-collaboration'])
+    expect(captured.registered.map((r) => r.id)).toEqual(['router-collaboration', 'router-model-levels'])
   })
 
   it('sessions getter 抛错：apply 不穿透，表面仍注册（画布刷新降级 no-op）', () => {
     const { ctx, captured } = recordingCtx()
     defineThrowing(ctx as unknown as Record<string, unknown>, 'sessions', 'sessions')
     expect(() => clientApply(ctx)).not.toThrow()
-    expect(captured.registered.map((r) => r.id)).toEqual(['router-collaboration'])
+    expect(captured.registered.map((r) => r.id)).toEqual(['router-collaboration', 'router-model-levels'])
   })
 
   it('sessions 缺失：表面仍注册（refreshProjection no-op，不臆造）', () => {
     const { ctx, captured } = recordingCtx()
     delete (ctx as { sessions?: unknown }).sessions
     expect(() => clientApply(ctx)).not.toThrow()
-    expect(captured.registered.map((r) => r.id)).toEqual(['router-collaboration'])
+    expect(captured.registered.map((r) => r.id)).toEqual(['router-collaboration', 'router-model-levels'])
   })
 
   it('uiWorkspace getter 抛错：apply 不穿透，表面仍注册（no-op 跳转）', () => {
     const { ctx, captured } = recordingCtx()
     defineThrowing(ctx as unknown as Record<string, unknown>, 'uiWorkspace', 'uiWorkspace')
     expect(() => clientApply(ctx)).not.toThrow()
-    expect(captured.registered.map((r) => r.id)).toEqual(['router-collaboration'])
+    expect(captured.registered.map((r) => r.id)).toEqual(['router-collaboration', 'router-model-levels'])
   })
 
   it('uiSession 缺失：表面仍注册（根会话留空，不臆造）', () => {
     const { ctx, captured } = recordingCtx()
     delete (ctx as { uiSession?: unknown }).uiSession
     expect(() => clientApply(ctx)).not.toThrow()
-    expect(captured.registered.map((r) => r.id)).toEqual(['router-collaboration'])
+    expect(captured.registered.map((r) => r.id)).toEqual(['router-collaboration', 'router-model-levels'])
   })
 
   it('uiWorkspace 缺失：表面仍注册（no-op 跳转 + 可见诊断）', () => {
     const { ctx, captured } = recordingCtx()
     delete (ctx as { uiWorkspace?: unknown }).uiWorkspace
     expect(() => clientApply(ctx)).not.toThrow()
-    expect(captured.registered.map((r) => r.id)).toEqual(['router-collaboration'])
+    expect(captured.registered.map((r) => r.id)).toEqual(['router-collaboration', 'router-model-levels'])
   })
 
   it('logger.info/warn 抛错：不穿透（落 console 兜底）', () => {
@@ -124,7 +126,7 @@ describe('I3 客户端激活守卫 — 服务 getter/method 抛错不穿透 appl
       adapter: { current: { subscribe: () => { throw new Error('subscribe boom') }, getSnapshot: () => ({ key: 's1' }) } },
     }
     expect(() => clientApply(ctx)).not.toThrow()
-    expect(captured.registered.map((r) => r.id)).toEqual(['router-collaboration'])
+    expect(captured.registered.map((r) => r.id)).toEqual(['router-collaboration', 'router-model-levels'])
   })
 
   it('ctx.effect 抛错：不穿透，订阅立即清理（不留无限残留）', () => {

@@ -13,7 +13,7 @@
  * 不推断权限、不扫会话历史、不自动判定业务完成；记录修改由模型工具负责。
  */
 
-import type { CollaborationApi, CollaborationModelCatalog } from './collaboration-api.ts'
+import type { CollaborationApi, CollaborationModelCatalog, CollaborationRoleProblem } from './collaboration-api.ts'
 import type { RoleModelCandidate, RoleTemplate, SavedRecord, WorkRecord } from '../collaboration/types.ts'
 
 /** store 对外状态（React useSyncExternalStore 直接读）。 */
@@ -48,6 +48,8 @@ export interface CollaborationState {
   routerPromptError: string | null
   /** Router 手册保存失败信息（保留草稿，由用户重试）。 */
   saveRouterPromptError: string | null
+  /** 坏角色文件清单（逐文件容错跳过的；角色页据此告警）。 */
+  roleProblems: CollaborationRoleProblem[]
 }
 
 /** startCollaborationStore 的依赖。 */
@@ -70,6 +72,7 @@ export interface CollaborationStore {
   clearSelectedRecord(): void
   refreshRoles(): Promise<void>
   refreshModelCatalog(): Promise<void>
+  refreshRoleProblems(): Promise<void>
   saveRole(input: { id?: string; name: string; description: string; models?: RoleModelCandidate[] }): Promise<boolean>
   clearSaveError(): void
   refreshRouterPrompt(): Promise<void>
@@ -106,6 +109,7 @@ export function startCollaborationStore(deps: CollaborationStoreDeps): Collabora
   let routerPrompt = ''
   let routerPromptError: string | null = null
   let saveRouterPromptError: string | null = null
+  let roleProblems: CollaborationRoleProblem[] = []
 
   // 缓存的状态对象：useSyncExternalStore 要求 getSnapshot 在状态未变时返回同一引用，
   // 否则每次 render 都「像变了」→ 无限重渲染。每次变更在 apply 里重建。
@@ -124,6 +128,7 @@ export function startCollaborationStore(deps: CollaborationStoreDeps): Collabora
     routerPrompt: '',
     routerPromptError: null,
     saveRouterPromptError: null,
+    roleProblems: [],
   }
 
   // 竞态防线：仅 UI 请求生成计数器。根/当前会话切换即在途请求作废；每次新加载推进序号。
@@ -167,6 +172,7 @@ export function startCollaborationStore(deps: CollaborationStoreDeps): Collabora
       routerPrompt,
       routerPromptError,
       saveRouterPromptError,
+      roleProblems,
     }
     emit()
   }
@@ -294,6 +300,17 @@ export function startCollaborationStore(deps: CollaborationStoreDeps): Collabora
       } catch (error) {
         report(`collaboration model catalog load failed: ${errorMessage(error)}`)
         apply(() => { modelCatalog = { unavailable: true, providers: [] } })
+      }
+    },
+
+    async refreshRoleProblems(): Promise<void> {
+      try {
+        const problems = await api.listRoleProblems()
+        apply(() => { roleProblems = problems })
+      } catch (error) {
+        // 坏文件清单是辅助告警：拉不到就保持空（不报错、不挡角色页）。
+        report(`collaboration role problems load failed: ${errorMessage(error)}`)
+        apply(() => { roleProblems = [] })
       }
     },
 
