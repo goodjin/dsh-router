@@ -17,7 +17,7 @@
  * 时整面板给一条说明、不画下拉。
  */
 
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react'
 
 import {
   createModelLevelsController,
@@ -145,27 +145,46 @@ function toControllerSnapshot(snap: CollaborationModelLevelsSnapshot): ModelLeve
   }
 }
 
-/** 每个 provider 一个 controller（缓存复用，避免每次渲染重建）。用 Map 按 provider id 存。 */
+/**
+ * 每个 provider 一个 controller（缓存复用，避免每次渲染重建）。用 Map 按 provider id 存。
+ *
+ * 关键（审查 P1-9）：controller 必须真正 load 一次，否则 getRow 恒返回 medium/default、
+ * 保存后的乐观/失败态也看不到（面板订阅对比恒 0 不重渲染）。这里让每个 controller 的 GET
+ * **复用面板已取到的快照**（不再各发网络请求），PUT 走真实 fetchImpl（共享包 save 带 method:'PUT'）。
+ * controller 缓存按 provider id；快照变化时（刷新）对受影响的 controller 重新 load，使显示与筛选一致。
+ */
 function useProviderControllers(
   fetchImpl: ModelLevelsPanelProps['fetchImpl'],
   providerIds: readonly string[],
+  snapshot: CollaborationModelLevelsSnapshot | undefined,
 ): Map<string, ReturnType<typeof createModelLevelsController>> {
-  const cacheRef = useMemo(() => ({ controllers: new Map<string, ReturnType<typeof createModelLevelsController>>() }), [])
+  const cacheRef = useRef(new Map<string, ReturnType<typeof createModelLevelsController>>())
   const controllers = useMemo(() => {
     const map = new Map<string, ReturnType<typeof createModelLevelsController>>()
     for (const id of providerIds) {
-      let controller = cacheRef.controllers.get(id)
+      let controller = cacheRef.current.get(id)
       if (controller === undefined) {
-        controller = createModelLevelsController({
-          provider: id,
-          fetch: ((input, init) => (fetchImpl ?? defaultFetch)(input, init)) as NonNullable<ModelLevelsPanelProps['fetchImpl']>,
-        })
-        cacheRef.controllers.set(id, controller)
+        // GET 复用面板已取的快照（不发网络）；PUT 走真实 fetchImpl。
+        const seedFetch = (async (input: string, init?: Readonly<{ headers?: Record<string, string>; body?: string }>) => {
+          if (init?.body !== undefined) return (fetchImpl ?? defaultFetch)(input, init)
+          return {
+            ok: true,
+            status: 200,
+            json: async () => snapshot ?? { path: undefined, catalogUnavailable: true, entries: [], problem: undefined },
+          }
+        }) as NonNullable<ModelLevelsPanelProps['fetchImpl']>
+        controller = createModelLevelsController({ provider: id, fetch: seedFetch })
+        cacheRef.current.set(id, controller)
       }
       map.set(id, controller)
     }
     return map
-  }, [cacheRef, fetchImpl, providerIds])
+  }, [fetchImpl, providerIds, snapshot])
+  // 面板拿到新快照时（首次 / 刷新）让各 controller 重新 load 一次：getRow 反映真实级别，
+  // 保存/刷新后的显示与筛选一致。load 是异步 GET，emit 经稳定快照触发重渲染（共享包 0.2.1）。
+  useEffect(() => {
+    for (const controller of controllers.values()) void controller.load()
+  }, [controllers])
   return controllers
 }
 
@@ -246,17 +265,19 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
     }
     return ids
   }, [snapshot])
-  const controllers = useProviderControllers(props.fetchImpl, providerIds)
+  const controllers = useProviderControllers(props.fetchImpl, providerIds, snapshot)
 
-  // 每个 controller 订阅一次（拿行的乐观/失败态驱动重渲染）。
-  // 用 useSyncExternalStore 订阅第一个 controller 即可触发面板刷新——但行态要精确到行，
-  // 这里订阅所有 controller：任一变化都重渲染面板（面板规模小，可接受）。
+  // 订阅所有 controller：任一 emit（load 落定 / 保存乐观 / 失败回滚）都重渲染面板。
+  // getSnapshot 必须返回**会变**的引用——旧实现返回常量 0，useSyncExternalStore 认为快照
+  // 恒不变，保存后 saving/failed 永远不刷新（审查 P1-9）。用一个在 emit 时自增的版本号。
+  const versionRef = useRef(0)
+  const bump = useCallback(() => { versionRef.current += 1 }, [])
   useSyncExternalStore(
     (listener) => {
-      const unsubs = [...controllers.values()].map((c) => c.subscribe(listener))
+      const unsubs = [...controllers.values()].map((c) => c.subscribe(() => { bump(); listener() }))
       return () => { for (const u of unsubs) u() }
     },
-    () => 0,
+    () => versionRef.current,
   )
 
   // 组合视图层要的 picker：每 provider 一份，onChange 闭包各自 provider，行 id = model id。

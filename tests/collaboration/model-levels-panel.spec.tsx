@@ -198,3 +198,102 @@ describe('ModelLevelsPanel — 失败与降级提示', () => {
     expect(container.querySelector('select[aria-label^="能力级别"]')).toBeNull()
   })
 })
+
+// d92c3002 P1-9：面板必须真实使用 GET 快照作为显示/筛选来源，保存/刷新后反映真实值，
+// saving/failed 可见。根因：controller 从不 load → getRow 恒 medium；订阅对比恒 0 → 保存后不重渲染。
+describe('ModelLevelsPanel — P1-9 快照驱动显示与保存反馈', () => {
+  it('初始即显示快照里的真实级别（high/low 行，而非恒 medium）', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT })
+    await mount(makeApi(f.fetch), f.fetch)
+    // deepseek-reasoner 行 = high（快照里的值），getRow 必须反映，而非 medium/default。
+    const reasoner = container.querySelector('[data-router-model-levels-model="deepseek-reasoner"]')!
+    expect(reasoner.getAttribute('data-router-model-levels-level')).toBe('high')
+    const glm = container.querySelector('[data-router-model-levels-model="glm-4.6"]')!
+    expect(glm.getAttribute('data-router-model-levels-level')).toBe('low')
+  })
+
+  it('保存成功：值已更新到所选项（乐观值保留，重渲染反映）', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT })
+    await mount(makeApi(f.fetch), f.fetch)
+    const select = levelSelect('能力级别（Chat）') as HTMLSelectElement
+    await act(async () => {
+      select.value = 'high'
+      select.dispatchEvent(new Event('change', { bubbles: true }))
+      await Promise.resolve()
+    })
+    await flush()
+    // 成功后行级别 = high（PUT 返回 echo 的 entry level）。
+    const row = container.querySelector('[data-router-model-levels-model="deepseek-chat"]')!
+    expect(row.getAttribute('data-router-model-levels-level')).toBe('high')
+    expect(f.puts).toHaveLength(1)
+  })
+
+  it('保存失败：行回滚到原级别（failed 后显示原值）', async () => {
+    const okFetch = makeFetch({ snapshot: SNAPSHOT }).fetch
+    const failFetch = (async (input: string, init?: Readonly<{ headers?: Record<string, string>; body?: string }>) => {
+      if (init?.body !== undefined) {
+        return { ok: false, status: 500, json: async () => ({ error: { code: 'E', message: 'boom' } }) }
+      }
+      return okFetch(input, init)
+    }) as typeof okFetch
+    await mount(makeApi(failFetch), failFetch)
+    const select = levelSelect('能力级别（Chat）') as HTMLSelectElement
+    await act(async () => {
+      select.value = 'high'
+      select.dispatchEvent(new Event('change', { bubbles: true }))
+      await Promise.resolve()
+    })
+    await flush()
+    // 失败回滚：行级别回到原 medium（快照里 Chat=medium）。
+    const row = container.querySelector('[data-router-model-levels-model="deepseek-chat"]')!
+    expect(row.getAttribute('data-router-model-levels-level')).toBe('medium')
+  })
+
+  it('保存中：PUT 挂起时该行下拉 disabled（saving 可见）', async () => {
+    const okFetch = makeFetch({ snapshot: SNAPSHOT }).fetch
+    let releasePut: () => void = () => {}
+    const blockedFetch = (async (input: string, init?: Readonly<{ headers?: Record<string, string>; body?: string }>) => {
+      if (init?.body !== undefined) {
+        return new Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>((resolve) => {
+          releasePut = () => resolve({ ok: true, status: 200, json: async () => ({ entry: {} }) })
+        })
+      }
+      return okFetch(input, init)
+    }) as typeof okFetch
+    await mount(makeApi(blockedFetch), blockedFetch)
+    const select = levelSelect('能力级别（Chat）') as HTMLSelectElement
+    await act(async () => {
+      select.value = 'high'
+      select.dispatchEvent(new Event('change', { bubbles: true }))
+      await Promise.resolve()
+    })
+    await flush()
+    // saving 态：该行下拉被禁用（disabled={state === 'saving'}），且此刻 PUT 尚未返回。
+    expect(select.disabled).toBe(true)
+    releasePut()
+    await flush()
+  })
+
+  it('保存后刷新一致：保存改 high 后点刷新，GET 重新拉回，显示不丢', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT })
+    await mount(makeApi(f.fetch), f.fetch)
+    // 把 Chat（原 medium）改成 high。
+    const select = levelSelect('能力级别（Chat）') as HTMLSelectElement
+    await act(async () => {
+      select.value = 'high'
+      select.dispatchEvent(new Event('change', { bubbles: true }))
+      await Promise.resolve()
+    })
+    await flush()
+    const chatRow = container.querySelector('[data-router-model-levels-model="deepseek-chat"]')!
+    expect(chatRow.getAttribute('data-router-model-levels-level')).toBe('high')
+    // 刷新：再点一次（GET 重新拉回），该行仍在（显示与刷新一致）。
+    const refresh = container.querySelector<HTMLButtonElement>('[data-router-model-levels-refresh]')!
+    await act(async () => {
+      refresh.dispatchEvent(new Event('click', { bubbles: true }))
+      await Promise.resolve()
+    })
+    await flush()
+    expect(container.querySelector('[data-router-model-levels-model="deepseek-chat"]')).not.toBeNull()
+  })
+})

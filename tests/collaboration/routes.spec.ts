@@ -710,6 +710,108 @@ describe('GET/PUT /router/collaboration/model-levels — 面板读模型与设�
     expect((await invoke('GET', COLLABORATION_ROLE_PROBLEMS_PATH)).status).toBe(403)
     expect(readCalled).toBe(false)
   })
+
+  // ── d92c3002 P1-8：按 (provider, model) 唯一合并，不出现同一对两条 ──
+  it('P1-8 唯一性：目录 + 显式 + 预填覆盖同一对时只出一条（显式覆盖目录）', async () => {
+    const dataDir = await freshDir()
+    const modelLevels = createModelLevelsStore(dataDir)
+    // 显式 deepseek-chat=high，覆盖目录的 default(medium)。
+    await modelLevels.set({ provider: 'deepseek', model: 'deepseek-chat', level: 'high' })
+    const { invoke } = harness({
+      records: createRecordStore(dataDir),
+      roles: createRoleStore(dataDir),
+      modelLevels,
+      sessionController: () => ({
+        modelCatalog: async () => ({
+          default: { provider: 'deepseek', model: 'deepseek-chat' },
+          routableProviders: ['deepseek'],
+          groups: [{ id: 'deepseek', name: 'DeepSeek', models: [{ id: 'deepseek-chat', name: 'Chat' }] }],
+          failures: [],
+        }),
+      }),
+    })
+    const res = await invoke('GET', COLLABORATION_MODEL_LEVELS_PATH)
+    const body = JSON.parse(res.body) as { entries: Array<{ provider: string; model: string; level: string; routable: boolean; source: string }> }
+    const matches = body.entries.filter((e) => e.provider === 'deepseek' && e.model === 'deepseek-chat')
+    expect(matches).toHaveLength(1)
+    // 显式级别覆盖目录；在目录里 → routable=true。
+    expect(matches[0]).toMatchObject({ level: 'high', routable: true, source: 'explicit' })
+  })
+
+  it('P1-8 显式覆盖目录保留 providerName/modelName；不在目录的显式条目 routable=false', async () => {
+    const dataDir = await freshDir()
+    const modelLevels = createModelLevelsStore(dataDir)
+    await modelLevels.set({ provider: 'deepseek', model: 'deepseek-chat', level: 'high' })
+    await modelLevels.set({ provider: 'ghost', model: 'ghost-model', level: 'low' })
+    const { invoke } = harness({
+      records: createRecordStore(dataDir),
+      roles: createRoleStore(dataDir),
+      modelLevels,
+      sessionController: (() => ({
+        modelCatalog: async () => ({
+          routableProviders: ['deepseek'],
+          groups: [{ id: 'deepseek', name: 'DeepSeek', models: [{ id: 'deepseek-chat', name: 'Chat' }] }],
+          failures: [],
+        }),
+      })) as unknown as () => CollaborationSessionController,
+    })
+    const res = await invoke('GET', COLLABORATION_MODEL_LEVELS_PATH)
+    const body = JSON.parse(res.body) as { entries: Array<{ provider: string; model: string; level: string; routable: boolean; providerName: string; modelName: string }> }
+    const byKey = new Map(body.entries.map((e) => [`${e.provider}\0${e.model}`, e]))
+    // 目录里的：保留目录的显示名。
+    expect(byKey.get('deepseek\0deepseek-chat')).toMatchObject({ providerName: 'DeepSeek', modelName: 'Chat', routable: true })
+    // 只在显式里的（不在目录）：routable=false，名称回落 provider/model。
+    expect(byKey.get('ghost\0ghost-model')).toMatchObject({ routable: false, providerName: 'ghost', modelName: 'ghost-model' })
+  })
+
+  it('P1-8 routable 两态：目录内 true，仅显式/预填的 false；预填覆盖已安装但无 group 的 provider', async () => {
+    const dataDir = await freshDir()
+    const modelLevels = createModelLevelsStore(dataDir)
+    // 显式一个不在目录的 provider（installed 但目录无 group）——预填应补它的内置对。
+    await modelLevels.set({ provider: 'acp:acp-zcode', model: 'GLM-5.3', level: 'high' })
+    const { invoke } = harness({
+      records: createRecordStore(dataDir),
+      roles: createRoleStore(dataDir),
+      modelLevels,
+      // 目录只装了 deepseek；acp:acp-zcode 不在目录 groups，但下面 listProviders 会把它加进 installed。
+      sessionController: (() => ({
+        modelCatalog: async () => ({
+          routableProviders: ['deepseek'],
+          groups: [{ id: 'deepseek', name: 'DeepSeek', models: [{ id: 'deepseek-chat', name: 'Chat' }] }],
+          failures: [],
+        }),
+        listProviders: async () => [{ id: 'deepseek' }, { id: 'acp:acp-zcode' }],
+      })) as unknown as () => CollaborationSessionController,
+    })
+    const res = await invoke('GET', COLLABORATION_MODEL_LEVELS_PATH)
+    const body = JSON.parse(res.body) as { catalogUnavailable: boolean; entries: Array<{ provider: string; model: string; routable: boolean; level: string; source: string }> }
+    expect(body.catalogUnavailable).toBe(false)
+    const byKey = new Map(body.entries.map((e) => [`${e.provider}\0${e.model}`, e]))
+    // 目录内 → true。
+    expect(byKey.get('deepseek\0deepseek-chat')?.routable).toBe(true)
+    // 已安装（listProviders）但无 group 的 provider：预填对补进来，routable=false。
+    const glm = byKey.get('acp:acp-zcode\0GLM-5.3')
+    expect(glm).toBeTruthy()
+    expect(glm!.routable).toBe(false)
+  })
+
+  it('P1-8 catalogUnavailable 降级：目录读不到时所有条目 routable=false，显式仍给', async () => {
+    const dataDir = await freshDir()
+    const modelLevels = createModelLevelsStore(dataDir)
+    await modelLevels.set({ provider: 'deepseek', model: 'deepseek-chat', level: 'high' })
+    const { invoke } = harness({
+      records: createRecordStore(dataDir),
+      roles: createRoleStore(dataDir),
+      modelLevels,
+      sessionController: () => ({ modelCatalog: async () => { throw new Error('down') } }),
+    })
+    const res = await invoke('GET', COLLABORATION_MODEL_LEVELS_PATH)
+    const body = JSON.parse(res.body) as { catalogUnavailable: boolean; entries: Array<{ provider: string; model: string; routable: boolean; source: string }> }
+    expect(body.catalogUnavailable).toBe(true)
+    // 降级时没有任何目录条目 → 全部 routable=false。
+    expect(body.entries.every((e) => e.routable === false)).toBe(true)
+    expect(body.entries.some((e) => e.provider === 'deepseek' && e.model === 'deepseek-chat' && e.source === 'explicit')).toBe(true)
+  })
 })
 
 describe('GET /router/collaboration/role-problems — 角色页坏文件告警源', () => {
