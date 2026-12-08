@@ -405,19 +405,23 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
                     <span style={MUTED_STYLE}>（{entry.model}）</span>
                   </span>
                   {picker !== undefined ? (
-                    <select
-                      data-router-model-levels-select
-                      aria-label={`能力级别（${entry.modelName}）`}
-                      value={level}
-                      disabled={state === 'saving'}
-                      title={reason}
-                      style={SELECT_STYLE}
-                      onChange={(event) => { void controller!.save(entry.model, event.target.value as 'high' | 'medium' | 'low') }}
-                    >
-                      <option value="high">高</option>
-                      <option value="medium">中</option>
-                      <option value="low">低</option>
-                    </select>
+                    <>
+                      <select
+                        data-router-model-levels-select
+                        aria-label={`能力级别（${entry.modelName}）`}
+                        aria-invalid={state === 'failed'}
+                        value={level}
+                        disabled={state === 'saving'}
+                        title={reason}
+                        style={SELECT_STYLE}
+                        onChange={(event) => { void controller!.save(entry.model, event.target.value as 'high' | 'medium' | 'low') }}
+                      >
+                        <option value="high">高</option>
+                        <option value="medium">中</option>
+                        <option value="low">低</option>
+                      </select>
+                      {state === 'failed' ? <span data-router-model-levels-save-failed role="alert" style={{ ...MUTED_STYLE, color: '#b91c1c' }}>保存失败，已回滚</span> : null}
+                    </>
                   ) : (
                     <span style={MUTED_STYLE}>{source === 'explicit' ? '高' : '中'}</span>
                   )}

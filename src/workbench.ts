@@ -20,6 +20,7 @@ import {
   registerCollaborationRoutes,
   type CollaborationRouteContext,
   type CollaborationSessionController,
+  type CollaborationLlm,
 } from './collaboration/routes.ts'
 import type { RecordStore, RoleStore } from './collaboration/types.ts'
 import type { RouterPromptService } from './collaboration/router-prompt.ts'
@@ -70,6 +71,11 @@ export function apply(ctx: WorkbenchContext): () => void {
     console.warn('[dsh-router] workbench: sessionController.modelCatalog 不可用，models 路由将返回 unavailable:true')
   }
 
+  // llm 面（listProviders/listModels）：model-levels GET 用它取「已安装 provider」名单
+  // （与 dispatch 同源）。可选依赖，捕获不到（宿主没注入 llm 或方法缺失）就置 undefined，
+  // GET 降级为只用 catalog.groups，不 500、不扩可路由集合。
+  let llmFace: CollaborationLlm | undefined
+
   const fibers: Array<{ dispose?: () => void | Promise<void> }> = []
   const track = (fiber: unknown): void => {
     if (typeof fiber === 'object' && fiber !== null) fibers.push(fiber as { dispose?: () => void | Promise<void> })
@@ -87,6 +93,13 @@ export function apply(ctx: WorkbenchContext): () => void {
         warnScUnavailable()
       }
     }))
+    // llm 与 sessionController 分开注入：缺 llm 不影响 models 路由降级、缺 sessionController 不影响 llm。
+    track(injectFn(['llm'], (child) => {
+      const llm = (child as { llm?: CollaborationLlm }).llm
+      if (llm !== undefined && typeof llm.listProviders === 'function' && typeof llm.listModels === 'function') {
+        llmFace = llm
+      }
+    }))
   }
 
   // 注册路由；失败（例如宿主 webServer 契约不匹配）打警告日志——不再静默。
@@ -96,6 +109,7 @@ export function apply(ctx: WorkbenchContext): () => void {
       roles: ctx.routerCollaboration.roles,
       routerPrompt: ctx.routerCollaboration.routerPrompt,
       sessionController: () => scFace,
+      llm: () => llmFace,
       modelLevels: ctx.routerCollaboration.modelLevels,
       roleProblems: ctx.routerCollaboration.roleProblems,
     })
