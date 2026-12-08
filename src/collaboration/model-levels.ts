@@ -425,7 +425,7 @@ export function createModelLevelsStore(dataDir: string, deps: { fs?: Collaborati
         } else {
           let table = levels[pair.provider]
           if (table === undefined) {
-            table = {}
+            table = Object.create(null) as Record<string, ModelLevel>
             levels[pair.provider] = table
           }
           table[pair.model] = input.level

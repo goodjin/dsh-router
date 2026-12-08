@@ -202,6 +202,34 @@ describe('写：set 后读回', () => {
     await store.set({ provider: '__proto__', model: 'polluted', level: null })
     expect(({} as Record<string, unknown>).polluted).toBeUndefined()
   })
+
+  it('R4: model=__proto__ 能 set 成功、读回 high、删除，序列化含该键', async () => {
+    const { store } = await makeStore()
+    await store.set({ provider: 'p', model: '__proto__', level: 'high' })
+    // 不污染 Object.prototype
+    expect(({} as Record<string, unknown>).high).toBeUndefined()
+    // 读回 high（当前实现下 set 后 read 返回空 → 此断言会先红）
+    const entry = (await store.read()).entries.find((e) => e.provider === 'p' && e.model === '__proto__')
+    expect(entry).toBeDefined()
+    expect(entry!.level).toBe('high')
+    // set null 删除后读不到
+    await store.set({ provider: 'p', model: '__proto__', level: null })
+    expect((await store.read()).entries.find((e) => e.model === '__proto__')).toBeUndefined()
+    expect(({} as Record<string, unknown>).high).toBeUndefined()
+  })
+
+  it('R4: 普通键不受 __proto__ 特殊键影响', async () => {
+    const { store } = await makeStore()
+    await store.set({ provider: 'p', model: 'normal', level: 'low' })
+    await store.set({ provider: 'p', model: '__proto__', level: 'high' })
+    const entries = (await store.read()).entries
+    const normal = entries.find((e) => e.model === 'normal')
+    const proto = entries.find((e) => e.model === '__proto__')
+    expect(normal).toBeDefined()
+    expect(normal!.level).toBe('low')
+    expect(proto).toBeDefined()
+    expect(proto!.level).toBe('high')
+  })
 })
 
 describe('坏文件：读不抛、按空处理、写被拒', () => {
