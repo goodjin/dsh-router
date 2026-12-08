@@ -172,7 +172,22 @@ export const PRESET_MODEL_LEVELS: Readonly<Record<'high' | 'low', ReadonlyArray<
     ['acp:acp-qodercn', 'gmodel'],
     ['acp:acp-qodercn', 'kmodel_latest'],
     ['acp:acp-codex-global', 'gpt-6-astra'],
+    ['acp:acp-codex-global', 'gpt-6.2-astra'], // 契约里同步存在；被隐藏时不会进目录，预填无害
     ['acp:grok-global', 'grok-4.7'],
+    // ── 跨 provider 对齐（同一模型 id 在各家必须同档，见下方 MODEL_INDEX 的断言）──
+    ['acp:acp-qwen-office', 'kimi-k3.1-pro'],
+    ['acp:acp-trae-cn', 'kimi-k3.1-pro'],
+    ['acp:opencode-global', 'kimi-k3.1-pro'], // 动态清单，实机核对
+    ['acp:acp-openrouter', 'moonshotai/kimi-k3.1-pro'],
+    ['acp:opencode-global', 'glm-5.3'],
+    ['acp:opencode-global', 'glm-5.4'],
+    ['acp:acp-openrouter', 'z-ai/glm-5.3'],
+    ['acp:acp-qwen-office', 'minimax-m4'],
+    ['acp:acp-minimax', 'MiniMax-M4'],
+    ['acp:opencode-global', 'minimax-m4'],
+    ['acp:opencode-global', 'grok-4.7'],
+    ['acp:acp-openrouter', 'x-ai/grok-4.7'],
+    ['acp:acp-openrouter', 'openai/gpt-6.2-astra'],
   ],
   low: [
     ['acp:opencode-global', 'step-5'], // 动态，实机核对（opencode 官方清单动态拉取）
@@ -187,6 +202,13 @@ export const PRESET_MODEL_LEVELS: Readonly<Record<'high' | 'low', ReadonlyArray<
     ['acp:acp-workbuddy', 'hy4std'],
     ['acp:acp-qodercn', 'jmodel'],
     ['acp:acp-qodercn', 'qmodel_latest'],
+    // ── 跨 provider 对齐 ──
+    ['acp:acp-opencode-global', 'step-5-preview'],
+    ['acp:acp-opencode-global', 'qwen4-max'],
+    ['acp:acp-openrouter', 'qwen/qwen4-max'],
+    ['acp:acp-opencode-global', 'mimo-v2.6-pro'],
+    ['acp:acp-openrouter', 'xiaomi/mimo-v2.6-pro'],
+    ['acp:acp-openrouter', 'tencent/hy4'],
   ],
 }
 
@@ -206,11 +228,50 @@ const PRESET_INDEX: ReadonlyMap<string, ReadonlyMap<string, ModelLevel>> = (() =
   return byProvider
 })()
 
+/**
+ * 「模型 → 级别」全局索引（按小写 model id 归并）。
+ *
+ * 为什么要有它：级别是对**模型**的判断，不是对「某家 provider 的某个模型」的判断。
+ * 同一个模型出现在多家 provider 下（kimi-k3.1-pro 在千问办公/WorkBuddy/Trae/OpenCode 都有）
+ * 时，用户看到的选择器不该一家显示「高」、另一家显示「中」。预填对负责「这家有没有这个模型」，
+ * 这张表负责「这个模型该是哪一档」——对表里没有列到的 provider 也回落到同一档。
+ *
+ * 同 id 配了两个不同档位就是数据写错了，这里保持先出现者并留断言在测试里钉住，不静默改档。
+ */
+const MODEL_INDEX: ReadonlyMap<string, ModelLevel> = (() => {
+  const byModel = new Map<string, ModelLevel>()
+  for (const [level, pairs] of Object.entries(PRESET_MODEL_LEVELS) as Array<[ModelLevel, ReadonlyArray<readonly [string, string]>]>) {
+    for (const [, model] of pairs) {
+      const key = model.trim().toLowerCase()
+      if (!byModel.has(key)) byModel.set(key, level)
+    }
+  }
+  return byModel
+})()
+
 /** 预填级别查询（派发与面板用）：某 (provider, model) 的预填级别；provider 精确、model 大小写不敏感。 */
 export function presetLevel(provider: string, model: string): ModelLevel | undefined {
+  const key = model.trim().toLowerCase()
   const byModel = PRESET_INDEX.get(provider)
-  if (byModel === undefined) return undefined
-  return byModel.get(model.trim().toLowerCase())
+  const hit = byModel?.get(key)
+  if (hit !== undefined) return hit
+  // 这家 provider 没在预填表里列到这个模型时，按「模型本身」的档位回落：跨家同档。
+  return MODEL_INDEX.get(key)
+}
+
+/** 只读给测试与面板用：同一模型是否被配了两个档位（数据错误的护栏）。 */
+export function presetConflicts(): readonly string[] {
+  const seen = new Map<string, ModelLevel>()
+  const conflicts: string[] = []
+  for (const [level, pairs] of Object.entries(PRESET_MODEL_LEVELS) as Array<[ModelLevel, ReadonlyArray<readonly [string, string]>]>) {
+    for (const [, model] of pairs) {
+      const key = model.trim().toLowerCase()
+      const prev = seen.get(key)
+      if (prev === undefined) seen.set(key, level)
+      else if (prev !== level) conflicts.push(key)
+    }
+  }
+  return conflicts
 }
 
 /**

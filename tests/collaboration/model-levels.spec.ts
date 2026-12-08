@@ -16,6 +16,7 @@ import {
   createModelLevelsStore,
   effectiveLevelOf,
   PRESET_MODEL_LEVELS,
+  presetConflicts,
   presetLevel,
   presetPairs,
 } from '../../src/collaboration/model-levels.ts'
@@ -35,12 +36,12 @@ afterAll(async () => {
 })
 
 describe('预填表', () => {
-  it('共 26 对（删掉幽灵对 acp:acp-qwen-office/step-5 后：高 14 + 低 12）', () => {
+  it('共 46 对（跨 provider 对齐后：高 28 + 低 18；幽灵对 acp:acp-qwen-office/step-5 仍不列）', () => {
     const high = PRESET_MODEL_LEVELS.high.length
     const low = PRESET_MODEL_LEVELS.low.length
-    expect(high).toBe(14)
-    expect(low).toBe(12)
-    expect(high + low).toBe(26)
+    expect(high).toBe(28)
+    expect(low).toBe(18)
+    expect(high + low).toBe(46)
     const all = [...PRESET_MODEL_LEVELS.high, ...PRESET_MODEL_LEVELS.low]
     for (const [provider, model] of all) {
       expect([provider, model]).not.toEqual(['acp:acp-qwen-office', 'step-5'])
@@ -502,5 +503,39 @@ describe('F1 迁移：旧落点搬到新文件（幂等、永不抛错、旧文�
     await expect(store.migrate()).resolves.toBeUndefined()
     // 目标损坏文件未被旧文件内容覆盖（字节原样）。
     expect(await fsp.readFile(NEW_FILE(dir), 'utf8')).toBe(bad)
+  })
+})
+
+describe('跨 provider 对齐：同一个模型在任何一家 provider 下都是同一档', () => {
+  it('重模型在它出现的各家 provider 上都解析成 high', () => {
+    const providers = ['acp:acp-workbuddy', 'acp:acp-qwen-office', 'acp:acp-trae-cn', 'acp:opencode-global', 'acp:acp-openrouter']
+    for (const provider of providers) expect(presetLevel(provider, 'kimi-k3.1-pro'), provider).toBe('high')
+    for (const provider of ['acp:grok-global', 'acp:opencode-global', 'acp:acp-openrouter']) {
+      const model = provider === 'acp:acp-openrouter' ? 'x-ai/grok-4.7' : 'grok-4.7'
+      expect(presetLevel(provider, model), provider).toBe('high')
+    }
+  })
+
+  it('轻模型在它出现的各家 provider 上都解析成 low', () => {
+    const cases: Array<[string, string]> = [
+      ['acp:acp-qwen-office', 'qwen4-max'],
+      ['acp:acp-opencode-global', 'qwen4-max'],
+      ['acp:acp-openrouter', 'qwen/qwen4-max'],
+      ['acp:acp-trae-cn', 'mimo-v2.6-pro'],
+      ['acp:acp-workbuddy', 'mimo-v2.6-pro'],
+      ['acp:acp-opencode-global', 'mimo-v2.6-pro'],
+    ]
+    for (const [provider, model] of cases) expect(presetLevel(provider, model), `${provider}/${model}`).toBe('low')
+  })
+
+  it('预填表没列到的 provider 也按模型本身回落（跨家同档，不因缺对而掉回默认）', () => {
+    expect(presetLevel('acp:acp-some-other-row', 'kimi-k3.1-pro')).toBe('high')
+    expect(presetLevel('acp:acp-some-other-row', 'qwen4-max')).toBe('low')
+    // 大小写与首尾空格不敏感
+    expect(presetLevel('acp:acp-some-other-row', '  Kimi-K3.1-Pro ')).toBe('high')
+  })
+
+  it('预填表里没有「同一模型配两个档位」的数据错误', () => {
+    expect(presetConflicts()).toEqual([])
   })
 })
