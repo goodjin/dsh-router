@@ -186,9 +186,10 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
     // 不用 ~/.dsh 硬编码（那会越过 dataDir、破测试/临时 DSH_HOME 隔离）。
     modelLevels: (() => {
       const store = createModelLevelsStore(runtime.dataDir)
-      // 一次性迁移旧落点（旧版 <dataDir>/levels.json、独立提供方插件版
-      // <dataDir>/model-levels/levels.json）到 <dataDir>/collaboration/model-levels.json。
-      // fire-and-forget：迁移失败绝不挡装载（migrate 内部已全兜底，这里再兜一层）。
+      // 就绪屏障：migrate() 在 store 暴露给调用方之前同步入队（enqueue 同步链接 writeChain），
+      // 与 set() 共用同一串行写队列，因此任何后续 set 都排在迁移之后；加上 migrate 写前
+      // 重新检查目标（NOT_FOUND 才搬），保证「用户先 set(high) 成功 → 迁移稍后完成」不会用
+      // 旧文件内容覆盖新保存。迁移失败绝不挡装载（migrate 内部已全兜底、永不抛，这里再兜一层）。
       void store.migrate().catch((error) => {
         console.warn('[dsh-router] model-levels 迁移失败（不挡装载）:', error instanceof Error ? error.message : String(error))
       })

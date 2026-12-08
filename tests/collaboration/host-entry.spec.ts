@@ -474,3 +474,49 @@ describe('R3 sessionController 卸载后 modelCatalog 取用器不残留旧引�
     expect(await face.modelCatalog!()).toBeUndefined()
   })
 })
+
+describe('entry：modelLevels 落在 DSH_HOME/router/collaboration/model-levels.json，迁移被触发', () => {
+  const homeRoots: string[] = []
+  afterAll(async () => {
+    // entry 的 roles/prompt seed 是 fire-and-forget：删 home 时可能仍在写 collaboration/ 子目录，
+    // ENOTEMPTY 是并发而非真残留。给 rm 重试窗口让后台 settle 后再删。
+    await Promise.all(homeRoots.map((dir) => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })))
+  })
+
+  it('face.modelLevels.path 落在 $DSH_HOME/router/collaboration/model-levels.json；旧文件被迁移到新位置', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'router-ml-entry-home-'))
+    homeRoots.push(home)
+    const fsp = await import('node:fs/promises')
+    // 旧落点 <dataDir>/levels.json（dataDir = $DSH_HOME/router）。
+    const dataDir = join(home, 'router')
+    const legacy = join(dataDir, 'levels.json')
+    await fsp.mkdir(dataDir, { recursive: true })
+    const OLD = JSON.stringify({ version: 1, levels: { 'acp:acp-zcode': { 'GLM-5.3': 'low' } } })
+    await fsp.writeFile(legacy, OLD)
+
+    const prev = process.env.DSH_HOME
+    process.env.DSH_HOME = home
+    try {
+      const provided: Array<[string, unknown]> = []
+      const ctx = { provide(name: string, value: unknown) { provided.push([name, value]); return () => {} }, effect: () => () => {} }
+      entryApply(ctx, undefined)
+      const face = provided.find(([n]) => n === 'routerCollaboration')![1] as {
+        modelLevels: { path: string; migrate(): Promise<void>; read(): Promise<{ entries: Array<{ provider: string; model: string; level: string }> }> }
+      }
+      // 路径断言：落在 $DSH_HOME/router/collaboration/model-levels.json。
+      expect(face.modelLevels.path).toBe(join(dataDir, 'collaboration', 'model-levels.json'))
+      // 迁移是 fire-and-forget：await 一次（幂等）确保 entry 触发的迁移已落盘，再断言文件。
+      await face.modelLevels.migrate()
+      // 迁移被触发：旧文件搬到新位置，内容逐字一致。
+      expect(await fsp.readFile(face.modelLevels.path, 'utf8')).toBe(OLD)
+      // 旧文件保留不删。
+      expect(await fsp.readFile(legacy, 'utf8')).toBe(OLD)
+      // read 现在读到迁移后的条目。
+      const result = await face.modelLevels.read()
+      expect(result.entries).toEqual([{ provider: 'acp:acp-zcode', model: 'GLM-5.3', level: 'low', source: 'explicit' }])
+    } finally {
+      if (prev === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = prev
+    }
+  })
+})
