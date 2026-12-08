@@ -30,6 +30,10 @@
 
 ## 3. 派发契约（`router_dispatch`）
 
+> **实现状态（2026-12-08 收口）**：本节「按能力级别选模型」「推理强度取中间档」等小节描述的能力级别实现
+> （A–F）已修完独立评审阻断项并合入本地 main（HEAD 4b53ff4），全量 752 passed / 2 skipped、typecheck / build 绿。
+> 共享 UI 包 dsh-model-settings-ui 0.2.1 已重建内联进 12 个消费仓。下方描述与最终实现一致；差异处以源码为准。
+
 参数：`rootSessionId`、`role`、`task`、`mode` 必填；`taskId` / `taskTitle` / `parentTaskId` /
 `expectedChildId` 按模式可选。
 
@@ -41,11 +45,20 @@
   （`assignment.sessions=[childId]`，待处理）。返回
   `{childId, taskId, createdTask, record}`；登记失败返回 `childId + recordError`（子会话已存在不丢）。
   spawn 失败时自动建的任务会留下——这是**准确的**（任务存在、尚未派发），模型可带 `taskId` 重派。
-- **推理强度**：**2026-12-01 起改为「候选支持才传」**（此前是一律中等）：先查宿主模型目录的确切路由
-  元数据（`ctx.llm.resolveModelInfo`），候选支持 `medium` 才带 `reasoningEffort: 'medium'`；不支持或目录读不到
-  就**不出现该键**（按该模型/通道自己的默认）。理由：硬传一档模型不认的强度会让子会话第一轮就死
-  （`UNSUPPORTED_REASONING_EFFORT`，2026-11-30 起多次现场）。角色没配候选时不出现 `agentOptions`，
-  也不单独补强度。失败回退换下一个候选时按**换过去的那个候选**的能力决定带不带强度（不带也不改模型）。
+- **推理强度**：**2026-12-08 起改为「取模型声明档位的中间档」**（2026-12-01 版「候选支持才传 medium」、
+  更早的「一律中等」均已被取代）：先查宿主模型目录该模型的声明档位
+  （`resolveModelInfo(...).reasoning.efforts`），按档名去空白、小写后排序
+  （none/off < minimal < low/light < medium < high < xhigh/extra_high < max，未知档排末尾），取排序后中间一档
+  （偶数档取靠下那档）作为 `reasoningEffort`，传出模型自己声明的原档名；目录读不到 / 空档位就**不出现该键**
+  （按该模型/通道自己的默认）。理由：硬传一档模型不认的强度会让子会话第一轮就死
+  （`UNSUPPORTED_REASONING_EFFORT`，2026-11-30 起多次现场）。判定与降级口径集中在
+  `src/collaboration/reasoning-effort.ts` 的 `pickMidReasoningEffort`，派发与失败回退两处共用；没配候选时不出现
+  `agentOptions`，也不单独补强度。失败回退换下一个候选时按**换过去的那个候选**自己的档位取中间档。
+- **按能力级别选模型（2026-12-08 起，与高/中/低标签）**：`router_dispatch` 可选 `level`
+  （`high|medium|low`，缺省中，只对 spawn 生效）。生效级别 = 显式标签 > 内置预填 > 默认 medium（身份按「提供方 + 模型」
+  逐字精确，允许正斜杠 id）。派发链：按级别取候选（显式 ∪ 预填 ∪ 默认）→ 与宿主可路由目录求交（未安装 / 被隐藏 / failures / 组内缺失的剔除并按 `provider-empty` / `missing` 归因）→ 熔断 → 额度 → 均匀洗牌（Fisher–Yates，`shuffleCandidates`）取首位。退让链 `[L, 中]`：高级别无可路由候选（或全被额度跳过）退到中档继续派，中档无候选才拒绝（建任务之前，不留孤儿任务）；中档是退让终点，中档额度不足时忽略额度照常派（不堵死任务），
+  返回 `level` 是嵌套对象 `{requested, used, source, fallback{from, reason, skipped[], note}, note}`，`source` 按实际派出模型的洗牌后首位生效级别取。级别过滤叠加熔断与额度口径（跳过熔断期 / 额度不足候选，全跳过仍照派并说明），
+  被跳过候选与不可路由归因落在 `breaker` / `catalog` / `quota` 块。依赖宿主 `sessionController`（模型目录服务，由 `@deepseek-ai/dsh-web-app` 提供、dsh-base 不含；入口用 `ctx.inject(['sessionController'])` 取用器，调用时读 live 值、卸载置 undefined 不留旧引用）：没装 web-app 类宿主或目录读不到时在建任务前拒绝，并区分「目录为空 / 服务未就绪」与「全部不可路由」。
 - **continue（追加）**：`expectedChildId` 必填。在所有分工记录里找 `sessions` 含该子会话的，
   **必须唯一**（零个→拒绝「没有登记」；多个→拒绝「归属不唯一」，不猜）。找到后把追加要求
   **自动拼进归属任务的描述**（`[追加要求]` 分隔），再向该子会话投递；回执为空/投递抛错都报错，

@@ -85,15 +85,30 @@ node /Users/good/github/dsh-plugins/scripts/check-host-rows.mjs dsh-router   # �
 ```
 
 patch 现含：裸包名根服务行（`@goodjin2/dsh-router`）+ 独立工作台行（`@goodjin2/dsh-router/workbench`，
-模块级必需 inject ['webServer','connection','routerCollaboration'] 挂四条协作 HTTP 路由
-（/router/collaboration/{records,record,roles,models}），与工具行共享同一 RecordStore/RoleStore 单实例，
+模块级必需 inject ['webServer','connection','routerCollaboration'] 挂协作 HTTP 路由
+（/router/collaboration/{records,record,roles,models}，以及能力级别读写与角色坏文件清单
+/router/collaboration/{model-levels,role-problems}），与工具行共享同一 RecordStore/RoleStore 单实例，
 工作台行捕获宿主 sessionController（可选能力），/router/collaboration/models 取 sessionController.modelCatalog() 的可路由分组（与界面模型选择器同源），failures 不进清单；拿不到目录时 models 路由返回 unavailable:true，绝不退回全量枚举）+ 一条静态「Router」预设行（`dsh-router`/`Router`，
 persona `complete:true`，prefix 只是**一句中性兜底身份**（`personaPrompt` 单一来源）——**Router 手册不在 persona 里**，它是固定名文件 `collaboration/prompts/router.md` 的内容，由协作上下文行按会话注入）+ 九条协作工具行（含派发工具
-`router_dispatch`：职责注入由代码完成（注入被派发子会话的**系统提示词**，初始指令里不再带角色名与职责正文），内部经 subagents 服务选 spawn/continue（**fork 已删除**：只有 spawn 新建与 continue 追加两种），自动登记分工记录；**推理强度按候选能力给
-（2026-12-01 起不再一律中等）：先查宿主模型目录的确切路由元数据（`ctx.llm.resolveModelInfo`），
-候选支持 `medium` 才带 `reasoningEffort: 'medium'`，不支持或目录读不到就**不出现该键**（按该模型/通道自己的默认）——
-硬传一档模型不认的强度会让子会话第一轮就死（`UNSUPPORTED_REASONING_EFFORT`）；判定与降级口径集中在
-`src/collaboration/reasoning-effort.ts`，派发与失败回退两处调用点共用；没配候选时不传 `agentOptions`、不单独补强度）；
+`router_dispatch`：职责注入由代码完成（注入被派发子会话的**系统提示词**，初始指令里不再带角色名与职责正文），内部经 subagents 服务选 spawn/continue（**fork 已删除**：只有 spawn 新建与 continue 追加两种），自动登记分工记录；
+**派发按「能力级别」选模型（高/中/低，缺省中；2026-12-08 起）**：`level` 参数可选（`high|medium|low`，只对 spawn 生效，
+continue 忽略不报错）；生效级别 = 显式标签 > 内置预填 > 默认 medium，身份按「提供方 + 模型」逐字精确（去空白、拒空节
+点/反斜杠/>200 字符，允许正斜杠以容纳 OpenRouter 路由 id；标签表用 `Object.create(null)` 防原型键污染）。派发链：按级别
+取候选（显式 ∪ 预填 ∪ 默认）→ **与宿主可路由目录求交**（未安装 / 被隐藏 / failures / 组内缺失的剔除，并按
+`provider-empty` / `missing` 归因）→ **熔断**（`filterTripped`）→ **额度**（`filterByQuota`）→ **均匀洗牌**（Fisher–Yates，
+`shuffleCandidates`），洗牌后的顺序即回退链、派发时定死。级别退让链为 `[L, 中]`（请求中档时只有一级）：请求级别没有可路由
+候选（或全被额度跳过）就退到「中」继续派；「中」档若也没有可路由候选则拒绝派发（建任务之前，不留孤儿任务）；「中」是退让
+终点，中档额度不足时**忽略额度预判照常派**（不堵死任务）。返回值的 `level` 是嵌套对象 `{requested, used, source,
+fallback{from, reason, skipped[], note}, note}`：`source` 按实际派出模型的洗牌后首位生效级别取，`fallback` 写被放弃级的归因
+（cause ∈ quota/missing/provider-empty），分工记录正文首行带「【级别退让】」说明。派发依赖宿主 `sessionController`（模型目录
+服务，由 `@deepseek-ai/dsh-web-app` 提供、dsh-base 不含）：入口用 `ctx.inject(['sessionController'])` 的**取用器**（调用时读 live
+值，晚注入/重启后也能取到，卸载置 undefined 不留旧引用），目录读不到时在建任务前拒绝并区分「目录为空 / 服务未就绪」与「全部不可
+路由」；装了 router 的 profile 目前都同时装 web-app，所以这是装载约束。
+**推理强度取中间档（2026-12-08 起取代旧的「一律 medium / 只认 medium」口径）**：查宿主模型目录该模型的声明档位
+（`resolveModelInfo(...).reasoning.efforts`），按档名去空白、小写后排序（none/off < minimal < low/light < medium < high <
+xhigh/extra_high < max，未知档排末尾），取排序后中间一档（偶数档取靠下那档）作为 `reasoningEffort`；查不到目录 / 空档位就
+不带该键（按该模型/通道自己的默认），派发与运行中失败回退两处共用；判定集中在 `src/collaboration/reasoning-effort.ts` 的
+`pickMidReasoningEffort`，传出的用模型自己声明的原档名（不改大小写）；没配候选时不传 `agentOptions`、不单独补强度）；
 `taskId` 可选，省略即自动建任务；含压缩工具 `router_compact`：只压上次检查点以来的已闭合回合、原位取代成
 任务列表检查点，走 `session.append(surfaceOp:replace)` 公开 API，**不自动压**）+ 协作上下文行（角色清单 + **活跃任务完整描述**注入）+ DSH 原生
 执行/用户提问/项目指令/默认压缩/子代理控制（仅 `tool-subagent-control`；原生 spawn 工具行已删，
