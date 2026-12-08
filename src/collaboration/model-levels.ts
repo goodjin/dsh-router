@@ -8,11 +8,11 @@
  * 一并透出，界面据此显示「预填 / 默认」标记。级别值用英文 id（high/medium/low），
  * 与现有 mode/kind 参数一致，避开编码与大小写问题。
  *
- * 文件：<dataDir>/levels.json（dataDir 缺省 $DSH_HOME/model-levels，
- * 与 RecordStore/RoleStore 同一个根）。形状 { version: 1, levels: { provider: { model: level } } }，
- * 只存显式条目——默认中由代码给、不落盘；预填是代码常量、永远不落盘。用户手改坏了
- * 这份文件不影响派发（读坏按空表 + 进程内告警一次），写入则被拒绝，不覆盖可能
- * 手改坏的文件。
+ * 文件：<dataDir>/collaboration/model-levels.json（dataDir 缺省 $DSH_HOME/router，与设计 §3.2 一致；
+ * 旧实现曾写 <dataDir>/levels.json，migrate() 一次性把旧落点搬到新文件，旧文件保留不删）。
+ * 形状 { version: 1, levels: { provider: { model: level } } }，只存显式条目——默认中由代码给、
+ * 不落盘；预填是代码常量、永远不落盘。用户手改坏了这份文件不影响派发（读坏按空表 + 进程内
+ * 告警一次），写入则被拒绝，不覆盖可能手改坏的文件。
  *
  * 原子写与目录/符号链接防护照搬 roles.ts（同目录临时文件 + rename、失败删临时文件、
  * PathGuard）；进程内写队列串行：读改写从入口排队，按提交顺序执行。
@@ -309,10 +309,14 @@ function flatten(levels: Record<string, Record<string, ModelLevel>>): ModelLevel
 
 /** 创建模型级别存储。dataDir 缺省 $DSH_HOME/router（调用方传入解析后的 dataDir）。 */
 export function createModelLevelsStore(dataDir: string, deps: { fs?: CollaborationFs } = {}) {
-  // 与独立提供方插件（@goodjin2/dsh-model-levels）共用同一份文件：
-  // 级别数据只有一份，谁写谁读都落在 <dataDir>/levels.json，不存在两套账。
+  // 级别数据只有一份，落在 <dataDir>/collaboration/model-levels.json（与设计 §3.2 一致：
+  // dataDir 缺省 $DSH_HOME/router）。旧实现硬编码 ~/.dsh/model-levels/levels.json 会越过 dataDir
+  // （破测试/临时 DSH_HOME 隔离、与设计不符），改回 dataDir 下的协作目录单一份。
   const base = dataDir
-  const path = join(base, 'levels.json')
+  const path = join(base, FILE_RELATIVE)
+  // 历史可能落点（迁移来源，只读不删）：① 旧版 <dataDir>/levels.json；
+  // ② 更早的独立提供方插件版 <dataDir>/model-levels/levels.json。
+  const legacyPaths = [join(base, 'levels.json'), join(base, 'model-levels', 'levels.json')]
   const fs = deps.fs ?? nodeFs()
   const guard = new PathGuard(fs, base)
 
@@ -331,6 +335,47 @@ export function createModelLevelsStore(dataDir: string, deps: { fs?: Collaborati
   return {
     /** 文件路径（GET 回显给界面）。 */
     path,
+
+    /**
+     * 一次性、幂等、永不抛错的旧文件迁移：新文件不存在且某个旧落点（legacyPaths，按序）
+     * 有可读内容时，把该旧文件内容原子搬到新文件（旧文件保留不删）。新文件已存在则不动。
+     * 用途：旧实现曾把级别写在 <dataDir>/levels.json 或 <dataDir>/model-levels/levels.json；
+     * 改到 <dataDir>/collaboration/model-levels.json 后，已有用户的标签在这两个旧位置，不迁就丢标签。
+     * 全程 try/catch 兜底：任何读/写失败都吞掉（迁移失败绝不能挡装载/派发），按空表继续。
+     */
+    async migrate(): Promise<void> {
+      try {
+        // 新文件已存在（且是常规文件）→ 不动，绝不覆盖用户可能在改的新文件。
+        try {
+          await guard.assertRegularFile(path, '模型能力级别文件')
+          return
+        } catch (error) {
+          // NOT_FOUND = 新文件不存在，继续找旧文件搬；其它（坏符号链接等）也尝试旧文件。
+          if (!(error instanceof CollaborationError)) return
+          if (error.code !== 'NOT_FOUND' && error.code !== 'INVALID_INPUT') return
+        }
+        // 新文件不存在 → 按序找旧落点，第一个可读的就原子搬到新文件（旧文件保留不删）。
+        for (const legacy of legacyPaths) {
+          let text: string
+          try {
+            text = await fs.readFile(legacy)
+          } catch {
+            continue // 这个旧落点没有/读不了，试下一个。
+          }
+          // 旧文件内容不校验：坏 JSON 也照搬（搬过去后 read() 仍按空表 + corrupt 处理，
+          // 与「旧文件本身坏」行为一致，不丢用户可能想手改的内容）。
+          try {
+            await guard.assertDirChain(path)
+            await atomicWrite(fs, path, text)
+          } catch {
+            /* 写失败：吞掉，下次装载再试。 */
+          }
+          return
+        }
+      } catch {
+        /* 迁移永不抛错。 */
+      }
+    },
 
     /** 现读不缓存：文件不存在 = 空；坏 JSON/版本/形状/枚举/键 → corrupt；其它读错误 → io。读不抛。 */
     async read(): Promise<ModelLevelsRead> {

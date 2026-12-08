@@ -16,7 +16,6 @@
  * 不起引擎；存储真正做 IO 时才碰文件系统。
  */
 
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 import Schema from '@deepseek-ai/schemastery'
@@ -183,8 +182,18 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
     getLlm: () => llmFace,
     // 按调用时读 live scFace：sessionController 晚注入也取得到；卸载后置 undefined → 取用器返回 undefined。
     modelCatalog: makeModelCatalogAccessor(() => scFace),
-    // 级别存储跟着独立提供方插件走：同一份 $DSH_HOME/model-levels/levels.json。
-    modelLevels: createModelLevelsStore(join(homedir(), '.dsh', 'model-levels')),
+    // 级别存储：落在 runtime.dataDir 下的协作目录单一份（与设计 §3.2 一致），
+    // 不用 ~/.dsh 硬编码（那会越过 dataDir、破测试/临时 DSH_HOME 隔离）。
+    modelLevels: (() => {
+      const store = createModelLevelsStore(runtime.dataDir)
+      // 一次性迁移旧落点（旧版 <dataDir>/levels.json、独立提供方插件版
+      // <dataDir>/model-levels/levels.json）到 <dataDir>/collaboration/model-levels.json。
+      // fire-and-forget：迁移失败绝不挡装载（migrate 内部已全兜底，这里再兜一层）。
+      void store.migrate().catch((error) => {
+        console.warn('[dsh-router] model-levels 迁移失败（不挡装载）:', error instanceof Error ? error.message : String(error))
+      })
+      return store
+    })(),
   }
   // 服务必须发布到根作用域：预设内部插件（tools/context 行）经 isolate 符号解析服务，
   // 只有根级 provide 才能让所有子上下文（含预设 realm）看见。ctx.provide 只发布到
