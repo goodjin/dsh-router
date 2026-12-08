@@ -357,3 +357,120 @@ describe('P1-1 modelCatalog 取用器按调用时取值', () => {
     expect(await face.modelCatalog!()).toBeUndefined()
   })
 })
+
+// R3（独立评审 d6e7001c）：sessionController 单独卸载/切换后，modelCatalog 取用器不得残留旧引用。
+// cordis 语义：ctx.inject(['sessionController'], cb) 是 ctx.plugin({inject, apply: cb}) 的简写，
+// cb 作为插件体在 (ctx, config) 下运行——cb 收到的第一个参数就是 ctx（effect/on 等已在 ctx 上 mixin）。
+// 当 sessionController 变化/消失时，该 inject fiber 卸载、其 effect disposer 逆序执行；重新注入时
+// 旧 fiber 卸载、新 fiber 运行。旧实现只在 cb 里给 scFace 赋值、不注册任何 per-inject 清理，只有整
+// 个 router dispose 才把 scFace 置空——所以 sessionController 单独卸载后取用器仍返回旧目录。
+// 本测试在旧实现（无 per-inject 清理）上会失败：卸载后取用器仍返回旧 catalog，而非 undefined。
+describe('R3 sessionController 卸载后 modelCatalog 取用器不残留旧引用', () => {
+  interface Catalog { groups: unknown[]; routableProviders: string[]; failures: unknown[] }
+  function catalogFace(catalog: Catalog) {
+    return { modelCatalog: () => Promise.resolve(catalog) }
+  }
+
+  /** 每个 inject fiber 内 ctx.effect 注册的 disposer 收集于此，模拟 cordis 在 fiber 卸载时逆序执行。 */
+  function makeCtx() {
+    const provided: Array<[string, unknown]> = []
+    const injected: Array<Record<string, unknown>> = []
+    const effectDisposers: Array<() => void> = []
+    let scInjectCb: ((child: unknown) => unknown) | undefined
+    const ctx = {
+      provide(name: string, value: unknown) { provided.push([name, value]); return () => {} },
+      // 捕获注入回调内注册的 effect disposer，便于测试手动触发「fiber 卸载」。
+      effect(factory: () => unknown) {
+        const disposer = factory()
+        if (typeof disposer === 'function') effectDisposers.push(disposer as () => void)
+        return () => {}
+      },
+      inject(names: string[], cb: (child: unknown) => unknown) {
+        if (names.includes('sessionController')) {
+          // 包装：cordis 的 inject cb 第一个参数是 ctx（effect 已 mixin），
+          // 测试手动再触发时也要把当前 child 与 effect 合成 ctx 形状。
+          scInjectCb = (child: unknown) => cb({ ...(child as Record<string, unknown>), effect: ctx.effect })
+        }
+        cb({ ...injected[injected.length - 1], effect: ctx.effect })
+        return { dispose() {} }
+      },
+    }
+    return { ctx, provided, injected, effectDisposers, getScInjectCb: () => scInjectCb }
+  }
+
+  it('注入 A → 取用器读到 A；A 的 inject fiber 卸载 → 取用器返回 undefined（不残留 A）', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'router-r3-unload-'))
+    seededRoots.push(dir)
+    const h = makeCtx()
+    const dispose = entryApply(h.ctx as never, { dataDir: dir })
+    await waitUntil(async () => (await (h.provided.find(([n]) => n === "routerCollaboration")![1] as { roles: { list(): Promise<unknown[]> } }).roles.list()).length >= PRESET_ROLE_TEMPLATES.length)
+    const face = h.provided.find(([n]) => n === 'routerCollaboration')![1] as {
+      modelCatalog?: () => Promise<unknown> | undefined
+    }
+    const catalogA: Catalog = { groups: [{ id: 'gA', models: [{ id: 'mA' }] }], routableProviders: ['gA'], failures: [] }
+    h.injected.push({ sessionController: catalogFace(catalogA) })
+    h.getScInjectCb()!(h.injected[h.injected.length - 1])
+    // 注入 A 后取用器读到 A。
+    let wrapped = await face.modelCatalog!() as { modelCatalog: () => Promise<Catalog> } | undefined
+    expect(wrapped).toBeDefined()
+    expect(await wrapped!.modelCatalog()).toEqual(catalogA)
+    // 模拟 A 的 inject fiber 卸载：cordis 会执行该 fiber 内 effect 注册的 disposer。
+    const disposersBefore = h.effectDisposers.length
+    expect(disposersBefore).toBeGreaterThan(0)
+    for (let i = disposersBefore - 1; i >= 0; i--) h.effectDisposers[i]!()
+    // 卸载后：scFace 应被身份守卫清掉 → 取用器返回 undefined，不残留 A。
+    expect(await face.modelCatalog!()).toBeUndefined()
+    dispose()
+  })
+
+  it('注入 A → A 卸载 → 再注入 B → 取用器读到 B（不是 A）；B 卸载 → undefined', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'router-r3-reinject-'))
+    seededRoots.push(dir)
+    const h = makeCtx()
+    const dispose = entryApply(h.ctx as never, { dataDir: dir })
+    await waitUntil(async () => (await (h.provided.find(([n]) => n === "routerCollaboration")![1] as { roles: { list(): Promise<unknown[]> } }).roles.list()).length >= PRESET_ROLE_TEMPLATES.length)
+    const face = h.provided.find(([n]) => n === 'routerCollaboration')![1] as {
+      modelCatalog?: () => Promise<unknown> | undefined
+    }
+    const catalogA: Catalog = { groups: [{ id: 'gA', models: [{ id: 'mA' }] }], routableProviders: ['gA'], failures: [] }
+    const catalogB: Catalog = { groups: [{ id: 'gB', models: [{ id: 'mB' }] }], routableProviders: ['gB'], failures: [] }
+    // 注入 A。
+    h.injected.push({ sessionController: catalogFace(catalogA) })
+    h.getScInjectCb()!(h.injected[h.injected.length - 1])
+    let wrapped = await face.modelCatalog!() as { modelCatalog: () => Promise<Catalog> } | undefined
+    expect(await wrapped!.modelCatalog()).toEqual(catalogA)
+    // A 的 fiber 卸载。
+    const beforeA = h.effectDisposers.length
+    for (let i = beforeA - 1; i >= 0; i--) h.effectDisposers[i]!()
+    expect(await face.modelCatalog!()).toBeUndefined()
+    // 再注入 B（新 fiber，新的 effect disposer）。
+    h.injected.push({ sessionController: catalogFace(catalogB) })
+    h.getScInjectCb()!(h.injected[h.injected.length - 1])
+    wrapped = await face.modelCatalog!() as { modelCatalog: () => Promise<Catalog> } | undefined
+    expect(wrapped).toBeDefined()
+    // 必须读到 B，不是残留的 A。
+    expect(await wrapped!.modelCatalog()).toEqual(catalogB)
+    // B 的 fiber 卸载。
+    const beforeB = h.effectDisposers.length
+    for (let i = beforeB - 1; i >= beforeA; i--) h.effectDisposers[i]!()
+    expect(await face.modelCatalog!()).toBeUndefined()
+    dispose()
+  })
+
+  it('整 router dispose 后取用器返回 undefined', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'router-r3-dispose-'))
+    seededRoots.push(dir)
+    const h = makeCtx()
+    const dispose = entryApply(h.ctx as never, { dataDir: dir })
+    await waitUntil(async () => (await (h.provided.find(([n]) => n === "routerCollaboration")![1] as { roles: { list(): Promise<unknown[]> } }).roles.list()).length >= PRESET_ROLE_TEMPLATES.length)
+    const face = h.provided.find(([n]) => n === 'routerCollaboration')![1] as {
+      modelCatalog?: () => Promise<unknown> | undefined
+    }
+    const catalog: Catalog = { groups: [], routableProviders: [], failures: [] }
+    h.injected.push({ sessionController: catalogFace(catalog) })
+    h.getScInjectCb()!(h.injected[h.injected.length - 1])
+    expect(await face.modelCatalog!()).toBeDefined()
+    dispose()
+    expect(await face.modelCatalog!()).toBeUndefined()
+  })
+})

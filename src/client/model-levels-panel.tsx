@@ -159,18 +159,24 @@ function useProviderControllers(
   snapshot: CollaborationModelLevelsSnapshot | undefined,
 ): Map<string, ReturnType<typeof createModelLevelsController>> {
   const cacheRef = useRef(new Map<string, ReturnType<typeof createModelLevelsController>>())
+  // R1（独立评审 d6e7001c）：seedFetch 旧实现闭包冻住**首次**快照——controller 缓存命中后不再
+  // 重建，seedFetch 仍返回旧快照，refresh/save 后 load() 拉到的还是旧数据。改用 ref 每次读最新
+  // 快照：cache 命中也拿到当前 snapshot，load() 据此刷新内部快照（显示与筛选一致）。
+  const snapshotRef = useRef(snapshot)
+  snapshotRef.current = snapshot
   const controllers = useMemo(() => {
     const map = new Map<string, ReturnType<typeof createModelLevelsController>>()
     for (const id of providerIds) {
       let controller = cacheRef.current.get(id)
       if (controller === undefined) {
-        // GET 复用面板已取的快照（不发网络）；PUT 走真实 fetchImpl。
+        // GET 复用面板已取的快照（不发网络）；PUT 走真实 fetchImpl。seedFetch 每次读最新快照（ref）。
         const seedFetch = (async (input: string, init?: Readonly<{ headers?: Record<string, string>; body?: string }>) => {
           if (init?.body !== undefined) return (fetchImpl ?? defaultFetch)(input, init)
+          const current = snapshotRef.current
           return {
             ok: true,
             status: 200,
-            json: async () => snapshot ?? { path: undefined, catalogUnavailable: true, entries: [], problem: undefined },
+            json: async () => current ?? { path: undefined, catalogUnavailable: true, entries: [], problem: undefined },
           }
         }) as NonNullable<ModelLevelsPanelProps['fetchImpl']>
         controller = createModelLevelsController({ provider: id, fetch: seedFetch })
@@ -225,12 +231,6 @@ function groupByProvider(entries: readonly ModelLevelEntry[]): ProviderGroup[] {
 }
 
 /** 搜索 + 级别筛选：命中 = （关键字空 或 provider/model 名或 id 命中）且（级别=all 或该行级别命中）。 */
-function entryMatches(entry: ModelLevelEntry, terms: readonly string[], levelFilter: LevelFilter): boolean {
-  if (levelFilter !== 'all' && entry.level !== levelFilter) return false
-  if (terms.length === 0) return true
-  const fields = [entry.provider, entry.providerName, entry.model, entry.modelName].map((f) => f.toLowerCase())
-  return terms.every((term) => fields.some((field) => field.includes(term)))
-}
 
 /** 面板主体。 */
 export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
@@ -293,15 +293,30 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
 
   const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean)
 
+  // R1（独立评审 d6e7001c）：筛选与显示必须同源——都从 controller.getRow 取级别（保存/刷新后
+  // 的当前值），不能读裸 snapshot.entry.level（保存后显示更新、筛选不更新 → 按新级别筛选时该行
+  // 消失）。controller 缺失时回落到 entry.level（首次快照未 load 完前的兜底）。
+  const rowLevelOf = (entry: { provider: string; model: string; level: string }): string => {
+    const controller = controllers.get(entry.provider)
+    const row = controller?.getRow(entry.model)
+    return row?.value ?? entry.level
+  }
+  const entryMatchesRow = (entry: { provider: string; providerName: string; model: string; modelName: string; level: string }, terms: readonly string[], levelFilter: LevelFilter): boolean => {
+    if (levelFilter !== 'all' && rowLevelOf(entry) !== levelFilter) return false
+    if (terms.length === 0) return true
+    const fields = [entry.provider, entry.providerName, entry.model, entry.modelName].map((f) => f.toLowerCase())
+    return terms.every((term) => fields.some((field) => field.includes(term)))
+  }
+
   const groups = useMemo(() => {
     if (snapshot === undefined || !Array.isArray(snapshot.entries)) return []
     return groupByProvider(snapshot.entries)
       .map((group) => ({
         ...group,
-        entries: group.entries.filter((entry) => entryMatches(entry, terms, levelFilter)),
+        entries: group.entries.filter((entry) => entryMatchesRow(entry, terms, levelFilter)),
       }))
       .filter((group) => group.entries.length > 0)
-  }, [snapshot, terms, levelFilter])
+  }, [snapshot, terms, levelFilter, controllers])
 
   return (
     <div data-router-model-levels-panel style={PANEL_STYLE}>
