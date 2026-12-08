@@ -879,10 +879,10 @@ describe('推理强度按候选能力给（不强传一档模型不认的强度�
     expect(options).toEqual({ provider: 'acp:acp-zcode', model: 'GLM-5.3-Flash', reasoningEffort: 'medium' })
   })
 
-  it('候选不支持 medium → 不出现 reasoningEffort 键（只剩 provider/model）', async () => {
+  it('候选只有 low/high（无 medium）→ 取中间档 low（新行为：不固定 medium）', async () => {
     const options = await dispatchWithCatalog(() => ['low', 'high'])
-    expect(options).toEqual({ provider: 'acp:acp-zcode', model: 'GLM-5.3-Flash' })
-    expect(Object.keys(options!).sort()).toEqual(['model', 'provider'])
+    // pickMidReasoningEffort(['low','high']) = 'low'（2 元素，floor(1/2)=0）
+    expect(options).toEqual({ provider: 'acp:acp-zcode', model: 'GLM-5.3-Flash', reasoningEffort: 'low' })
   })
 
   it('目录读不到（resolveModelInfo 抛错）→ 不出现 reasoningEffort 键', async () => {

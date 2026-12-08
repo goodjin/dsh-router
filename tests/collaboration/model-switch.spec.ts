@@ -315,19 +315,19 @@ describe('model switch state machine', () => {
     expect(h.breakers.get(breakerKey('deepseek', 'deepseek-chat'))?.durationMs).toBe(5 * 60 * 60_000)
   })
 
-  it('候选不支持 medium 时回退不带 reasoningEffort（不硬传一档它不认的强度）', async () => {
+  it('候选换到后取新候选自己声明的中间档（新行为：不固定 medium）', async () => {
     const h = await harness({
       sequence: [
         { provider: 'p', model: 'm1' },
         { provider: 'p', model: 'm2' },
       ],
-      // m1 支持 medium，m2 只有 low/high（不认 medium）。
+      // m1 支持 medium，m2 只有 low/high（pickMidReasoningEffort(['low','high']) = 'low'）。
       efforts: (_provider, model) => (model === 'm1' ? ['medium'] : ['low', 'high']),
     })
     await endTurn(h, 'RATE_LIMIT', 1, { status: 429, message: '限流' })
     expect(h.select).toHaveBeenCalledTimes(1)
-    expect(h.select).toHaveBeenCalledWith({ provider: 'p', model: 'm2' })
-    expect(Object.keys(h.select.mock.calls[0]![0] as object)).not.toContain('reasoningEffort')
+    // 新行为：取 m2 自己的中间档 'low'（不是不传，也不是 medium）。
+    expect(h.select).toHaveBeenCalledWith({ provider: 'p', model: 'm2', reasoningEffort: 'low' })
   })
 
   it('目录读不到（模型元数据查不出）时回退不带 reasoningEffort', async () => {

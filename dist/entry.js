@@ -2866,8 +2866,51 @@ function formatBreakerLine(provider, model, state) {
 
 //#endregion
 //#region src/collaboration/reasoning-effort.ts
-/** 派发/回退想要的那一档强度（用户口径：中等）。只有候选支持它时才真的传。 */
-const CHILD_REASONING_EFFORT = "medium";
+/** 已知强度档的排序权重（越小越靠前；未知档归到 MAX_KNOWN 之后保持声明序）。 */
+const EFFORT_ORDER = {
+	"none": 0,
+	"off": 0,
+	"关闭": 0,
+	"minimal": 1,
+	"low": 2,
+	"light": 2,
+	"medium": 3,
+	"high": 4,
+	"xhigh": 5,
+	"extra_high": 5,
+	"max": 6
+};
+const UNKNOWN_RANK = 7;
+/**
+* 取强度档名（去空白、小写）的排序权重。未知档返回 UNKNOWN_RANK。
+*/
+function effortRank(id) {
+	return EFFORT_ORDER[id.trim().toLowerCase()] ?? UNKNOWN_RANK;
+}
+/**
+* 从模型声明的推理强度列表里取中间档（设计 §5 纯函数）。
+*
+* 规则：去空白后按 `none/off < minimal < low/light < medium < high < xhigh/extra_high < max`
+* 排序；未知档名在已知之后保持声明顺序（稳定排序）；同 id 去重留首；
+* 取 `floor((n-1)/2)`（0 基）；空数组 → undefined。
+* 返回的是输入列表里的原始 id（不动大小写）。
+*/
+function pickMidReasoningEffort(ids) {
+	if (ids.length === 0) return void 0;
+	const seen = /* @__PURE__ */ new Set();
+	const deduped = [];
+	for (const id of ids) {
+		const key = id.trim().toLowerCase();
+		if (seen.has(key)) continue;
+		seen.add(key);
+		deduped.push(id);
+	}
+	if (deduped.length === 0) return void 0;
+	const sorted = [...deduped].sort((a, b) => {
+		return effortRank(a) - effortRank(b);
+	});
+	return sorted[Math.floor((sorted.length - 1) / 2)];
+}
 /** 查目录的超时（毫秒）：目录是辅助信息，不值得为它拖住派发。 */
 const LOOKUP_TIMEOUT_MS = 2e3;
 /**
@@ -2899,35 +2942,26 @@ async function lookupModelInfo(llm, provider, model, signal) {
 	}
 }
 /**
-* 判定某个候选是否支持某一档推理强度。
-*
-* - `supported`：确切路由元数据里列出了这一档 id → 可以传。
-* - `unsupported`：元数据读到了、但没有这一档 → 不能传（传了会被宿主拒绝）。
-* - `unknown`：目录缺失/读不到/超时 → 判不了 → 按不支持处理（不传）。
-*/
-async function resolveEffortSupport(llm, provider, model, effort, signal) {
-	if (llm === void 0 || typeof llm.resolveModelInfo !== "function") return "unknown";
-	let info;
-	try {
-		info = await lookupModelInfo(llm, provider, model, signal);
-	} catch {
-		return "unknown";
-	}
-	if (typeof info !== "object" || info === null) return "unknown";
-	const reasoning = info.reasoning;
-	if (typeof reasoning !== "object" || reasoning === null) return "unknown";
-	const efforts = reasoning.efforts;
-	if (!Array.isArray(efforts)) return "unknown";
-	const ids = efforts.map((entry) => typeof entry === "object" && entry !== null ? entry.id : void 0).filter((id) => typeof id === "string");
-	if (ids.length === 0) return "unsupported";
-	return ids.includes(effort) ? "supported" : "unsupported";
-}
-/**
-* 派发/回退要用的强度选项：支持 → `'medium'`；不支持或判不了 → `undefined`
+* 派发/回退要用的强度选项：查目录取该模型声明的档位列表 → `pickMidReasoningEffort` 取中间档。
+* 目录读不到（llm 缺席 / resolveModelInfo 抛错 / 超时 / 无 reasoning 段 / 空档位表）→ `undefined`
 * （调用方据此**不出现** `reasoningEffort` 键，按该模型/通道自己的默认走）。
+*
+* 返回的是模型自己声明的原 id（不动大小写），不是归一后的名字。
 */
 async function childReasoningEffortOption(llm, candidate, signal) {
-	return await resolveEffortSupport(llm, candidate.provider, candidate.model, CHILD_REASONING_EFFORT, signal) === "supported" ? CHILD_REASONING_EFFORT : void 0;
+	if (llm === void 0 || typeof llm.resolveModelInfo !== "function") return void 0;
+	let info;
+	try {
+		info = await lookupModelInfo(llm, candidate.provider, candidate.model, signal);
+	} catch {
+		return;
+	}
+	if (typeof info !== "object" || info === null) return void 0;
+	const reasoning = info.reasoning;
+	if (typeof reasoning !== "object" || reasoning === null) return void 0;
+	const efforts = reasoning.efforts;
+	if (!Array.isArray(efforts)) return void 0;
+	return pickMidReasoningEffort(efforts.map((entry) => typeof entry === "object" && entry !== null ? entry.id : void 0).filter((id) => typeof id === "string"));
 }
 
 //#endregion
