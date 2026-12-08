@@ -31,14 +31,15 @@ DSH 管会话、通信、执行工具、持久化与宿主权限，插件只保�
   `mode=continue` 只投递并把追加要求拼进任务描述。派发只有两种方式：`spawn`（新建）与
   `continue`（追加）；`fork` 已删除。
 - **按能力级别选模型（高/中/低，缺省中）**：`router_dispatch` 的 `level` 参数可选。生效级别 =
-  显式标签 > 内置预填 > 默认 medium（身份按「提供方 + 模型」逐字精确），在该级别可路由候选里均匀洗牌后
-  随机取首位。级别依赖宿主 `sessionController`（模型目录服务，由 `@deepseek-ai/dsh-web-app` 提供、dsh-base
-  不含），所以按级别派发只在装了 web-app 类宿主的桌面版 / web 版可用，没装的宿主里 `router_dispatch` 会被
-  拒绝并点名「需要 web-app 类宿主」。各模型行设置页每行有「能力级别」下拉（逐行选择即保存），「模型」页底部
-  有跨提供方的能力级别面板；标签存 `collaboration/model-levels.json`。**注意：级别退让（高级别不可用时退低
-  级别）、退让原因的结构化回报、相关输出 schema、目录读取以及共享 UI 的逐行保存契约当前正处独立评审、尚未
-  定稿（评审发现目录捕获、退让、schema、共享 UI 保存等阻断项）；评审闭环前不要把上述任一行为当作已可用，
-  派发实际表现以修复后的代码与测试为准。**
+  显式标签 > 内置预填 > 默认 medium（身份按「提供方 + 模型」逐字精确，允许正斜杠 id），派发链为：按级别取候选
+  → 与宿主可路由目录求交（未安装/隐藏/failures/组内缺失剔除并按 `provider-empty`/`missing` 归因）→ 熔断 →
+  额度 → 均匀洗牌取首位。退让链 `[L, 中]`：高级别无可路由候选（或全被额度跳过）退到中档继续派，中档无
+  可路由候选才拒绝；中档是退让终点，中档额度不足时忽略额度照常派。返回 `level` 是嵌套对象
+  `{requested, used, source, fallback, note}`。级别依赖宿主 `sessionController`（模型目录服务，由
+  `@deepseek-ai/dsh-web-app` 提供、dsh-base 不含），所以按级别派发只在装了 web-app 类宿主的桌面版 / web 版
+  可用，没装的宿主里 `router_dispatch` 会被拒绝并点名「需要 web-app 类宿主」。各模型行设置页每行有「能力级别」
+  下拉（逐行选择即保存），「模型」页底部有跨提供方的能力级别面板；标签存 `<dataDir>/collaboration/model-levels.json`
+  （dataDir 缺省 `$DSH_HOME/router`，旧落点一次性幂等迁移、旧文件保留不删）。
 - **推理强度取中间档（已合入）**：派发与运行中失败切换都查宿主模型目录该模型的声明档位（`reasoning.efforts`），
   按档名排序后取中间一档（偶数档取靠下那档）作为 `reasoningEffort`，查不到 / 空档位就不带；判定集中在
   `src/collaboration/reasoning-effort.ts` 的 `pickMidReasoningEffort`。
@@ -71,8 +72,9 @@ DSH 管会话、通信、执行工具、持久化与宿主权限，插件只保�
 | 入口与规则 | `src/entry.ts` 装配一个 preset、七条记录工具、原生子会话工具、活跃任务视图缓存，并种下 Router 手册固定名文件 |
 | 工作记录 | `src/collaboration/{records,roles}.ts` 任务/分工/报告/角色模板的读写与会话关联 |
 | 工作台 | `src/client/collaboration-{api,store}.ts`、`collaboration-panel.tsx`：列表/详情/报告/成果链接/会话跳转/模板编辑（只读任务资料）；`model-levels-panel.tsx`：跨提供方能力级别面板（settings.models.footer） |
-| 模型级别 | `src/collaboration/model-levels.ts`：能力级别标签存储 / 预填 / 生效级别纯函数（`provider\0model` 身份）；`routes.ts` 的 `/router/collaboration/model-levels` 读写与 `/router/collaboration/role-problems` 角色坏文件清单 |
-| DSH 接入 | `src/collaboration/{tools,context,routes,runtime}.ts` 用现有子会话工具、只读运行事实；`dispatch.ts` 按级别选模型 + 熔断/额度退让；`reasoning-effort.ts` 取推理强度中间档 |
+| 模型级别 | `src/collaboration/model-levels.ts`：能力级别标签存储（`<dataDir>/collaboration/model-levels.json`，旧落点一次性幂等迁移、旧文件保留）+ 预填 + 生效级别纯函数（`Object.create(null)` 防原型键污染）；`routes.ts` 的 `/router/collaboration/model-levels` 读写（GET 按 `(provider, model)` 合并「可路由目录 ∪ 显式标签 ∪ 已安装 provider 的预填对」，已安装名单取自宿主 `llm` 面的 `listProviders`，目录不可用时 200 降级 `catalogUnavailable`）与 `/router/collaboration/role-problems` 角色坏文件清单（每次扫描重建） |
+| DSH 接入 | `src/collaboration/{tools,context,routes,runtime}.ts` 用现有子会话工具、只读运行事实；`entry.ts` 用 `ctx.inject(['sessionController'])` 取用器（调用时读 live 值、卸载置 undefined）捕获模型目录；`dispatch.ts` 按级别选模型 + 目录求交/熔断/额度/均匀洗牌 + 退让；`reasoning-effort.ts` 取推理强度中间档 |
+| 共享 UI 包 | `@goodjin2/dsh-model-settings-ui`（本仓 devDep `file:../dsh-model-settings-ui`，当前 0.2.1）：行组件加「能力级别」下拉、`levelPicker`、controller/hook；12 个消费仓各自内联 0.2.1 |
 | Router 手册 | `src/collaboration/{prompt,router-prompt}.ts`：内置默认文本（唯一来源）+ 固定名文件的种入/读取/TTL 缓存/失败兜底 |
 | 两级模型新增 | `src/collaboration/dispatch.ts` 可选 taskId 自动建任务 + continue 泛化；`src/collaboration/active-tasks.ts` 活跃任务视图缓存；`src/collaboration/compact.ts` 模型主动压的 `router_compact` 工具（任务列表检查点，住 tools 行） |
 

@@ -30,10 +30,9 @@
 
 ## 3. 派发契约（`router_dispatch`）
 
-> **实现状态（2026-12-08）**：本节「按能力级别选模型」「推理强度取中间档」等小节描述的是已合入 main（79b8ae6）
-> 的设计意图。该批能力级别实现（A–F）现正由独立代码评审复核，评审发现目录捕获、级别退让、输出 schema、共享
-> UI 逐行保存契约等**阻断项尚未闭环**；在这些阻断修复并复审通过前，实现表现可能与本节设计不一致，不要据本节
-> 当作已可用。下方保留原始设计描述，供修复时对照。
+> **实现状态（2026-12-08 收口）**：本节「按能力级别选模型」「推理强度取中间档」等小节描述的能力级别实现
+> （A–F）已修完独立评审阻断项并合入本地 main（HEAD 4b53ff4），全量 752 passed / 2 skipped、typecheck / build 绿。
+> 共享 UI 包 dsh-model-settings-ui 0.2.1 已重建内联进 12 个消费仓。下方描述与最终实现一致；差异处以源码为准。
 
 参数：`rootSessionId`、`role`、`task`、`mode` 必填；`taskId` / `taskTitle` / `parentTaskId` /
 `expectedChildId` 按模式可选。
@@ -57,10 +56,9 @@
   `agentOptions`，也不单独补强度。失败回退换下一个候选时按**换过去的那个候选**自己的档位取中间档。
 - **按能力级别选模型（2026-12-08 起，与高/中/低标签）**：`router_dispatch` 可选 `level`
   （`high|medium|low`，缺省中，只对 spawn 生效）。生效级别 = 显式标签 > 内置预填 > 默认 medium（身份按「提供方 + 模型」
-  逐字精确），在该级别可路由候选里均匀洗牌后随机取首位；高级别候选全部不可用时退让到低级别继续派（不堵死任务），
-  退让原因写进返回值 `level.fallback`。级别过滤叠加熔断与额度口径（跳过熔断期 / 额度不足候选，全跳过仍照派并说明），
-  被跳过候选与不可路由归因落在 `breaker` / `catalog` / `quota` 块。依赖宿主 `sessionController`（模型目录服务，
-  由 `@deepseek-ai/dsh-web-app` 提供、dsh-base 不含）：没装 web-app 类宿主的宿主里派发被拒绝并点名「需要 web-app 类宿主」。
+  逐字精确，允许正斜杠 id）。派发链：按级别取候选（显式 ∪ 预填 ∪ 默认）→ 与宿主可路由目录求交（未安装 / 被隐藏 / failures / 组内缺失的剔除并按 `provider-empty` / `missing` 归因）→ 熔断 → 额度 → 均匀洗牌（Fisher–Yates，`shuffleCandidates`）取首位。退让链 `[L, 中]`：高级别无可路由候选（或全被额度跳过）退到中档继续派，中档无候选才拒绝（建任务之前，不留孤儿任务）；中档是退让终点，中档额度不足时忽略额度照常派（不堵死任务），
+  返回 `level` 是嵌套对象 `{requested, used, source, fallback{from, reason, skipped[], note}, note}`，`source` 按实际派出模型的洗牌后首位生效级别取。级别过滤叠加熔断与额度口径（跳过熔断期 / 额度不足候选，全跳过仍照派并说明），
+  被跳过候选与不可路由归因落在 `breaker` / `catalog` / `quota` 块。依赖宿主 `sessionController`（模型目录服务，由 `@deepseek-ai/dsh-web-app` 提供、dsh-base 不含；入口用 `ctx.inject(['sessionController'])` 取用器，调用时读 live 值、卸载置 undefined 不留旧引用）：没装 web-app 类宿主或目录读不到时在建任务前拒绝，并区分「目录为空 / 服务未就绪」与「全部不可路由」。
 - **continue（追加）**：`expectedChildId` 必填。在所有分工记录里找 `sessions` 含该子会话的，
   **必须唯一**（零个→拒绝「没有登记」；多个→拒绝「归属不唯一」，不猜）。找到后把追加要求
   **自动拼进归属任务的描述**（`[追加要求]` 分隔），再向该子会话投递；回执为空/投递抛错都报错，
