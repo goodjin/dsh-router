@@ -3760,28 +3760,30 @@ function createModelLevelsStore(dataDir, deps = {}) {
 	return {
 		path,
 		async migrate() {
-			try {
+			await enqueue(async () => {
 				try {
-					await guard.assertRegularFile(path, "模型能力级别文件");
-					return;
-				} catch (error) {
-					if (!(error instanceof CollaborationError)) return;
-					if (error.code !== "NOT_FOUND" && error.code !== "INVALID_INPUT") return;
-				}
-				for (const legacy of legacyPaths) {
-					let text;
 					try {
-						text = await fs.readFile(legacy);
-					} catch {
-						continue;
+						await guard.assertRegularFile(path, "模型能力级别文件");
+						return;
+					} catch (error) {
+						if (!(error instanceof CollaborationError)) return;
+						if (error.code !== "NOT_FOUND") return;
 					}
-					try {
-						await guard.assertDirChain(path);
-						await atomicWrite(fs, path, text);
-					} catch {}
-					return;
-				}
-			} catch {}
+					for (const legacy of legacyPaths) {
+						let text;
+						try {
+							text = await fs.readFile(legacy);
+						} catch {
+							continue;
+						}
+						try {
+							await guard.assertDirChain(path);
+							await atomicWrite(fs, path, text);
+						} catch {}
+						return;
+					}
+				} catch {}
+			});
 		},
 		async read() {
 			try {
