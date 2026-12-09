@@ -938,9 +938,13 @@ function buildDispatchTool(deps) {
 			const { childId } = await deps.subagents.startActivation({
 				provider: "spawn",
 				label: `${role.name}·${taskId}`,
-				request,
+				parent,
+				prompt: request.prompt,
+				maxDepth: request.maxDepth,
+				...request.agentOptions === void 0 ? {} : { agentOptions: request.agentOptions },
 				signal,
-				delivery: "parent"
+				delivery: "parent",
+				request
 			});
 			if (first !== void 0 && deps.childModelRuns !== void 0) {
 				const parentSessionId = agentId(parent);

@@ -51,17 +51,28 @@ import { isTripped, type BreakerTable } from './circuit-breaker.ts'
 /** 宿主 subagents 服务的最小面（真实服务由 dsh-subagent 提供，base 全局挂载）。 */
 export interface SubagentsFace {
   sendMessage?(sender: unknown, targetId: string, content: Array<{type: 'text'; text: string}>, options: {signal: AbortSignal}): Promise<string>
-  startActivation(request: {
+  /**
+   * 宿主的 startActivation 接受两种形状：
+   * - rc.5 起是**扁平**的（parent/prompt/signal/maxDepth/agentOptions 都在顶层）；
+   * - rc.4 及更早把它们包在 `request` 里。
+   * 这里两种字段都填，旧宿主读 request、新宿主读顶层，互不干扰（多出来的键宿主不校验）。
+   */
+  startActivation(spec: {
     provider: string
     label?: string
-    request: {
+    parent?: unknown
+    prompt?: Array<{ type: 'text'; text: string }>
+    maxDepth?: number
+    agentOptions?: { provider: string; model: string; reasoningEffort?: ChildReasoningEffort }
+    signal?: unknown
+    delivery: 'parent'
+    /** 旧宿主（rc.4 及更早）读这个嵌套对象。 */
+    request?: {
       prompt: Array<{ type: 'text'; text: string }>
       parent: unknown
       maxDepth?: number
       agentOptions?: { provider: string; model: string; reasoningEffort?: ChildReasoningEffort }
     }
-    signal?: unknown
-    delivery: 'parent'
   }): Promise<{ childId: string }>
 }
 
@@ -531,9 +542,16 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         // 只有 spawn 一种新建方式（fork 已删除）：provider 固定传 spawn。
         provider: 'spawn',
         label: `${role.name}·${taskId}`,
-        request,
+        // 扁平字段：宿主 0.2.2-rc.5 起从 spec 顶层读 parent/prompt/maxDepth/agentOptions，
+        // 缺 parent 会直接 `spec.parent.id` 抛 TypeError（本轮现场）。
+        parent,
+        prompt: request.prompt,
+        maxDepth: request.maxDepth,
+        ...(request.agentOptions === undefined ? {} : { agentOptions: request.agentOptions }),
         signal,
         delivery: 'parent',
+        // 嵌套字段：旧宿主（rc.4 及更早）仍读 request。
+        request,
       })
       if (first !== undefined && deps.childModelRuns !== undefined) {
         const parentSessionId = agentId(parent)
