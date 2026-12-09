@@ -15,6 +15,7 @@ import { join } from 'node:path'
 import {
   createModelLevelsStore,
   effectiveLevelOf,
+  explicitLevelFor,
   PRESET_MODEL_LEVELS,
   presetConflicts,
   presetLevel,
@@ -93,12 +94,12 @@ describe('生效级别（纯函数：显式 > 预填 > 默认）', () => {
 
 describe('读：缺文件 = 空', () => {
   it('文件不存在 → entries 空、无 problem', async () => {
-    const { store } = await makeStore()
+    const { dir, store } = await makeStore()
     const result = await store.read()
     expect(result.entries).toEqual([])
     expect(result.problem).toBeUndefined()
     expect(result.problemIo).toBeUndefined()
-    expect(result.path).toContain('model-levels.json')
+    expect(result.path).toBe(join(dir, 'levels.json'))
   })
 })
 
@@ -123,7 +124,7 @@ describe('写：set 后读回', () => {
     const { dir, store } = await makeStore()
     await store.set({ provider: 'b-prov', model: 'z-model', level: 'high' })
     await store.set({ provider: 'a-prov', model: 'm-model', level: 'low' })
-    const text = await (await import('node:fs/promises')).readFile(join(dir, 'collaboration', 'model-levels.json'), 'utf8')
+    const text = await (await import('node:fs/promises')).readFile(join(dir, 'levels.json'), 'utf8')
     const parsed = JSON.parse(text)
     expect(parsed.version).toBe(1)
     expect(Object.keys(parsed.levels)).toEqual(['a-prov', 'b-prov'])
@@ -238,8 +239,7 @@ describe('写：set 后读回', () => {
 describe('坏文件：读不抛、按空处理、写被拒', () => {
   it('坏 JSON → problem=corrupt，读不抛', async () => {
     const { dir, store } = await makeStore()
-    await (await import('node:fs/promises')).mkdir(join(dir, 'collaboration'), { recursive: true })
-    await (await import('node:fs/promises')).writeFile(join(dir, 'collaboration', 'model-levels.json'), '{not json')
+    await (await import('node:fs/promises')).writeFile(join(dir, 'levels.json'), '{not json')
     const result = await store.read()
     expect(result.entries).toEqual([])
     expect(result.problem).toBe('corrupt')
@@ -247,24 +247,21 @@ describe('坏文件：读不抛、按空处理、写被拒', () => {
 
   it('错版本 → corrupt', async () => {
     const { dir, store } = await makeStore()
-    await (await import('node:fs/promises')).mkdir(join(dir, 'collaboration'), { recursive: true })
-    await (await import('node:fs/promises')).writeFile(join(dir, 'collaboration', 'model-levels.json'), JSON.stringify({ version: 2, levels: {} }))
+    await (await import('node:fs/promises')).writeFile(join(dir, 'levels.json'), JSON.stringify({ version: 2, levels: {} }))
     const result = await store.read()
     expect(result.problem).toBe('corrupt')
   })
 
   it('坏条目（级别不在枚举）→ corrupt', async () => {
     const { dir, store } = await makeStore()
-    await (await import('node:fs/promises')).mkdir(join(dir, 'collaboration'), { recursive: true })
-    await (await import('node:fs/promises')).writeFile(join(dir, 'collaboration', 'model-levels.json'), JSON.stringify({ version: 1, levels: { p: { m: 'ultra' } } }))
+    await (await import('node:fs/promises')).writeFile(join(dir, 'levels.json'), JSON.stringify({ version: 1, levels: { p: { m: 'ultra' } } }))
     const result = await store.read()
     expect(result.problem).toBe('corrupt')
   })
 
   it('形状不对（levels 不是对象）→ corrupt', async () => {
     const { dir, store } = await makeStore()
-    await (await import('node:fs/promises')).mkdir(join(dir, 'collaboration'), { recursive: true })
-    await (await import('node:fs/promises')).writeFile(join(dir, 'collaboration', 'model-levels.json'), JSON.stringify({ version: 1, levels: [] }))
+    await (await import('node:fs/promises')).writeFile(join(dir, 'levels.json'), JSON.stringify({ version: 1, levels: [] }))
     const result = await store.read()
     expect(result.problem).toBe('corrupt')
   })
@@ -274,7 +271,7 @@ describe('坏文件：读不抛、按空处理、写被拒', () => {
     const fsp = await import('node:fs/promises')
     await fsp.mkdir(join(dir, 'collaboration'), { recursive: true })
     await fsp.writeFile(join(dir, 'target.json'), '{}')
-    await symlink(join(dir, 'target.json'), join(dir, 'collaboration', 'model-levels.json'))
+    await symlink(join(dir, 'target.json'), join(dir, 'levels.json'))
     const result = await store.read()
     expect(result.entries).toEqual([])
     expect(result.problemIo).toBe('io')
@@ -282,12 +279,11 @@ describe('坏文件：读不抛、按空处理、写被拒', () => {
 
   it('corrupt 时 set 被拒（CORRUPT_RECORD，不覆盖坏文件）', async () => {
     const { dir, store } = await makeStore()
-    await (await import('node:fs/promises')).mkdir(join(dir, 'collaboration'), { recursive: true })
     const bad = '{not json'
-    await (await import('node:fs/promises')).writeFile(join(dir, 'collaboration', 'model-levels.json'), bad)
+    await (await import('node:fs/promises')).writeFile(join(dir, 'levels.json'), bad)
     await expect(store.set({ provider: 'p', model: 'm', level: 'high' })).rejects.toMatchObject({ code: 'CORRUPT_RECORD' })
     // 坏文件原样保留（没被覆盖）
-    const text = await (await import('node:fs/promises')).readFile(join(dir, 'collaboration', 'model-levels.json'), 'utf8')
+    const text = await (await import('node:fs/promises')).readFile(join(dir, 'levels.json'), 'utf8')
     expect(text).toBe(bad)
   })
 
@@ -296,7 +292,7 @@ describe('坏文件：读不抛、按空处理、写被拒', () => {
     const fsp = await import('node:fs/promises')
     await fsp.mkdir(join(dir, 'collaboration'), { recursive: true })
     await fsp.writeFile(join(dir, 'target.json'), '{}')
-    await symlink(join(dir, 'target.json'), join(dir, 'collaboration', 'model-levels.json'))
+    await symlink(join(dir, 'target.json'), join(dir, 'levels.json'))
     await expect(store.set({ provider: 'p', model: 'm', level: 'high' })).rejects.toMatchObject({ code: 'IO_ERROR' })
   })
 
@@ -332,79 +328,125 @@ describe('坏文件：读不抛、按空处理、写被拒', () => {
   })
 })
 
-describe('F1 迁移：旧落点搬到新文件（幂等、永不抛错、旧文件保留）', () => {
-  const NEW_FILE = (dir: string) => join(dir, 'collaboration', 'model-levels.json')
-  const LEGACY_V1 = (dir: string) => join(dir, 'levels.json')
-  const LEGACY_V2 = (dir: string) => join(dir, 'model-levels', 'levels.json')
+describe('F1 迁移：旧落点搬到唯一事实源（幂等、永不抛错、旧文件保留）', () => {
+  // 生产布局：base = <home>/model-levels（唯一事实源 $DSH_HOME/model-levels/levels.json），
+  // 旧落点在 <home>/router（dataDir）下，entry 按序传 collaboration/model-levels.json → levels.json → model-levels/levels.json。
+  async function makeMigrateHome(prefix: string) {
+    const home = await mkdtemp(join(tmpdir(), prefix))
+    roots.push(home)
+    const fsp = await import('node:fs/promises')
+    const base = join(home, 'model-levels')
+    const dataDir = join(home, 'router')
+    await fsp.mkdir(join(base), { recursive: true })
+    await fsp.mkdir(join(dataDir, 'collaboration'), { recursive: true })
+    await fsp.mkdir(join(dataDir, 'model-levels'), { recursive: true })
+    const NEW_FILE = join(base, 'levels.json')
+    const LEGACY_COLLAB = join(dataDir, 'collaboration', 'model-levels.json')
+    const LEGACY_V1 = join(dataDir, 'levels.json')
+    const LEGACY_V2 = join(dataDir, 'model-levels', 'levels.json')
+    const store = (opts: { fs?: ReturnType<typeof makeCollabFs>['fs'] } = {}) =>
+      createModelLevelsStore(base, { fs: opts.fs ?? makeCollabFs().fs, legacyPaths: [LEGACY_COLLAB, LEGACY_V1, LEGACY_V2] })
+    return { home, base, dataDir, fsp, NEW_FILE, LEGACY_COLLAB, LEGACY_V1, LEGACY_V2, store }
+  }
   const VALID = JSON.stringify({ version: 1, levels: { 'acp:acp-zcode': { 'GLM-5.3': 'high' } } })
 
-  it('旧文件（<dataDir>/levels.json）存在 → migrate 后新文件生成、内容一致、旧文件保留', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'router-ml-migrate-v1-'))
-    roots.push(dir)
-    const fsp = await import('node:fs/promises')
-    await fsp.writeFile(LEGACY_V1(dir), VALID)
-    const store = createModelLevelsStore(dir, { fs: makeCollabFs().fs })
+  it('旧 router 文件（collaboration/model-levels.json）存在 → migrate 搬到唯一事实源、内容一致、旧文件保留', async () => {
+    const m = await makeMigrateHome('router-ml-migrate-collab-')
+    await m.fsp.mkdir(join(m.dataDir, 'collaboration'), { recursive: true })
+    await m.fsp.writeFile(m.LEGACY_COLLAB, VALID)
+    const store = m.store()
     await store.migrate()
     // 新文件生成、内容逐字一致（不解析再序列化，保原字节）。
-    expect(await fsp.readFile(NEW_FILE(dir), 'utf8')).toBe(VALID)
+    expect(await m.fsp.readFile(m.NEW_FILE, 'utf8')).toBe(VALID)
     // 旧文件保留、未删。
-    expect(await fsp.readFile(LEGACY_V1(dir), 'utf8')).toBe(VALID)
+    expect(await m.fsp.readFile(m.LEGACY_COLLAB, 'utf8')).toBe(VALID)
     // read 现在读到迁移后的条目。
     const result = await store.read()
     expect(result.entries).toEqual([{ provider: 'acp:acp-zcode', model: 'GLM-5.3', level: 'high', source: 'explicit' }])
   })
 
-  it('旧文件（<dataDir>/model-levels/levels.json）存在 → migrate 搬到新文件', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'router-ml-migrate-v2-'))
-    roots.push(dir)
-    const fsp = await import('node:fs/promises')
-    await fsp.mkdir(join(dir, 'model-levels'), { recursive: true })
-    await fsp.writeFile(LEGACY_V2(dir), VALID)
-    const store = createModelLevelsStore(dir, { fs: makeCollabFs().fs })
+  it('旧文件（<dataDir>/levels.json）存在 → migrate 搬到新文件', async () => {
+    const m = await makeMigrateHome('router-ml-migrate-v1-')
+    await m.fsp.writeFile(m.LEGACY_V1, VALID)
+    const store = m.store()
     await store.migrate()
-    expect(await fsp.readFile(NEW_FILE(dir), 'utf8')).toBe(VALID)
-    expect(await fsp.readFile(LEGACY_V2(dir), 'utf8')).toBe(VALID)
+    expect(await m.fsp.readFile(m.NEW_FILE, 'utf8')).toBe(VALID)
+    expect(await m.fsp.readFile(m.LEGACY_V1, 'utf8')).toBe(VALID)
   })
 
-  it('两个旧落点都在 → 优先迁 <dataDir>/levels.json（第一个）', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'router-ml-migrate-both-'))
-    roots.push(dir)
-    const fsp = await import('node:fs/promises')
-    await fsp.mkdir(join(dir, 'model-levels'), { recursive: true })
+  it('旧文件（<dataDir>/model-levels/levels.json）存在 → migrate 搬到新文件', async () => {
+    const m = await makeMigrateHome('router-ml-migrate-v2-')
+    await m.fsp.mkdir(join(m.dataDir, 'model-levels'), { recursive: true })
+    await m.fsp.writeFile(m.LEGACY_V2, VALID)
+    const store = m.store()
+    await store.migrate()
+    expect(await m.fsp.readFile(m.NEW_FILE, 'utf8')).toBe(VALID)
+    expect(await m.fsp.readFile(m.LEGACY_V2, 'utf8')).toBe(VALID)
+  })
+
+  it('多个旧落点都在 → 按序取第一个（router collaboration 落点优先）', async () => {
+    const m = await makeMigrateHome('router-ml-migrate-both-')
+    await m.fsp.mkdir(join(m.dataDir, 'collaboration'), { recursive: true })
+    await m.fsp.mkdir(join(m.dataDir, 'model-levels'), { recursive: true })
+    const c = JSON.stringify({ version: 1, levels: { 'p0': { 'm0': 'medium' } } })
     const v1 = JSON.stringify({ version: 1, levels: { 'p1': { 'm1': 'high' } } })
     const v2 = JSON.stringify({ version: 1, levels: { 'p2': { 'm2': 'low' } } })
-    await fsp.writeFile(LEGACY_V1(dir), v1)
-    await fsp.writeFile(LEGACY_V2(dir), v2)
-    const store = createModelLevelsStore(dir, { fs: makeCollabFs().fs })
+    await m.fsp.writeFile(m.LEGACY_COLLAB, c)
+    await m.fsp.writeFile(m.LEGACY_V1, v1)
+    await m.fsp.writeFile(m.LEGACY_V2, v2)
+    const store = m.store()
     await store.migrate()
-    // 第一个旧落点（levels.json）赢。
-    expect(await fsp.readFile(NEW_FILE(dir), 'utf8')).toBe(v1)
+    // 第一个旧落点（collaboration/model-levels.json）赢。
+    expect(await m.fsp.readFile(m.NEW_FILE, 'utf8')).toBe(c)
   })
 
-  it('新文件已存在 → migrate 不动（不被旧文件覆盖）', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'router-ml-migrate-exists-'))
-    roots.push(dir)
-    const fsp = await import('node:fs/promises')
-    await fsp.mkdir(join(dir, 'collaboration'), { recursive: true })
+  it('目标已存在（合法）→ migrate 不动（不被旧文件覆盖）', async () => {
+    const m = await makeMigrateHome('router-ml-migrate-exists-')
     const existing = JSON.stringify({ version: 1, levels: { 'new': { 'm': 'high' } } })
-    await fsp.writeFile(NEW_FILE(dir), existing)
-    await fsp.writeFile(LEGACY_V1(dir), VALID)
-    const store = createModelLevelsStore(dir, { fs: makeCollabFs().fs })
+    await m.fsp.writeFile(m.NEW_FILE, existing)
+    await m.fsp.writeFile(m.LEGACY_COLLAB, VALID)
+    const store = m.store()
     await store.migrate()
     // 新文件未被旧文件覆盖。
-    expect(await fsp.readFile(NEW_FILE(dir), 'utf8')).toBe(existing)
+    expect(await m.fsp.readFile(m.NEW_FILE, 'utf8')).toBe(existing)
+  })
+
+  it('目标已存在（损坏）→ migrate 不动、不覆盖坏文件', async () => {
+    const m = await makeMigrateHome('router-ml-migrate-badtarget-')
+    const bad = '{not json'
+    await m.fsp.writeFile(m.NEW_FILE, bad)
+    await m.fsp.writeFile(m.LEGACY_COLLAB, VALID)
+    const store = m.store()
+    await expect(store.migrate()).resolves.toBeUndefined()
+    expect(await m.fsp.readFile(m.NEW_FILE, 'utf8')).toBe(bad)
+  })
+
+  it('目标是符号链接 → migrate 不执行、不替换链接、不抛（即便旧文件存在）', async () => {
+    const m = await makeMigrateHome('router-ml-migrate-linktarget-')
+    const external = join(m.home, 'external-target.json')
+    await m.fsp.writeFile(external, '{"original":"keep"}')
+    await m.fsp.rm(m.base, { recursive: true, force: true }) // 先清掉夹具预建的 base，再放符号链接
+    await m.fsp.mkdir(m.base, { recursive: true })
+    await symlink(external, m.NEW_FILE)
+    await m.fsp.writeFile(m.LEGACY_COLLAB, VALID)
+    const store = m.store()
+    await expect(store.migrate()).resolves.toBeUndefined()
+    // 链接未被替换：仍是符号链接，指向外部文件，外部内容原样。
+    const lstat = await m.fsp.lstat(m.NEW_FILE)
+    expect(lstat.isSymbolicLink()).toBe(true)
+    expect(await m.fsp.readFile(external, 'utf8')).toBe('{"original":"keep"}')
+    // 旧文件保留。
+    expect(await m.fsp.readFile(m.LEGACY_COLLAB, 'utf8')).toBe(VALID)
   })
 
   it('旧文件坏了（坏 JSON）→ migrate 不抛错、照搬（坏字节原样到新文件，read 仍按 corrupt 处理）', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'router-ml-migrate-corrupt-'))
-    roots.push(dir)
-    const fsp = await import('node:fs/promises')
+    const m = await makeMigrateHome('router-ml-migrate-corrupt-')
     const bad = '{not json'
-    await fsp.writeFile(LEGACY_V1(dir), bad)
-    const store = createModelLevelsStore(dir, { fs: makeCollabFs().fs })
+    await m.fsp.writeFile(m.LEGACY_V1, bad)
+    const store = m.store()
     await expect(store.migrate()).resolves.toBeUndefined()
     // 坏字节照搬到新文件（不丢用户可能想手改的内容）。
-    expect(await fsp.readFile(NEW_FILE(dir), 'utf8')).toBe(bad)
+    expect(await m.fsp.readFile(m.NEW_FILE, 'utf8')).toBe(bad)
     // read 仍按 corrupt 处理、不抛。
     const result = await store.read()
     expect(result.entries).toEqual([])
@@ -412,51 +454,42 @@ describe('F1 迁移：旧落点搬到新文件（幂等、永不抛错、旧文�
   })
 
   it('没有任何旧文件 → migrate 不抛错、不建新文件', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'router-ml-migrate-empty-'))
-    roots.push(dir)
-    const fsp = await import('node:fs/promises')
-    const store = createModelLevelsStore(dir, { fs: makeCollabFs().fs })
+    const m = await makeMigrateHome('router-ml-migrate-empty-')
+    const store = m.store()
     await expect(store.migrate()).resolves.toBeUndefined()
-    await expect(fsp.access(NEW_FILE(dir))).rejects.toMatchObject({ code: 'ENOENT' })
+    await expect(m.fsp.access(m.NEW_FILE)).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
   it('migrate 幂等：跑两次结果与跑一次一致（第二次不重复搬、不报错）', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'router-ml-migrate-idem-'))
-    roots.push(dir)
-    const fsp = await import('node:fs/promises')
-    await fsp.writeFile(LEGACY_V1(dir), VALID)
-    const store = createModelLevelsStore(dir, { fs: makeCollabFs().fs })
+    const m = await makeMigrateHome('router-ml-migrate-idem-')
+    await m.fsp.writeFile(m.LEGACY_COLLAB, VALID)
+    const store = m.store()
     await store.migrate()
-    const after1 = await fsp.readFile(NEW_FILE(dir), 'utf8')
+    const after1 = await m.fsp.readFile(m.NEW_FILE, 'utf8')
     await store.migrate()
-    const after2 = await fsp.readFile(NEW_FILE(dir), 'utf8')
+    const after2 = await m.fsp.readFile(m.NEW_FILE, 'utf8')
     expect(after2).toBe(after1)
   })
 
-  it('store 落在传入 dataDir 下（不碰真实 ~/.dsh）：DSH_HOME 隔离', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'router-ml-isolation-'))
-    roots.push(dir)
-    const store = createModelLevelsStore(dir, { fs: makeCollabFs().fs })
+  it('store 落在传入 base 下（不碰真实 ~/.dsh）：DSH_HOME 隔离', async () => {
+    const m = await makeMigrateHome('router-ml-isolation-')
+    const store = m.store()
     await store.set({ provider: 'p', model: 'm', level: 'high' })
-    const fsp = await import('node:fs/promises')
-    // 新文件在传入 dataDir 下的 collaboration/ 子目录。
-    const stat = await fsp.stat(NEW_FILE(dir))
+    const stat = await m.fsp.stat(m.NEW_FILE)
     expect(stat.isFile()).toBe(true)
-    expect(store.path).toBe(NEW_FILE(dir))
+    expect(store.path).toBe(m.NEW_FILE)
   })
 
   // ---- 迁移安全（复审必修）：并发竞态 + 目标已存在不覆盖 ----
 
   it('并发竞态：迁移读旧文件阻塞期间用户 set(high) 入队，放行后迁移先写 low、set 再写高，最终 read=high（旧实现会被旧内容覆盖回 low）', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'router-ml-race-'))
-    roots.push(dir)
-    const fsp = await import('node:fs/promises')
+    const m = await makeMigrateHome('router-ml-race-')
     const LOW = JSON.stringify({ version: 1, levels: { 'p': { 'm': 'low' } } })
-    await fsp.writeFile(LEGACY_V1(dir), LOW)
+    await m.fsp.writeFile(m.LEGACY_COLLAB, LOW)
     const collab = makeCollabFs()
     // 闸住 migrate 读旧文件的 readFile（路径含 levels.json）。
     const gate = collab.armReadGate('levels.json')
-    const store = createModelLevelsStore(dir, { fs: collab.fs })
+    const store = m.store({ fs: collab.fs })
     // 启动迁移（不 await）：它的读旧文件会被闸住，迁移写盘悬而未决。
     const migrateDone = store.migrate()
     await gate // 等闸被触发（迁移正卡在读旧文件）。
@@ -468,43 +501,6 @@ describe('F1 迁移：旧落点搬到新文件（幂等、永不抛错、旧文�
     // 不变量：最终生效的是用户新保存（high），不被旧文件内容（low）覆盖。
     const result = await store.read()
     expect(result.entries).toEqual([{ provider: 'p', model: 'm', level: 'high', source: 'explicit' }])
-  })
-
-  it('目标是符号链接：迁移不执行、不替换链接、不抛（即便旧文件存在）', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'router-ml-symlink-target-'))
-    roots.push(dir)
-    const fsp = await import('node:fs/promises')
-    // 旧文件存在（若迁移执行会搬到新文件）。
-    await fsp.writeFile(LEGACY_V1(dir), VALID)
-    // 新文件位置做成指向外部的符号链接。
-    await fsp.mkdir(join(dir, 'collaboration'), { recursive: true })
-    const external = join(dir, 'external-target.json')
-    await fsp.writeFile(external, '{"original":"keep"}')
-    await symlink(external, NEW_FILE(dir))
-    const collab = makeCollabFs()
-    const store = createModelLevelsStore(dir, { fs: collab.fs })
-    await expect(store.migrate()).resolves.toBeUndefined()
-    // 链接未被替换：仍是符号链接，指向外部文件，外部内容原样。
-    const lstat = await fsp.lstat(NEW_FILE(dir))
-    expect(lstat.isSymbolicLink()).toBe(true)
-    expect(await fsp.readFile(external, 'utf8')).toBe('{"original":"keep"}')
-    // 旧文件保留。
-    expect(await fsp.readFile(LEGACY_V1(dir), 'utf8')).toBe(VALID)
-  })
-
-  it('目标损坏（坏 JSON）：迁移不执行、不覆盖（即便旧文件存在）', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'router-ml-corrupt-target-'))
-    roots.push(dir)
-    const fsp = await import('node:fs/promises')
-    await fsp.mkdir(join(dir, 'collaboration'), { recursive: true })
-    const bad = '{not json'
-    await fsp.writeFile(NEW_FILE(dir), bad)
-    await fsp.writeFile(LEGACY_V1(dir), VALID)
-    const collab = makeCollabFs()
-    const store = createModelLevelsStore(dir, { fs: collab.fs })
-    await expect(store.migrate()).resolves.toBeUndefined()
-    // 目标损坏文件未被旧文件内容覆盖（字节原样）。
-    expect(await fsp.readFile(NEW_FILE(dir), 'utf8')).toBe(bad)
   })
 })
 
@@ -539,5 +535,78 @@ describe('跨 provider 对齐：同一个模型在任何一家 provider 下都�
 
   it('预填表里没有「同一模型配两个档位」的数据错误', () => {
     expect(presetConflicts()).toEqual([])
+  })
+})
+
+describe('模型级写入清精确行（写 `*` 即刻生效，不被旧精确行盖住）', () => {
+  it('先有精确行，再写 `*` 行 → 精确行被清掉，读到新值', async () => {
+    const { store } = await makeStore()
+    await store.set({ provider: 'acp:acp-zcode', model: 'GLM-5.3', level: 'low' })
+    await store.set({ provider: 'acp:acp-qwen-office', model: 'GLM-5.3', level: 'low' })
+    await store.set({ provider: '*', model: 'GLM-5.3', level: 'high' })
+    const entries = (await store.read()).entries
+    // 精确行全部清掉，只剩模型级一行
+    expect(entries).toEqual([{ provider: '*', model: 'GLM-5.3', level: 'high', source: 'explicit' }])
+    // 读侧 exact > *：精确行已清，任何 provider 上都读到新值
+    const explicit = new Map(entries.map((e) => [`${e.provider}\0${e.model.trim().toLowerCase()}`, e.level]))
+    expect(explicitLevelFor('acp:acp-zcode', 'GLM-5.3', explicit)).toBe('high')
+    expect(explicitLevelFor('acp:acp-qwen-office', 'glm-5.3', explicit)).toBe('high')
+  })
+
+  it('`*` 行按 modelKey 归一清理：大小写不同的精确行也清掉', async () => {
+    const { store } = await makeStore()
+    await store.set({ provider: 'p1', model: 'Kimi-K3.1-Pro', level: 'low' })
+    await store.set({ provider: '*', model: 'kimi-k3.1-pro', level: 'high' })
+    const entries = (await store.read()).entries
+    expect(entries).toEqual([{ provider: '*', model: 'kimi-k3.1-pro', level: 'high', source: 'explicit' }])
+  })
+
+  it('精确行写入不清 `*` 行（按家覆盖场景仍保留模型级记录）', async () => {
+    const { store } = await makeStore()
+    await store.set({ provider: '*', model: 'm', level: 'high' })
+    await store.set({ provider: 'p', model: 'm', level: 'low' })
+    const entries = (await store.read()).entries
+    expect(entries.some((e) => e.provider === '*' && e.model === 'm')).toBe(true)
+    expect(entries.some((e) => e.provider === 'p' && e.model === 'm')).toBe(true)
+  })
+})
+
+describe('跨实例写互斥（文件锁）：两个 store 实例交替写不丢条目', () => {
+  it('两个实例各交替 set 不同条目 20 次 → 最终文件含全部 40 条', async () => {
+    const { dir } = await makeStore()
+    const a = createModelLevelsStore(dir, { fs: makeCollabFs().fs })
+    const b = createModelLevelsStore(dir, { fs: makeCollabFs().fs })
+    await Promise.all(
+      Array.from({ length: 20 }, (_, i) =>
+        Promise.all([
+          a.set({ provider: 'a-prov', model: `a${String(i).padStart(2, '0')}`, level: i % 2 === 0 ? 'high' : 'low' }),
+          b.set({ provider: 'b-prov', model: `b${String(i).padStart(2, '0')}`, level: i % 2 === 0 ? 'low' : 'high' }),
+        ]),
+      ),
+    )
+    const entries = (await a.read()).entries
+    expect(entries).toHaveLength(40)
+    const models = new Set(entries.map((e) => `${e.provider}/${e.model}`))
+    for (let i = 0; i < 20; i++) {
+      expect(models.has(`a-prov/a${String(i).padStart(2, '0')}`)).toBe(true)
+      expect(models.has(`b-prov/b${String(i).padStart(2, '0')}`)).toBe(true)
+    }
+    // 写完锁文件已清理，不残留
+    const { readdir } = await import('node:fs/promises')
+    const names = await readdir(dir)
+    expect(names.filter((n) => n.endsWith('.lock'))).toEqual([])
+  })
+
+  it('stale 锁（mtime 超过 5s）→ 被清理接管，写成功', async () => {
+    const { dir, store } = await makeStore()
+    const { utimes } = await import('node:fs/promises')
+    const lockPath = join(dir, 'levels.json.lock')
+    await (await import('node:fs/promises')).writeFile(lockPath, '')
+    const old = new Date(Date.now() - 6000)
+    await utimes(lockPath, old, old)
+    await expect(store.set({ provider: 'p', model: 'm', level: 'high' })).resolves.toBeDefined()
+    expect((await store.read()).entries).toEqual([{ provider: 'p', model: 'm', level: 'high', source: 'explicit' }])
+    const { readdir } = await import('node:fs/promises')
+    expect((await readdir(dir)).filter((n) => n.endsWith('.lock'))).toEqual([])
   })
 })

@@ -22,6 +22,12 @@ export interface CollaborationRuntime {
   records: RecordStore
   roles: RoleStore
   dataDir: string
+  /** DSH_HOME（DSH_HOME ?? ~/.dsh）：跨插件共享数据（如模型能力级别唯一源）用它拼路径。 */
+  home: string
+}
+
+function resolveHome(): string {
+  return process.env.DSH_HOME ?? join(homedir(), '.dsh')
 }
 
 /**
@@ -29,9 +35,8 @@ export interface CollaborationRuntime {
  * resolve 一次，调用方拿到的是最终绝对/相对路径原样（不在此处做 resolve 规整，
  * 与旧 root-config 的 stringOr 口径一致：空串/非串回默认）。
  */
-function resolveDataDir(raw: unknown): string {
+function resolveDataDir(raw: unknown, home: string): string {
   if (typeof raw === 'string' && raw.trim() !== '') return raw
-  const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
   return join(home, 'router')
 }
 
@@ -41,8 +46,9 @@ function resolveDataDir(raw: unknown): string {
  * provide 的单例保证，不在此层做缓存）。
  */
 export function createCollaborationRuntime(input: { dataDir?: string } = {}): CollaborationRuntime {
-  const dataDir = resolveDataDir(input?.dataDir)
+  const home = resolveHome()
+  const dataDir = resolveDataDir(input?.dataDir, home)
   const records = createRecordStore(dataDir)
   const roles = createRoleStore(dataDir)
-  return { records, roles, dataDir }
+  return { records, roles, dataDir, home }
 }

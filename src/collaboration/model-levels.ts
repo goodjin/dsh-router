@@ -8,8 +8,9 @@
  * 一并透出，界面据此显示「预填 / 默认」标记。级别值用英文 id（high/medium/low），
  * 与现有 mode/kind 参数一致，避开编码与大小写问题。
  *
- * 文件：<dataDir>/collaboration/model-levels.json（dataDir 缺省 $DSH_HOME/router，与设计 §3.2 一致；
- * 旧实现曾写 <dataDir>/levels.json，migrate() 一次性把旧落点搬到新文件，旧文件保留不删）。
+ * 文件：<base>/levels.json，base 缺省 $DSH_HOME/model-levels（2026-12-09 起与 dsh-model-levels
+ * 插件共用同一份，是跨插件唯一事实源；旧 router 落点 <dataDir>/collaboration/model-levels.json
+ * 等由 migrate() 一次性搬过来，旧文件保留不删）。
  * 形状 { version: 1, levels: { provider: { model: level } } }，只存显式条目——默认中由代码给、
  * 不落盘；预填是代码常量、永远不落盘。用户手改坏了这份文件不影响派发（读坏按空表 + 进程内
  * 告警一次），写入则被拒绝，不覆盖可能手改坏的文件。
@@ -18,7 +19,7 @@
  * PathGuard）；进程内写队列串行：读改写从入口排队，按提交顺序执行。
  */
 
-import { readFile, rename, rm, mkdir, writeFile, lstat } from 'node:fs/promises'
+import { readFile, rename, rm, mkdir, writeFile, lstat, open, stat as statRaw } from 'node:fs/promises'
 import { join } from 'node:path'
 
 import { CollaborationError, type CollaborationFs } from './types.ts'
@@ -65,8 +66,55 @@ export type ModelLevelsSetErrorCode = 'INVALID_INPUT'
 /** 文件形状版本号。形状变了才升。 */
 const FILE_VERSION = 1
 
-/** 文件相对 dataDir 的子路径。 */
-const FILE_RELATIVE = join('collaboration', 'model-levels.json')
+/** 文件相对 base 目录的文件名（base 缺省 $DSH_HOME/model-levels，2026-12-09 起为跨插件唯一事实源）。 */
+const FILE_NAME = 'levels.json'
+
+/** 文件锁过期判定：锁文件 mtime 超过此时长视为持有者已死，可清理接管。 */
+const LOCK_STALE_MS = 5000
+
+/** 抢锁重试窗口：超过后降级为无锁写（不阻塞写，极端并发下可能丢一条）。 */
+const LOCK_RETRY_MS = 2000
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/**
+ * 文件级互斥：`<file>.lock`，open(...,'wx') 独占创建 + 短重试；锁文件 mtime 超过
+ * LOCK_STALE_MS 视为 stale、清理后重试；重试窗口耗尽则降级为无锁执行（不阻塞写）。
+ * 只在 atomicWrite 外层包一层（set 与 migrate 共用），不新开第二条写队列——
+ * 同进程仍靠 enqueue 串行，跨实例（两个插件各持 store）靠这份锁互斥。
+ */
+async function withFileLock<T>(fs: CollaborationFs, lockPath: string, task: () => Promise<T>): Promise<T> {
+  const deadline = Date.now() + LOCK_RETRY_MS
+  for (;;) {
+    let handle: Awaited<ReturnType<typeof open>>
+    try {
+      handle = await open(lockPath, 'wx')
+    } catch (error) {
+      if ((error as { code?: unknown }).code !== 'EEXIST') throw error
+      // 锁被占：先看是否 stale（mtime 过期 = 持有者已死），是则清掉重抢。
+      try {
+        const stat = await statRaw(lockPath)
+        if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+          await fs.remove(lockPath).catch(() => {})
+          continue
+        }
+      } catch {
+        continue // 锁刚好消失，直接重抢。
+      }
+      if (Date.now() >= deadline) return await task() // 降级：不阻塞写。
+      await sleep(25)
+      continue
+    }
+    try {
+      return await task()
+    } finally {
+      await handle.close().catch(() => {})
+      await fs.remove(lockPath).catch(() => {})
+    }
+  }
+}
 
 let tmpSeq = 0
 
@@ -363,8 +411,8 @@ function serializeFile(file: ModelLevelsFile): string {
   return `${JSON.stringify({ version: FILE_VERSION, levels }, null, 2)}\n`
 }
 
-/** 原子写：同目录临时文件 → rename 覆盖；失败删临时文件、旧文件不动（照 roles.ts）。 */
-async function atomicWrite(fs: CollaborationFs, target: string, content: string): Promise<void> {
+/** 原子写主体（不加锁）：同目录临时文件 → rename 覆盖；失败删临时文件、旧文件不动（照 roles.ts）。 */
+async function writeFileAtomic(fs: CollaborationFs, target: string, content: string): Promise<void> {
   const tmp = `${target}.tmp-${process.pid}-${++tmpSeq}`
   try {
     await fs.mkdirp(join(target, '..'))
@@ -374,6 +422,12 @@ async function atomicWrite(fs: CollaborationFs, target: string, content: string)
     await fs.remove(tmp).catch(() => {})
     throw new CollaborationError('IO_ERROR', `写入失败: ${target}`, { cause: error })
   }
+}
+
+/** 原子写：先建父目录，再在文件锁（<target>.lock）内做原子覆盖——跨实例写互斥；锁不可得时降级为无锁写。 */
+async function atomicWrite(fs: CollaborationFs, target: string, content: string): Promise<void> {
+  await fs.mkdirp(join(target, '..'))
+  await withFileLock(fs, `${target}.lock`, () => writeFileAtomic(fs, target, content))
 }
 
 /** 把读到的显式表拍平成按 provider、model 排序的条目列表。 */
@@ -388,16 +442,14 @@ function flatten(levels: Record<string, Record<string, ModelLevel>>): ModelLevel
   return out
 }
 
-/** 创建模型级别存储。dataDir 缺省 $DSH_HOME/router（调用方传入解析后的 dataDir）。 */
-export function createModelLevelsStore(dataDir: string, deps: { fs?: CollaborationFs } = {}) {
-  // 级别数据只有一份，落在 <dataDir>/collaboration/model-levels.json（与设计 §3.2 一致：
-  // dataDir 缺省 $DSH_HOME/router）。旧实现硬编码 ~/.dsh/model-levels/levels.json 会越过 dataDir
-  // （破测试/临时 DSH_HOME 隔离、与设计不符），改回 dataDir 下的协作目录单一份。
-  const base = dataDir
-  const path = join(base, FILE_RELATIVE)
-  // 历史可能落点（迁移来源，只读不删）：① 旧版 <dataDir>/levels.json；
-  // ② 更早的独立提供方插件版 <dataDir>/model-levels/levels.json。
-  const legacyPaths = [join(base, 'levels.json'), join(base, 'model-levels', 'levels.json')]
+/**
+ * 创建模型级别存储。base 是落盘目录（缺省调用方传 $DSH_HOME/model-levels——2026-12-09 起的
+ * 跨插件唯一事实源，与 dsh-model-levels 插件同一文件）；legacyPaths 是迁移来源（按序取第一个
+ * 可读的，只读不删），由调用方按旧落点拼绝对路径传入，缺省无。
+ */
+export function createModelLevelsStore(base: string, deps: { fs?: CollaborationFs; legacyPaths?: readonly string[] } = {}) {
+  const path = join(base, FILE_NAME)
+  const legacyPaths = deps.legacyPaths ?? []
   const fs = deps.fs ?? nodeFs()
   const guard = new PathGuard(fs, base)
 
@@ -533,7 +585,10 @@ export function createModelLevelsStore(dataDir: string, deps: { fs?: Collaborati
       if (input.level !== null && !isModelLevel(input.level)) {
         throw new CollaborationError('INVALID_INPUT', `级别不在枚举: ${String(input.level)}`)
       }
-      return enqueue(async () => {
+      return enqueue(async () =>
+        // 整个「读-改-写」在文件锁内：跨实例（两个插件各持 store）的读改写互斥，
+        // 不只是 rename 那一步——否则 A 读到旧内容后 B 写入，A 会用旧内容覆盖掉 B 的条目。
+        withFileLock(fs, `${path}.lock`, async () => {
         const current = await this.read()
         if (current.problem === 'corrupt') {
           throw new CollaborationError('CORRUPT_RECORD', `模型能力级别文件已损坏，拒绝写入以免覆盖: ${path}（删除该文件即可恢复）`)
@@ -558,6 +613,19 @@ export function createModelLevelsStore(dataDir: string, deps: { fs?: Collaborati
             if (Object.keys(table).length === 0) delete levels[pair.provider]
           }
         } else {
+          // 写模型级（provider = `*`）时同时清掉各家的精确行（按 modelKey 归一匹配）：
+          // 读侧 exact > `*`，不清理的话旧精确行会盖住新值，「改完立刻生效」落空。
+          if (pair.provider === MODEL_WIDE_PROVIDER) {
+            const key = modelKey(pair.model)
+            for (const provider of Object.keys(levels)) {
+              if (provider === MODEL_WIDE_PROVIDER) continue
+              const table = levels[provider]!
+              for (const model of Object.keys(table)) {
+                if (modelKey(model) === key || model === pair.model) delete table[model]
+              }
+              if (Object.keys(table).length === 0) delete levels[provider]
+            }
+          }
           let table = levels[pair.provider]
           if (table === undefined) {
             table = Object.create(null) as Record<string, ModelLevel>
@@ -567,9 +635,11 @@ export function createModelLevelsStore(dataDir: string, deps: { fs?: Collaborati
         }
         const file: ModelLevelsFile = { version: FILE_VERSION, levels }
         await guard.assertDirChain(path) // 父链符号链接防护：写前校验
-        await atomicWrite(fs, path, serializeFile(file))
+        await fs.mkdirp(join(path, '..'))
+        await writeFileAtomic(fs, path, serializeFile(file)) // 已在锁内，不加锁直接写
         return { entry: effectiveLevelOf(pair.provider, pair.model, input.level), file }
-      })
+        })
+      )
     },
   }
 }

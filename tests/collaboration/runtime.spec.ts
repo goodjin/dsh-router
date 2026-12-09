@@ -65,6 +65,8 @@ describe('createCollaborationRuntime — runtime_no_business_engine', () => {
     try {
       const runtime = createCollaborationRuntime({})
       expect(runtime.dataDir).toBe(join('/tmp/dsh-home-test', 'router'))
+      // home 一并暴露（模型能力级别唯一源 $DSH_HOME/model-levels 用它拼路径）
+      expect(runtime.home).toBe('/tmp/dsh-home-test')
       // no DSH_HOME → homedir/.dsh/router
       delete process.env.DSH_HOME
       const runtime2 = createCollaborationRuntime({})

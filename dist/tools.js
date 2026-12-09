@@ -179,8 +179,6 @@ function providerListed(providers, provider) {
 
 //#endregion
 //#region src/collaboration/model-levels.ts
-/** 文件相对 dataDir 的子路径。 */
-const FILE_RELATIVE = join("collaboration", "model-levels.json");
 /**
 * 内置预填：只列高、低（中靠默认）。匹配口径：provider 精确、model 去空白后大小写不敏感。
 *

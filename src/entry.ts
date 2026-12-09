@@ -225,10 +225,17 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
         return { modelCatalog: () => buildCatalogFromLlm(fallback) }
       }
     })(),
-    // 级别存储：落在 runtime.dataDir 下的协作目录单一份（与设计 §3.2 一致），
-    // 不用 ~/.dsh 硬编码（那会越过 dataDir、破测试/临时 DSH_HOME 隔离）。
+    // 级别存储：唯一事实源 $DSH_HOME/model-levels/levels.json（与 dsh-model-levels 插件同一份），
+    // base 在插件数据根（dataDir=$DSH_HOME/router）之外，所以 PathGuard base 也跟着用共享目录。
+    // 迁移来源：旧 router 落点（只在新文件缺失时搬一次，旧文件保留不删）。
     modelLevels: (() => {
-      const store = createModelLevelsStore(runtime.dataDir)
+      const store = createModelLevelsStore(join(runtime.home, 'model-levels'), {
+        legacyPaths: [
+          join(runtime.dataDir, 'collaboration', 'model-levels.json'),
+          join(runtime.dataDir, 'levels.json'),
+          join(runtime.dataDir, 'model-levels', 'levels.json'),
+        ],
+      })
       // 就绪屏障：migrate() 在 store 暴露给调用方之前同步入队（enqueue 同步链接 writeChain），
       // 与 set() 共用同一串行写队列，因此任何后续 set 都排在迁移之后；加上 migrate 写前
       // 重新检查目标（NOT_FOUND 才搬），保证「用户先 set(high) 成功 → 迁移稍后完成」不会用

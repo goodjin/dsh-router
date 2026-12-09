@@ -2,7 +2,7 @@ import { basename, dirname, join, sep } from "node:path";
 import Schema from "@deepseek-ai/schemastery";
 import { homedir } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { lstatSync, readFileSync } from "node:fs";
 import { clearInterval as clearInterval$1, clearTimeout as clearTimeout$1, setInterval as setInterval$1, setTimeout as setTimeout$1 } from "node:timers";
 
@@ -45,14 +45,14 @@ var PathGuard = class {
 			cur = dirname(cur);
 		} else break;
 		for (const dir of chain) {
-			let stat;
+			let stat$1;
 			try {
-				stat = await this.fs.lstat(dir);
+				stat$1 = await this.fs.lstat(dir);
 			} catch (error) {
 				if (isEnoent$4(error)) continue;
 				throw new CollaborationError("IO_ERROR", `命名空间目录检查失败: ${dir}`, { cause: error });
 			}
-			if (stat.isSymbolicLink()) throw new CollaborationError("INVALID_INPUT", `命名空间不接受符号链接目录: ${dir}`);
+			if (stat$1.isSymbolicLink()) throw new CollaborationError("INVALID_INPUT", `命名空间不接受符号链接目录: ${dir}`);
 		}
 	}
 	/**
@@ -75,15 +75,15 @@ var PathGuard = class {
 	* 读路径专用；写入路径的目标文件此时可能尚不存在，改用 assertDirChain。
 	*/
 	async assertRegularFile(path, what) {
-		let stat;
+		let stat$1;
 		try {
-			stat = await this.fs.lstat(path);
+			stat$1 = await this.fs.lstat(path);
 		} catch (error) {
 			if (isEnoent$4(error)) throw new CollaborationError("NOT_FOUND", `${what}不存在`);
 			throw new CollaborationError("IO_ERROR", `${what}读取失败`, { cause: error });
 		}
-		if (stat.isSymbolicLink()) throw new CollaborationError("INVALID_INPUT", `${what}不接受符号链接: ${path}`);
-		if (!stat.isFile()) throw new CollaborationError("INVALID_INPUT", `${what}不是普通文件: ${path}`);
+		if (stat$1.isSymbolicLink()) throw new CollaborationError("INVALID_INPUT", `${what}不接受符号链接: ${path}`);
+		if (!stat$1.isFile()) throw new CollaborationError("INVALID_INPUT", `${what}不是普通文件: ${path}`);
 	}
 };
 
@@ -2033,14 +2033,17 @@ async function seedPresetRoles(store) {
 
 //#endregion
 //#region src/collaboration/runtime.ts
+function resolveHome() {
+	return process.env.DSH_HOME ?? join(homedir(), ".dsh");
+}
 /**
 * 解析插件数据根：显式 dataDir 直通；缺省 DSH_HOME ?? homedir()/.dsh 下的 router。
 * resolve 一次，调用方拿到的是最终绝对/相对路径原样（不在此处做 resolve 规整，
 * 与旧 root-config 的 stringOr 口径一致：空串/非串回默认）。
 */
-function resolveDataDir(raw) {
+function resolveDataDir(raw, home) {
 	if (typeof raw === "string" && raw.trim() !== "") return raw;
-	return join(process.env.DSH_HOME ?? join(homedir(), ".dsh"), "router");
+	return join(home, "router");
 }
 /**
 * 创建协作运行时。纯内存构造：只建存储单实例，不扫描/建目录/起引擎。
@@ -2048,11 +2051,13 @@ function resolveDataDir(raw) {
 * provide 的单例保证，不在此层做缓存）。
 */
 function createCollaborationRuntime(input = {}) {
-	const dataDir = resolveDataDir(input?.dataDir);
+	const home = resolveHome();
+	const dataDir = resolveDataDir(input?.dataDir, home);
 	return {
 		records: createRecordStore(dataDir),
 		roles: createRoleStore(dataDir),
-		dataDir
+		dataDir,
+		home
 	};
 }
 
@@ -3243,7 +3248,7 @@ function createModelSwitch(deps) {
 	* 每个会话同时只排一轮，避免每次事件都多排一条重试。
 	*/
 	const waits = /* @__PURE__ */ new Map();
-	const sleep = (ms) => new Promise((resolve) => {
+	const sleep$1 = (ms) => new Promise((resolve) => {
 		if (signal.aborted || ms <= 0) {
 			resolve();
 			return;
@@ -3291,7 +3296,7 @@ function createModelSwitch(deps) {
 		}
 	};
 	const retryAfterWait = async (childId) => {
-		await sleep(waitPollMs);
+		await sleep$1(waitPollMs);
 		const state = waits.get(childId);
 		if (state === void 0) return;
 		state.scheduled = false;
@@ -3586,8 +3591,50 @@ function createModelSwitch(deps) {
 //#region src/collaboration/model-levels.ts
 /** 文件形状版本号。形状变了才升。 */
 const FILE_VERSION$2 = 1;
-/** 文件相对 dataDir 的子路径。 */
-const FILE_RELATIVE$2 = join("collaboration", "model-levels.json");
+/** 文件相对 base 目录的文件名（base 缺省 $DSH_HOME/model-levels，2026-12-09 起为跨插件唯一事实源）。 */
+const FILE_NAME = "levels.json";
+/** 文件锁过期判定：锁文件 mtime 超过此时长视为持有者已死，可清理接管。 */
+const LOCK_STALE_MS = 5e3;
+/** 抢锁重试窗口：超过后降级为无锁写（不阻塞写，极端并发下可能丢一条）。 */
+const LOCK_RETRY_MS = 2e3;
+function sleep(ms) {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+/**
+* 文件级互斥：`<file>.lock`，open(...,'wx') 独占创建 + 短重试；锁文件 mtime 超过
+* LOCK_STALE_MS 视为 stale、清理后重试；重试窗口耗尽则降级为无锁执行（不阻塞写）。
+* 只在 atomicWrite 外层包一层（set 与 migrate 共用），不新开第二条写队列——
+* 同进程仍靠 enqueue 串行，跨实例（两个插件各持 store）靠这份锁互斥。
+*/
+async function withFileLock(fs, lockPath, task) {
+	const deadline = Date.now() + LOCK_RETRY_MS;
+	for (;;) {
+		let handle;
+		try {
+			handle = await open(lockPath, "wx");
+		} catch (error) {
+			if (error.code !== "EEXIST") throw error;
+			try {
+				const stat$1 = await stat(lockPath);
+				if (Date.now() - stat$1.mtimeMs > LOCK_STALE_MS) {
+					await fs.remove(lockPath).catch(() => {});
+					continue;
+				}
+			} catch {
+				continue;
+			}
+			if (Date.now() >= deadline) return await task();
+			await sleep(25);
+			continue;
+		}
+		try {
+			return await task();
+		} finally {
+			await handle.close().catch(() => {});
+			await fs.remove(lockPath).catch(() => {});
+		}
+	}
+}
 let tmpSeq = 0;
 /** 生产用 node:fs/promises 适配器（与 roles.ts 同款）。 */
 function nodeFs() {
@@ -3757,6 +3804,8 @@ function presetLevel(provider, model) {
 	if (hit !== void 0) return hit;
 	return MODEL_INDEX.get(key);
 }
+/** 模型级标签的保留 provider 键：一条记录代表「这个模型」，与哪家 provider 提供它无关。 */
+const MODEL_WIDE_PROVIDER = "*";
 /** 规范化后的模型键（去空白 + 小写）：级别是模型的属性，大小写不该分裂成两条。 */
 function modelKey(model) {
 	return model.trim().toLowerCase();
@@ -3810,8 +3859,8 @@ function serializeFile$1(file) {
 		levels
 	}, null, 2)}\n`;
 }
-/** 原子写：同目录临时文件 → rename 覆盖；失败删临时文件、旧文件不动（照 roles.ts）。 */
-async function atomicWrite(fs, target, content) {
+/** 原子写主体（不加锁）：同目录临时文件 → rename 覆盖；失败删临时文件、旧文件不动（照 roles.ts）。 */
+async function writeFileAtomic(fs, target, content) {
 	const tmp = `${target}.tmp-${process.pid}-${++tmpSeq}`;
 	try {
 		await fs.mkdirp(join(target, ".."));
@@ -3821,6 +3870,11 @@ async function atomicWrite(fs, target, content) {
 		await fs.remove(tmp).catch(() => {});
 		throw new CollaborationError("IO_ERROR", `写入失败: ${target}`, { cause: error });
 	}
+}
+/** 原子写：先建父目录，再在文件锁（<target>.lock）内做原子覆盖——跨实例写互斥；锁不可得时降级为无锁写。 */
+async function atomicWrite(fs, target, content) {
+	await fs.mkdirp(join(target, ".."));
+	await withFileLock(fs, `${target}.lock`, () => writeFileAtomic(fs, target, content));
 }
 /** 把读到的显式表拍平成按 provider、model 排序的条目列表。 */
 function flatten(levels) {
@@ -3836,11 +3890,14 @@ function flatten(levels) {
 	}
 	return out;
 }
-/** 创建模型级别存储。dataDir 缺省 $DSH_HOME/router（调用方传入解析后的 dataDir）。 */
-function createModelLevelsStore(dataDir, deps = {}) {
-	const base = dataDir;
-	const path = join(base, FILE_RELATIVE$2);
-	const legacyPaths = [join(base, "levels.json"), join(base, "model-levels", "levels.json")];
+/**
+* 创建模型级别存储。base 是落盘目录（缺省调用方传 $DSH_HOME/model-levels——2026-12-09 起的
+* 跨插件唯一事实源，与 dsh-model-levels 插件同一文件）；legacyPaths 是迁移来源（按序取第一个
+* 可读的，只读不删），由调用方按旧落点拼绝对路径传入，缺省无。
+*/
+function createModelLevelsStore(base, deps = {}) {
+	const path = join(base, FILE_NAME);
+	const legacyPaths = deps.legacyPaths ?? [];
 	const fs = deps.fs ?? nodeFs();
 	const guard = new PathGuard(fs, base);
 	/** 进程内写队列：完整写操作从调用入口排队，按提交顺序而非 IO 完成时刻排序。 */
@@ -3968,7 +4025,7 @@ function createModelLevelsStore(dataDir, deps = {}) {
 			const pair = validatePair(input.provider, input.model);
 			if (pair === void 0) throw new CollaborationError("INVALID_INPUT", "提供方或模型名非法（空、超 200 字符或含路径分隔符）");
 			if (input.level !== null && !isModelLevel(input.level)) throw new CollaborationError("INVALID_INPUT", `级别不在枚举: ${String(input.level)}`);
-			return enqueue(async () => {
+			return enqueue(async () => withFileLock(fs, `${path}.lock`, async () => {
 				const current = await this.read();
 				if (current.problem === "corrupt") throw new CollaborationError("CORRUPT_RECORD", `模型能力级别文件已损坏，拒绝写入以免覆盖: ${path}（删除该文件即可恢复）`);
 				if (current.problemIo === "io") throw new CollaborationError("IO_ERROR", `模型能力级别文件不可读，拒绝写入: ${path}${current.ioReason === void 0 ? "" : `（${current.ioReason}）`}`);
@@ -3988,6 +4045,15 @@ function createModelLevelsStore(dataDir, deps = {}) {
 						if (Object.keys(table).length === 0) delete levels[pair.provider];
 					}
 				} else {
+					if (pair.provider === MODEL_WIDE_PROVIDER) {
+						const key = modelKey(pair.model);
+						for (const provider of Object.keys(levels)) {
+							if (provider === MODEL_WIDE_PROVIDER) continue;
+							const table$1 = levels[provider];
+							for (const model of Object.keys(table$1)) if (modelKey(model) === key || model === pair.model) delete table$1[model];
+							if (Object.keys(table$1).length === 0) delete levels[provider];
+						}
+					}
 					let table = levels[pair.provider];
 					if (table === void 0) {
 						table = Object.create(null);
@@ -4000,12 +4066,13 @@ function createModelLevelsStore(dataDir, deps = {}) {
 					levels
 				};
 				await guard.assertDirChain(path);
-				await atomicWrite(fs, path, serializeFile$1(file));
+				await fs.mkdirp(join(path, ".."));
+				await writeFileAtomic(fs, path, serializeFile$1(file));
 				return {
 					entry: effectiveLevelOf(pair.provider, pair.model, input.level),
 					file
 				};
-			});
+			}));
 		}
 	};
 }
@@ -4431,7 +4498,7 @@ function createProviderConcurrencyStore(dataDir) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/constants.js
+//#region ../../../dsh-model-quota/lib/constants.js
 /**
 * 额度快照契约的常量。
 *
@@ -4463,7 +4530,7 @@ const DEFAULT_QUOTA_REFRESH_MS = 5 * 6e4;
 const QUOTA_SLUG_PATTERN = /^[a-z0-9-]{1,40}$/;
 
 //#endregion
-//#region ../dsh-model-quota/lib/paths.js
+//#region ../../../dsh-model-quota/lib/paths.js
 /** 判断 slug 是否合法（文件名白名单，防路径穿越）。 */
 function isValidQuotaSlug(slug) {
 	return typeof slug === "string" && QUOTA_SLUG_PATTERN.test(slug);
@@ -4484,7 +4551,7 @@ function quotaDirectory(options = {}) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/scrub.js
+//#region ../../../dsh-model-quota/lib/scrub.js
 /**
 * 脱敏工具：契约不允许出现绝对路径。
 *
@@ -4539,7 +4606,7 @@ function describeError(error) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/normalize.js
+//#region ../../../dsh-model-quota/lib/normalize.js
 const STATES = new Set(QUOTA_STATES);
 const WINDOW_KINDS = new Set(QUOTA_WINDOW_KINDS);
 /** stateDetail 的长度上限（契约要求 ≤200 字符）。 */
@@ -4696,7 +4763,7 @@ function normalizeSnapshot(raw) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/read.js
+//#region ../../../dsh-model-quota/lib/read.js
 /**
 * 读 `model-quota/` 目录下全部 `*.json` 快照。
 *
@@ -5079,7 +5146,11 @@ function apply(ctx, rawConfig) {
 			};
 		})(),
 		modelLevels: (() => {
-			const store = createModelLevelsStore(runtime.dataDir);
+			const store = createModelLevelsStore(join(runtime.home, "model-levels"), { legacyPaths: [
+				join(runtime.dataDir, "collaboration", "model-levels.json"),
+				join(runtime.dataDir, "levels.json"),
+				join(runtime.dataDir, "model-levels", "levels.json")
+			] });
 			store.migrate().catch((error) => {
 				console.warn("[dsh-router] model-levels 迁移失败（不挡装载）:", error instanceof Error ? error.message : String(error));
 			});

@@ -475,7 +475,7 @@ describe('R3 sessionController 卸载后 modelCatalog 取用器不残留旧引�
   })
 })
 
-describe('entry：modelLevels 落在 DSH_HOME/router/collaboration/model-levels.json，迁移被触发', () => {
+describe('entry：modelLevels 落在唯一事实源 $DSH_HOME/model-levels/levels.json，旧 router 文件被迁移', () => {
   const homeRoots: string[] = []
   afterAll(async () => {
     // entry 的 roles/prompt seed 是 fire-and-forget：删 home 时可能仍在写 collaboration/ 子目录，
@@ -483,14 +483,14 @@ describe('entry：modelLevels 落在 DSH_HOME/router/collaboration/model-levels.
     await Promise.all(homeRoots.map((dir) => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })))
   })
 
-  it('face.modelLevels.path 落在 $DSH_HOME/router/collaboration/model-levels.json；旧文件被迁移到新位置', async () => {
+  it('face.modelLevels.path 落在 $DSH_HOME/model-levels/levels.json；旧 router 文件被迁移到唯一事实源', async () => {
     const home = await mkdtemp(join(tmpdir(), 'router-ml-entry-home-'))
     homeRoots.push(home)
     const fsp = await import('node:fs/promises')
-    // 旧落点 <dataDir>/levels.json（dataDir = $DSH_HOME/router）。
+    // 旧 router 落点 <dataDir>/collaboration/model-levels.json（dataDir = $DSH_HOME/router）。
     const dataDir = join(home, 'router')
-    const legacy = join(dataDir, 'levels.json')
-    await fsp.mkdir(dataDir, { recursive: true })
+    const legacy = join(dataDir, 'collaboration', 'model-levels.json')
+    await fsp.mkdir(join(dataDir, 'collaboration'), { recursive: true })
     const OLD = JSON.stringify({ version: 1, levels: { 'acp:acp-zcode': { 'GLM-5.3': 'low' } } })
     await fsp.writeFile(legacy, OLD)
 
@@ -503,8 +503,8 @@ describe('entry：modelLevels 落在 DSH_HOME/router/collaboration/model-levels.
       const face = provided.find(([n]) => n === 'routerCollaboration')![1] as {
         modelLevels: { path: string; migrate(): Promise<void>; read(): Promise<{ entries: Array<{ provider: string; model: string; level: string }> }> }
       }
-      // 路径断言：落在 $DSH_HOME/router/collaboration/model-levels.json。
-      expect(face.modelLevels.path).toBe(join(dataDir, 'collaboration', 'model-levels.json'))
+      // 路径断言：落在唯一事实源 $DSH_HOME/model-levels/levels.json。
+      expect(face.modelLevels.path).toBe(join(home, 'model-levels', 'levels.json'))
       // 迁移是 fire-and-forget：await 一次（幂等）确保 entry 触发的迁移已落盘，再断言文件。
       await face.modelLevels.migrate()
       // 迁移被触发：旧文件搬到新位置，内容逐字一致。
