@@ -24,6 +24,8 @@ export const COLLABORATION_API_ROLES_PATH = '/router/collaboration/roles'
 export const COLLABORATION_API_MODELS_PATH = '/router/collaboration/models'
 export const COLLABORATION_API_PROMPT_PATH = '/router/collaboration/prompt'
 export const COLLABORATION_API_MODEL_LEVELS_PATH = '/router/collaboration/model-levels'
+export const COLLABORATION_API_MODEL_WEIGHTS_PATH = '/router/collaboration/model-weights'
+export const COLLABORATION_API_PROVIDER_CONCURRENCY_PATH = '/router/collaboration/provider-concurrency'
 export const COLLABORATION_API_ROLE_PROBLEMS_PATH = '/router/collaboration/role-problems'
 
 /**
@@ -43,6 +45,8 @@ export interface CollaborationModelLevelsSnapshot {
     modelName: string
     level: 'high' | 'medium' | 'low'
     source: 'explicit' | 'preset' | 'default'
+    /** 模型权重（0–10；缺省 = 默认 5，派发侧 0 = 永不选）。 */
+    weight: number
     routable: boolean
   }>
   problem?: string
@@ -52,6 +56,29 @@ export interface CollaborationModelLevelsSnapshot {
 export interface CollaborationModelLevel {
   level: 'high' | 'medium' | 'low'
   source: 'explicit' | 'preset' | 'default'
+}
+
+/** PUT /model-weights 的保存结果（host 回显生效权重）。 */
+export interface CollaborationModelWeight {
+  model: string
+  /** 0–10；null = 回到默认 5。 */
+  weight: number | null
+}
+
+/** GET /provider-concurrency 快照：默认上限、各家覆盖与当前占用。 */
+export interface CollaborationProviderConcurrencySnapshot {
+  path: string
+  /** 默认并发上限（作用于未单独设置的家）。 */
+  default: number
+  limits: Record<string, number>
+  active: Record<string, number>
+  problem?: string
+}
+
+/** PUT /provider-concurrency 的保存结果。 */
+export interface CollaborationProviderConcurrencySaved {
+  default: number
+  limits: Record<string, number>
 }
 
 /** GET /role-problems 的一个坏角色文件条目。 */
@@ -104,6 +131,14 @@ export interface CollaborationApi {
   readModelLevels(): Promise<CollaborationModelLevelsSnapshot>
   /** 设一个模型的能力级别（对全 provider 生效）；level=null 恢复预填/默认。 */
   saveModelLevel(model: string, level: 'high' | 'medium' | 'low' | null): Promise<CollaborationModelLevel>
+  /** 设一个模型的权重；weight=null 恢复默认 5。 */
+  saveModelWeight(model: string, weight: number | null): Promise<CollaborationModelWeight>
+  /** 读每家并发上限快照（默认 + 各家覆盖 + 当前占用）。 */
+  readProviderConcurrency(): Promise<CollaborationProviderConcurrencySnapshot>
+  /** 设默认并发上限（作用于未单独设置的家）。 */
+  saveProviderConcurrencyDefault(value: number): Promise<CollaborationProviderConcurrencySaved>
+  /** 设一家的并发上限；limit=null 回到默认。 */
+  saveProviderConcurrencyLimit(provider: string, limit: number | null): Promise<CollaborationProviderConcurrencySaved>
   listRoleProblems(): Promise<CollaborationRoleProblem[]>
   readRouterPrompt(): Promise<string>
   saveRouterPrompt(text: string): Promise<string>
@@ -116,6 +151,20 @@ async function readJson(response: Response): Promise<unknown> {
   } catch {
     return null
   }
+}
+
+/** PUT /provider-concurrency 应答体 { default, limits } 的校验与收形。 */
+function readConcurrencySaved(body: unknown): CollaborationProviderConcurrencySaved {
+  if (
+    body === null
+    || typeof body !== 'object'
+    || typeof (body as { default?: unknown }).default !== 'number'
+    || typeof (body as { limits?: unknown }).limits !== 'object'
+    || (body as { limits?: unknown }).limits === null
+  ) {
+    throw new CollaborationApiError('router: provider-concurrency response missing saved config')
+  }
+  return body as CollaborationProviderConcurrencySaved
 }
 
 /** 从错误体提取 {code,message}；缺则退回 HTTP 状态描述。 */
@@ -240,6 +289,59 @@ export function createCollaborationApi(deps: CollaborationApiDeps = {}): Collabo
       }
       const source = saved.source === 'explicit' || saved.source === 'preset' ? saved.source : 'default'
       return { level: savedLevel, source }
+    },
+
+    async saveModelWeight(model, weight) {
+      // 只发 { model, weight }：weight 为 0–10 整数或 null（null = 回到默认 5）。
+      const body = await request(COLLABORATION_API_MODEL_WEIGHTS_PATH, {
+        method: 'PUT',
+        headers: { accept: 'application/json', 'content-type': 'application/json' },
+        body: JSON.stringify({ model, weight }),
+      })
+      const entry = (body as { entry?: unknown } | null)?.entry
+      if (entry === null || typeof entry !== 'object' || typeof (entry as { model?: unknown }).model !== 'string') {
+        throw new CollaborationApiError('router: model-weights response missing entry')
+      }
+      const savedWeight = (entry as { weight?: unknown }).weight
+      if (savedWeight !== null && (typeof savedWeight !== 'number' || !Number.isInteger(savedWeight) || savedWeight < 0 || savedWeight > 10)) {
+        throw new CollaborationApiError('router: model-weights response missing weight')
+      }
+      return { model: (entry as { model: string }).model, weight: savedWeight as number | null }
+    },
+
+    async readProviderConcurrency() {
+      const body = await request(COLLABORATION_API_PROVIDER_CONCURRENCY_PATH, { headers: { accept: 'application/json' } })
+      if (
+        body === null
+        || typeof body !== 'object'
+        || typeof (body as { path?: unknown }).path !== 'string'
+        || typeof (body as { default?: unknown }).default !== 'number'
+        || typeof (body as { limits?: unknown }).limits !== 'object'
+        || (body as { limits?: unknown }).limits === null
+        || typeof (body as { active?: unknown }).active !== 'object'
+        || (body as { active?: unknown }).active === null
+      ) {
+        throw new CollaborationApiError('router: provider-concurrency response missing snapshot')
+      }
+      return body as CollaborationProviderConcurrencySnapshot
+    },
+
+    async saveProviderConcurrencyDefault(value) {
+      const body = await request(COLLABORATION_API_PROVIDER_CONCURRENCY_PATH, {
+        method: 'PUT',
+        headers: { accept: 'application/json', 'content-type': 'application/json' },
+        body: JSON.stringify({ default: value }),
+      })
+      return readConcurrencySaved(body)
+    },
+
+    async saveProviderConcurrencyLimit(provider, limit) {
+      const body = await request(COLLABORATION_API_PROVIDER_CONCURRENCY_PATH, {
+        method: 'PUT',
+        headers: { accept: 'application/json', 'content-type': 'application/json' },
+        body: JSON.stringify({ provider, limit }),
+      })
+      return readConcurrencySaved(body)
     },
 
     async listRoleProblems(): Promise<CollaborationRoleProblem[]> {
