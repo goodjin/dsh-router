@@ -947,7 +947,16 @@ function rejectMessage(requested: DispatchLevel, views: LevelView[], catalog: Di
   // 目录本身读不到（缺席 / 形状不对 / 抛错 / 超时）→ 是「目录为空」，不是「级别挑错」。
   // 目录能读但里面没有可路由模型 → 才是「全部不可路由」。别让用户以为是级别选错了。
   if (catalog.problem !== undefined) {
-    lines.push('派发已拒绝：模型目录为空或当前全部不可路由，已无法创建子会话（这通常是宿主模型目录服务未就绪，而非级别选错）。')
+    // 把「哪一环断了」写进文案与日志：缺席（服务没注入）/超时/抛错/形状不符用同一句话
+    // 报出来，现场只能靠重启试，等于把不确定性转嫁给用户（2026-12-09 现场）。
+    const why = catalog.problem === 'absent'
+      ? '宿主 sessionController 未注入，router 取不到模型目录服务'
+      : catalog.problem === 'timeout'
+        ? `读取超时（>${CATALOG_READ_TIMEOUT_MS}ms，已等 ${catalog.ms}ms）`
+        : catalog.problem === 'threw'
+          ? '读取抛错（宿主 modelCatalog() 拒绝）'
+          : '返回形状不符（缺 groups / routableProviders）'
+    lines.push(`派发已拒绝：模型目录为空或当前全部不可路由，已无法创建子会话（这通常是宿主模型目录服务未就绪，而非级别选错；原因：${why}，耗时 ${catalog.ms}ms）。`)
     lines.push('请稍后重试，或在模型设置里确认模型行已接入可路由目录后重试。')
     return lines.join(' ')
   }
