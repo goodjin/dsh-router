@@ -178,6 +178,12 @@ function errorStatus(error: unknown): number {
 }
 
 /** 错误体里的 code：让客户端按 code 分流（store 错误用其 code，其余给传输码）。 */
+
+/** 宿主 webServer 对重复 (kind, path) 的拒绝：别名路由据此让位。 */
+function isDuplicateRouteError(error: unknown): boolean {
+  return error instanceof Error && error.message.startsWith('webserver: duplicate ')
+}
+
 function errorCodeOf(error: unknown, status: number): string {
   if (error instanceof CollaborationError) return error.code
   if (error instanceof SyntaxError) return 'INVALID_INPUT'
@@ -243,11 +249,13 @@ export function registerCollaborationRoutes(
     path: string,
     methods: readonly ('GET' | 'POST' | 'PUT')[],
     logic: (request: IncomingMessage) => Promise<{ status: number; body: string }>,
+    options?: { optional?: boolean },
   ): void => {
     const allow = methods.join(', ')
     ctx.effect(
-      () =>
-        ctx.webServer?.register({
+      () => {
+        try {
+          return ctx.webServer?.register({
           kind: 'exact',
           path,
           async handler(request, response) {
@@ -278,7 +286,16 @@ export function registerCollaborationRoutes(
               respondJson(response, status, JSON.stringify({ error: { code, message } }))
             }
           },
-        }),
+          })
+        } catch (error) {
+          // 别名类路由只提供默认后端：同路径已被别的插件注册时让位，不能拖垮同组其它路由。
+          if (options?.optional === true && isDuplicateRouteError(error)) {
+            console.warn(`[dsh-router] 路由 ${path} 已被其它插件注册，跳过该别名（不挡其它路由）`)
+            return () => {}
+          }
+          throw error
+        }
+      },
       `dsh-router: collaboration ${allow} ${path}`,
     )
   }
@@ -586,7 +603,9 @@ export function registerCollaborationRoutes(
   handle(COLLABORATION_MODEL_LEVELS_PATH, ['GET', 'PUT'], modelLevelsLogic)
   // 插件侧统一路径：各模型行插件的共享卡片（dsh-model-settings-ui）按这个相对路径读写；
   // 同一个宿主的 webServer 上直接提供别名，免得每个插件各写一份代理路由。
-  handle('/model-levels/levels', ['GET', 'PUT'], modelLevelsLogic)
+  // optional：dsh-model-levels 插件在宿主上时它才是这条路径的正主，本插件让位而不是抢注册
+  //（否则后注册的一方整组路由失败）。
+  handle('/model-levels/levels', ['GET', 'PUT'], modelLevelsLogic, { optional: true })
 
   /** 模型权重：GET 列已保存的权重；PUT { model, weight }（weight 为 0–10 或 null = 回到默认 5）。 */
   handle(COLLABORATION_MODEL_WEIGHTS_PATH, ['GET', 'PUT'], async (request) => {

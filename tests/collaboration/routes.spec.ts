@@ -95,6 +95,8 @@ function harness(opts: {
   admit?: (request: unknown) => { rejection: number } | { peer: unknown }
   modelLevels?: ReturnType<typeof createModelLevelsStore>
   roleProblems?: () => Promise<RoleProblem[]>
+  /** 已先被别的插件占用的 exact 路径：让假 webServer 按宿主的规则抛重复路由错误。 */
+  takenPaths?: string[]
 }): {
   ctx: CollaborationRouteContext
   routes: RegisteredRoute[]
@@ -105,7 +107,11 @@ function harness(opts: {
     effect: (factory) => factory(),
     webServer: {
       register: (route) => {
-        routes.push(route as RegisteredRoute)
+        const registered = route as RegisteredRoute
+        if (opts.takenPaths?.includes(registered.path) === true) {
+          throw new Error(`webserver: duplicate exact route "${registered.path}"`)
+        }
+        routes.push(registered)
         return () => {}
       },
     },
@@ -139,6 +145,24 @@ describe('routes_reuse_store — UI 模板保存与模型工具共享同一 Role
     for (const legacy of ['/router/tasks/control', '/router/breaker/unfreeze', '/router/emergency-pause', '/router/state']) {
       expect(paths).not.toContain(legacy)
     }
+  })
+
+  it('模型级别别名已被其它插件占用时只跳过该别名，不牵连同组其它路由', async () => {
+    const dataDir = await freshDir()
+    const { routes } = harness({
+      records: createRecordStore(dataDir),
+      roles: createRoleStore(dataDir),
+      takenPaths: ['/model-levels/levels'],
+    })
+    const paths = routes.map((r) => r.path)
+    // 正主（dsh-model-levels）占着这条路径时，dsh-router 让位，不再重复注册。
+    expect(paths).not.toContain('/model-levels/levels')
+    // 其余路由一条都不能因为这次让位而消失。
+    expect(paths).toContain(COLLABORATION_MODEL_LEVELS_PATH)
+    expect(paths).toContain(COLLABORATION_RECORDS_PATH)
+    expect(paths).toContain(COLLABORATION_ROLE_PROBLEMS_PATH)
+    expect(paths).toContain('/router/collaboration/model-weights')
+    expect(paths).toContain('/router/collaboration/provider-concurrency')
   })
 
   it('GET/PUT /prompt 读写固定名 Router 手册', async () => {

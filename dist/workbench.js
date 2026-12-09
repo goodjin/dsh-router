@@ -235,6 +235,10 @@ function errorStatus(error) {
 	return 500;
 }
 /** 错误体里的 code：让客户端按 code 分流（store 错误用其 code，其余给传输码）。 */
+/** 宿主 webServer 对重复 (kind, path) 的拒绝：别名路由据此让位。 */
+function isDuplicateRouteError(error) {
+	return error instanceof Error && error.message.startsWith("webserver: duplicate ");
+}
 function errorCodeOf(error, status) {
 	if (error instanceof CollaborationError) return error.code;
 	if (error instanceof SyntaxError) return "INVALID_INPUT";
@@ -289,40 +293,50 @@ function readBody(request) {
 */
 function registerCollaborationRoutes(ctx, deps) {
 	if (ctx.webServer === void 0 || ctx.connection === void 0) return;
-	const handle = (path, methods, logic) => {
+	const handle = (path, methods, logic, options) => {
 		const allow = methods.join(", ");
-		ctx.effect(() => ctx.webServer?.register({
-			kind: "exact",
-			path,
-			async handler(request, response) {
-				const admission = ctx.connection?.admit(request);
-				if (admission !== void 0 && "rejection" in admission) {
-					response.writeHead(admission.rejection);
-					response.end(admission.rejection === 401 ? "unauthorized" : "forbidden");
-					return;
+		ctx.effect(() => {
+			try {
+				return ctx.webServer?.register({
+					kind: "exact",
+					path,
+					async handler(request, response) {
+						const admission = ctx.connection?.admit(request);
+						if (admission !== void 0 && "rejection" in admission) {
+							response.writeHead(admission.rejection);
+							response.end(admission.rejection === 401 ? "unauthorized" : "forbidden");
+							return;
+						}
+						if (request.method === void 0 || !methods.includes(request.method)) {
+							response.writeHead(405, { allow });
+							response.end(JSON.stringify({ error: {
+								code: "METHOD_NOT_ALLOWED",
+								message: `method not allowed（允许 ${allow}）`
+							} }));
+							return;
+						}
+						try {
+							const { status, body } = await logic(request);
+							respondJson(response, status, body);
+						} catch (error) {
+							const status = errorStatus(error);
+							const code = errorCodeOf(error, status);
+							const message = status >= 500 ? error instanceof CollaborationError ? error.message : "internal error" : error instanceof Error ? error.message : String(error);
+							respondJson(response, status, JSON.stringify({ error: {
+								code,
+								message
+							} }));
+						}
+					}
+				});
+			} catch (error) {
+				if (options?.optional === true && isDuplicateRouteError(error)) {
+					console.warn(`[dsh-router] 路由 ${path} 已被其它插件注册，跳过该别名（不挡其它路由）`);
+					return () => {};
 				}
-				if (request.method === void 0 || !methods.includes(request.method)) {
-					response.writeHead(405, { allow });
-					response.end(JSON.stringify({ error: {
-						code: "METHOD_NOT_ALLOWED",
-						message: `method not allowed（允许 ${allow}）`
-					} }));
-					return;
-				}
-				try {
-					const { status, body } = await logic(request);
-					respondJson(response, status, body);
-				} catch (error) {
-					const status = errorStatus(error);
-					const code = errorCodeOf(error, status);
-					const message = status >= 500 ? error instanceof CollaborationError ? error.message : "internal error" : error instanceof Error ? error.message : String(error);
-					respondJson(response, status, JSON.stringify({ error: {
-						code,
-						message
-					} }));
-				}
+				throw error;
 			}
-		}), `dsh-router: collaboration ${allow} ${path}`);
+		}, `dsh-router: collaboration ${allow} ${path}`);
 	};
 	handle(COLLABORATION_RECORDS_PATH, ["GET"], async (request) => {
 		const url = new URL(request.url ?? "/", "http://localhost");
@@ -640,7 +654,7 @@ function registerCollaborationRoutes(ctx, deps) {
 		};
 	};
 	handle(COLLABORATION_MODEL_LEVELS_PATH, ["GET", "PUT"], modelLevelsLogic);
-	handle("/model-levels/levels", ["GET", "PUT"], modelLevelsLogic);
+	handle("/model-levels/levels", ["GET", "PUT"], modelLevelsLogic, { optional: true });
 	/** 模型权重：GET 列已保存的权重；PUT { model, weight }（weight 为 0–10 或 null = 回到默认 5）。 */
 	handle(COLLABORATION_MODEL_WEIGHTS_PATH, ["GET", "PUT"], async (request) => {
 		const store = deps.modelWeights;
