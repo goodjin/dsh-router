@@ -581,10 +581,10 @@ describe('插件侧统一路径 /model-levels/levels（别名）', () => {
     const got = await invoke('GET', '/model-levels/levels')
     expect(got.status).toBe(200)
     expect(Array.isArray((JSON.parse(got.body) as { entries: unknown[] }).entries)).toBe(true)
-    const put = await invoke('PUT', '/model-levels/levels', JSON.stringify({ provider: 'acp:acp-qwen-office', model: 'kimi-k3.1-pro', level: 'low' }))
+    const put = await invoke('PUT', '/model-levels/levels', JSON.stringify({ model: 'kimi-k3.1-pro', level: 'low' }))
     expect(put.status).toBe(200)
-    const reread = JSON.parse((await invoke('GET', COLLABORATION_MODEL_LEVELS_PATH)).body) as { entries: Array<{ provider: string; model: string; level: string; source: string }> }
-    const hit = reread.entries.find(entry => entry.provider === 'acp:acp-qwen-office' && entry.model === 'kimi-k3.1-pro')
+    const reread = JSON.parse((await invoke('GET', COLLABORATION_MODEL_LEVELS_PATH)).body) as { entries: Array<{ model: string; level: string; source: string }> }
+    const hit = reread.entries.find(entry => entry.model.toLowerCase() === 'kimi-k3.1-pro')
     expect(hit?.level).toBe('low')
     expect(hit?.source).toBe('explicit')
   })
@@ -681,17 +681,18 @@ describe('GET/PUT /router/collaboration/model-levels — 面板读模型与设�
     const { invoke } = harness({ records: createRecordStore(dataDir), roles: createRoleStore(dataDir), modelLevels })
     const res = await invoke('PUT', COLLABORATION_MODEL_LEVELS_PATH, JSON.stringify({ provider: 'deepseek', model: 'deepseek-chat', level: 'high' }))
     expect(res.status).toBe(200)
-    expect(JSON.parse(res.body)).toMatchObject({ entry: { provider: 'deepseek', model: 'deepseek-chat', level: 'high', source: 'explicit' } })
+    // 2026-12-09 起级别按模型写入（provider 记作 `*`）：同一个模型只设一次、对哪家都生效。
+    expect(JSON.parse(res.body)).toMatchObject({ entry: { provider: '*', model: 'deepseek-chat', level: 'high', source: 'explicit' } })
     const read = await modelLevels.read()
-    expect(read.entries).toEqual([{ provider: 'deepseek', model: 'deepseek-chat', level: 'high', source: 'explicit' }])
+    expect(read.entries).toEqual([{ provider: '*', model: 'deepseek-chat', level: 'high', source: 'explicit' }])
   })
 
   it('PUT level=null 恢复预填/默认 → 200 source 非 explicit', async () => {
     const dataDir = await freshDir()
     const modelLevels = createModelLevelsStore(dataDir)
-    await modelLevels.set({ provider: 'deepseek', model: 'deepseek-chat', level: 'low' })
+    await modelLevels.set({ provider: '*', model: 'deepseek-chat', level: 'low' })
     const { invoke } = harness({ records: createRecordStore(dataDir), roles: createRoleStore(dataDir), modelLevels })
-    const res = await invoke('PUT', COLLABORATION_MODEL_LEVELS_PATH, JSON.stringify({ provider: 'deepseek', model: 'deepseek-chat', level: null }))
+    const res = await invoke('PUT', COLLABORATION_MODEL_LEVELS_PATH, JSON.stringify({ model: 'deepseek-chat', level: null }))
     expect(res.status).toBe(200)
     expect((JSON.parse(res.body) as { entry: { source: string } }).entry.source).not.toBe('explicit')
     expect(await modelLevels.read()).toMatchObject({ entries: [] })
@@ -845,7 +846,7 @@ describe('GET/PUT /router/collaboration/model-levels — 面板读模型与设�
   // 同一个），不能靠 sessionController.listProviders（真实 sessionController 没这方法）。已安装但
   // 无 group 的 provider 要靠 llm.listProviders 进 installed，其预填对才补进来。本测试**不**预先
   // 在 modelLevels 里写死该 provider 的 preset 对（靠预填表补），并断言注入的 llm 面确实被调用过。
-  it('F2 installed 来自注入的 llm.listProviders：已安装无 group 的 provider 经预填表补对，routable=false', async () => {
+  it('F2 级别按模型聚合：预填表不再凭空造行，行只来自目录与显式标签', async () => {
     const dataDir = await freshDir()
     const modelLevels = createModelLevelsStore(dataDir)
     // 不预写 acp:acp-zcode/GLM-5.3 —— 它必须经预填表补（证明 installed 来自 llm.listProviders）。
@@ -875,15 +876,13 @@ describe('GET/PUT /router/collaboration/model-levels — 面板读模型与设�
     const byKey = new Map(body.entries.map((e) => [`${e.provider}\0${e.model}`, e]))
     // 目录内 → true。
     expect(byKey.get('deepseek\0deepseek-chat')?.routable).toBe(true)
-    // acp:acp-zcode 已安装（llm.listProviders）但无 group：预填对 GLM-5.3 经预填表补进来，routable=false。
-    const glm = byKey.get('acp:acp-zcode\0GLM-5.3')
-    expect(glm).toBeTruthy()
-    expect(glm!.routable).toBe(false)
-    // 该对来自预填表，不是 explicit（modelLevels 里没写过）。
-    expect(glm!.source).not.toBe('explicit')
+    // acp:acp-zcode 虽已安装（llm.listProviders），但没有 group 也没有显式标签 →
+    // 不再靠预填表凭空造出一行；面板只列真实存在的模型（2026-12-09 口径）。
+    expect(byKey.get('acp:acp-zcode\0glm-5.3')).toBeUndefined()
+    expect(body.entries).toHaveLength(1)
   })
 
-  it('F2 显式标签与预填共存：显式条目进 entries（routable=false、source=explicit），不因它存在才让预填出现', async () => {
+  it('F2 显式标签单独成行（routable=false、source=explicit）；预填表不额外造行', async () => {
     const dataDir = await freshDir()
     const modelLevels = createModelLevelsStore(dataDir)
     // 再写一条显式标签（acp:acp-zcode/zcode-chat，不在预填表）——与预填对 GLM-5.3 共存。
@@ -911,11 +910,9 @@ describe('GET/PUT /router/collaboration/model-levels — 面板读模型与设�
     expect(explicit).toBeTruthy()
     expect(explicit!.routable).toBe(false)
     expect(explicit!.source).toBe('explicit')
-    // 预填对 GLM-5.3 也在（不依赖显式条目而存在）。
-    const preset = byKey.get('acp:acp-zcode\0GLM-5.3')
-    expect(preset).toBeTruthy()
-    expect(preset!.routable).toBe(false)
-    expect(preset!.source).not.toBe('explicit')
+    // 预填表不再单独造行：目录为空时，只有显式标签那一条。
+    expect(body.entries).toHaveLength(1)
+    expect(byKey.get('acp:acp-zcode\0glm-5.3')).toBeUndefined()
   })
 
   // F2 降级：llm.listProviders 抛错时，installed 只由 catalog.groups 构成，不 500、不把 provider

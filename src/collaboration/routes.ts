@@ -26,14 +26,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 
 import { CollaborationError, type RecordQuery, type RecordStore, type RoleProblem, type RoleStore } from './types.ts'
 import type { RouterPromptService } from './router-prompt.ts'
-import {
-  createModelLevelsStore,
-  effectiveLevelOf,
-  presetPairs,
-  type ModelLevel,
-  type ModelLevelEntry,
-  type ModelLevelsRead,
-} from './model-levels.ts'
+import { createModelLevelsStore, effectiveLevelOf, presetPairs, type ModelLevel, type ModelLevelEntry, type ModelLevelsRead, MODEL_WIDE_PROVIDER, explicitLevelFor } from './model-levels.ts'
 
 /**
  * GET model-levels 应答里的一个条目：在生效结果上带显示名。
@@ -455,50 +448,62 @@ export function registerCollaborationRoutes(
           }
         } catch { /* 额外名单只为补全 installed，绝不扩大可路由集合；失败按原样继续。 */ }
       }
-      // ── 按 (provider, model) 唯一合并：可路由目录 ∪ 显式标签 ∪ 已安装 provider 的预填对 ──
-      // 规则（顺序即优先级，显式覆盖目录、预填只补目录没有的）：
-      //   1) 目录里的可路由对：routable=true，带 providerName/modelName；
-      //   2) 显式标签：覆盖同键的目录条目（保留 routable 标志与名称），其余新增（routable=false）；
-      //   3) 已安装 provider 的预填对：只补目录/显式都没有的键，routable 按是否在目录给。
-      // 这样同一 (provider, model) 只出一条，不再出现「目录一条 + 显式一条」的重复。
-      // model 段按小写归并：目录发布的是上游 id（如 `glm-5.3`），显式标签/预填表里可能写成
-      // `GLM-5.3`。不归一就会出现「同一个模型两条、两处显示不同档」——这正是 2026-12-09 的现场。
-      const pairKey = (provider: string, model: string): string => `${provider}\0${model.trim().toLowerCase()}`
-      // 目录键集合（用于判 routable）：目录里出现过的 (provider, model)。
-      const catalogKeys = new Set<string>()
-      // 已合并条目：key → 条目（带 routable）。
-      const merged = new Map<string, ModelLevelEntryWithNames>()
-      // 1) 目录可路由对。
+      // ── 按「模型」唯一合并（2026-12-09 用户口径：能力级别是模型的属性，与 provider 无关）──
+      // 一条记录 = 一个模型；`providers` 只作展示（哪些家提供它），不再参与档位判断。
+      // 因此同一模型在任何一家 provider 下都只能看到同一档，界面里也不会出现「同一个模型好几行」。
+      const explicitByKey = new Map<string, ModelLevel>()
+      for (const e of read.entries) explicitByKey.set(`${e.provider}\0${e.model.trim().toLowerCase()}`, e.level)
+      const modelKeyOf = (model: string): string => model.trim().toLowerCase()
+      // 合并表：模型小写键 → 一行；模型显示名优先用目录里的写法。
+      const merged = new Map<string, { model: string; modelName: string; providers: string[]; providerNames: string[]; routable: boolean }>()
       for (const group of catalogGroups) {
         const providerName = typeof group.name === 'string' && group.name !== '' ? group.name : group.id
         if (!Array.isArray(group.models)) continue
         for (const model of group.models) {
           if (model === null || typeof model !== 'object' || typeof model.id !== 'string' || typeof model.name !== 'string') continue
-          catalogKeys.add(pairKey(group.id, model.id))
-          merged.set(pairKey(group.id, model.id), withNames(effectiveLevelOf(group.id, model.id, undefined), providerName, model.name))
+          const key = modelKeyOf(model.id)
+          const row = merged.get(key)
+          if (row === undefined) {
+            merged.set(key, { model: model.id, modelName: model.name, providers: [group.id], providerNames: [providerName], routable: true })
+          } else {
+            if (!row.providers.includes(group.id)) { row.providers.push(group.id); row.providerNames.push(providerName) }
+            row.routable = true
+          }
         }
       }
-      // 2) 显式标签（覆盖同键目录条目；保留其 routable 与名称）。显式对里不在目录的标 routable=false。
-      //    名称回落：显式条目自带 providerName/modelName（GET 应答里 read.entries 已带）。
+      // 显式标签里目录没有的模型也列出来（routable=false），让用户看得见自己设过什么。
       for (const e of read.entries) {
-        const key = pairKey(e.provider, e.model)
-        const existing = merged.get(key)
-        const entry = withNames(e, e.provider, e.model)
-        if (existing !== undefined) {
-          // 显式级别覆盖目录；routable 与名称保留目录的（目录里的才是「可路由、有真实名称」）。
-          merged.set(key, { ...entry, providerName: existing.providerName, modelName: existing.modelName })
-        } else {
-          merged.set(key, entry)
+        if (e.provider === MODEL_WIDE_PROVIDER) {
+          const key = modelKeyOf(e.model)
+          const row = merged.get(key)
+          if (row === undefined) merged.set(key, { model: e.model, modelName: e.model, providers: [], providerNames: [], routable: false })
+          continue
+        }
+        const key = modelKeyOf(e.model)
+        const row = merged.get(key)
+        if (row === undefined) {
+          merged.set(key, { model: e.model, modelName: e.model, providers: [e.provider], providerNames: [e.provider], routable: false })
+        } else if (!row.providers.includes(e.provider)) {
+          row.providers.push(e.provider)
+          row.providerNames.push(e.provider)
         }
       }
-      // 3) 已安装 provider 的预填对：只补合并结果里还没有的键（目录/显式都没覆盖才补）。
-      for (const [provider, model] of [...presetPairs('high', [...installed]), ...presetPairs('low', [...installed])]) {
-        const key = pairKey(provider, model)
-        if (merged.has(key)) continue
-        merged.set(key, withNames(effectiveLevelOf(provider, model, undefined), provider, model))
-      }
-      // 给每条按「是否在目录」补 routable 两态（显式覆盖目录的同键仍 routable=true；只在显式/预填里的 false）。
-      const entries = [...merged.values()].map((entry) => ({ ...entry, routable: catalogKeys.has(pairKey(entry.provider, entry.model)) }))
+      const entries = [...merged.values()]
+        .map((row) => {
+          const probe = row.providers[0] ?? ''
+          const resolved = effectiveLevelOf(probe, row.model, explicitLevelFor(probe, row.model, explicitByKey))
+          return {
+            provider: probe,
+            providers: [...row.providers],
+            providerName: row.providerNames.join('、') || row.model,
+            model: row.model,
+            modelName: row.modelName,
+            level: resolved.level,
+            source: resolved.source,
+            routable: row.routable,
+          }
+        })
+        .sort((left, right) => left.model.localeCompare(right.model))
       const body = {
         path: read.path,
         catalogUnavailable,
@@ -510,7 +515,8 @@ export function registerCollaborationRoutes(
       return { status: 200, body: JSON.stringify(body) }
     }
 
-    // PUT：{ provider, model, level }（level 为 high/medium/low 或 null = 恢复预填/默认）。
+    // PUT：{ model, level }（level 为 high/medium/low 或 null = 恢复预填/默认）。
+    // provider 已不参与：能力级别是模型的属性，一次写入对所有提供该模型的 provider 生效。
     const store = deps.modelLevels
     if (store === undefined) {
       throw new CollaborationError('INVALID_INPUT', '模型能力级别存储不可用')
@@ -526,11 +532,12 @@ export function registerCollaborationRoutes(
       throw new CollaborationError('INVALID_INPUT', '请求体须为 JSON 对象')
     }
     const body = parsed as { provider?: unknown; model?: unknown; level?: unknown }
-    const provider = typeof body.provider === 'string' ? body.provider.trim() : ''
     const model = typeof body.model === 'string' ? body.model.trim() : ''
-    if (provider === '' || model === '') {
-      throw new CollaborationError('INVALID_INPUT', 'provider 与 model 必填')
+    if (model === '') {
+      throw new CollaborationError('INVALID_INPUT', 'model 必填')
     }
+    // provider 仍接受但不再使用：老客户端会带上它，按模型级写入即可（同一个模型只设一次）。
+    const provider = MODEL_WIDE_PROVIDER
     if (body.level !== null && body.level !== 'high' && body.level !== 'medium' && body.level !== 'low') {
       throw new CollaborationError('INVALID_INPUT', 'level 须为 high / medium / low 或 null')
     }
