@@ -72,8 +72,8 @@ const FILE_NAME = 'levels.json'
 /** 文件锁过期判定：锁文件 mtime 超过此时长视为持有者已死，可清理接管。 */
 const LOCK_STALE_MS = 5000
 
-/** 抢锁重试窗口：超过后降级为无锁写（不阻塞写，极端并发下可能丢一条）。 */
-const LOCK_RETRY_MS = 2000
+/** 抢锁重试窗口：超过后降级为无锁写（不阻塞写，极端并发下可能丢一条）。不小于 stale 阈值：活着的慢持有者（<5s）不该被绕过。 */
+const LOCK_RETRY_MS = 5000
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
@@ -97,13 +97,26 @@ async function withFileLock<T>(fs: CollaborationFs, lockPath: string, task: () =
       try {
         const stat = await statRaw(lockPath)
         if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
-          await fs.remove(lockPath).catch(() => {})
+          // 先 rename 到唯一临时名再删：若持有者其实活着、刚换新锁，rename 会失败（原锁已被换走/重建），
+          // 不会误删别人的新锁；rename 成功才说明我们接管的是那份 stale 锁本身。
+          tmpSeq += 1
+          const stalePath = `${lockPath}.stale-${Date.now()}-${process.pid}-${tmpSeq}`
+          try {
+            await fs.rename(lockPath, stalePath)
+          } catch {
+            continue // rename 失败 = 锁已被换走或消失，直接重抢。
+          }
+          await fs.remove(stalePath).catch(() => {})
           continue
         }
       } catch {
         continue // 锁刚好消失，直接重抢。
       }
-      if (Date.now() >= deadline) return await task() // 降级：不阻塞写。
+      if (Date.now() >= deadline) {
+        // 降级为无锁写：极端并发下可能丢一条，打一条 warn 自报状态（不静默）。
+        console.warn(`[router] 模型能力级别文件锁重试超时（> ${LOCK_RETRY_MS}ms），降级为无锁写: ${lockPath}`)
+        return await task()
+      }
       await sleep(25)
       continue
     }
@@ -585,10 +598,13 @@ export function createModelLevelsStore(base: string, deps: { fs?: CollaborationF
       if (input.level !== null && !isModelLevel(input.level)) {
         throw new CollaborationError('INVALID_INPUT', `级别不在枚举: ${String(input.level)}`)
       }
-      return enqueue(async () =>
+      return enqueue(async () => {
+        // 目录不存在时先建出来：锁文件也在这个目录里，先建才能抢锁（base 缺省 $DSH_HOME/model-levels，
+        // 全新 DSH_HOME / 目录被删时第一次 set 不能 ENOENT）。父链符号链接防护仍在锁内、写前校验。
+        await fs.mkdirp(join(path, '..'))
         // 整个「读-改-写」在文件锁内：跨实例（两个插件各持 store）的读改写互斥，
         // 不只是 rename 那一步——否则 A 读到旧内容后 B 写入，A 会用旧内容覆盖掉 B 的条目。
-        withFileLock(fs, `${path}.lock`, async () => {
+        return withFileLock(fs, `${path}.lock`, async () => {
         const current = await this.read()
         if (current.problem === 'corrupt') {
           throw new CollaborationError('CORRUPT_RECORD', `模型能力级别文件已损坏，拒绝写入以免覆盖: ${path}（删除该文件即可恢复）`)
@@ -606,6 +622,26 @@ export function createModelLevelsStore(base: string, deps: { fs?: CollaborationF
           }
           table[entry.model] = entry.level
         }
+        // 模型级写入（provider = `*`）时，无论设值还是清除，都先处理同模型旧行：
+        // 读侧 exact > `*`，不清理的话旧精确行会盖住新值（或「已清除」的状态），「改完立刻生效」落空。
+        if (pair.provider === MODEL_WIDE_PROVIDER) {
+          const key = modelKey(pair.model)
+          // 同一模型的 `*` 行只留一条：大小写不同的旧键归并到本次写法（否则读侧会看到两条同模型）。
+          const wide = levels[MODEL_WIDE_PROVIDER]
+          if (wide !== undefined) {
+            for (const model of Object.keys(wide)) {
+              if (model !== pair.model && modelKey(model) === key) delete wide[model]
+            }
+          }
+          for (const provider of Object.keys(levels)) {
+            if (provider === MODEL_WIDE_PROVIDER) continue
+            const table = levels[provider]!
+            for (const model of Object.keys(table)) {
+              if (modelKey(model) === key || model === pair.model) delete table[model]
+            }
+            if (Object.keys(table).length === 0) delete levels[provider]
+          }
+        }
         if (input.level === null) {
           const table = levels[pair.provider]
           if (table !== undefined) {
@@ -613,19 +649,6 @@ export function createModelLevelsStore(base: string, deps: { fs?: CollaborationF
             if (Object.keys(table).length === 0) delete levels[pair.provider]
           }
         } else {
-          // 写模型级（provider = `*`）时同时清掉各家的精确行（按 modelKey 归一匹配）：
-          // 读侧 exact > `*`，不清理的话旧精确行会盖住新值，「改完立刻生效」落空。
-          if (pair.provider === MODEL_WIDE_PROVIDER) {
-            const key = modelKey(pair.model)
-            for (const provider of Object.keys(levels)) {
-              if (provider === MODEL_WIDE_PROVIDER) continue
-              const table = levels[provider]!
-              for (const model of Object.keys(table)) {
-                if (modelKey(model) === key || model === pair.model) delete table[model]
-              }
-              if (Object.keys(table).length === 0) delete levels[provider]
-            }
-          }
           let table = levels[pair.provider]
           if (table === undefined) {
             table = Object.create(null) as Record<string, ModelLevel>
@@ -639,7 +662,7 @@ export function createModelLevelsStore(base: string, deps: { fs?: CollaborationF
         await writeFileAtomic(fs, path, serializeFile(file)) // 已在锁内，不加锁直接写
         return { entry: effectiveLevelOf(pair.provider, pair.model, input.level), file }
         })
-      )
+      })
     },
   }
 }

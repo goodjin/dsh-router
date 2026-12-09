@@ -3595,8 +3595,8 @@ const FILE_VERSION$2 = 1;
 const FILE_NAME = "levels.json";
 /** 文件锁过期判定：锁文件 mtime 超过此时长视为持有者已死，可清理接管。 */
 const LOCK_STALE_MS = 5e3;
-/** 抢锁重试窗口：超过后降级为无锁写（不阻塞写，极端并发下可能丢一条）。 */
-const LOCK_RETRY_MS = 2e3;
+/** 抢锁重试窗口：超过后降级为无锁写（不阻塞写，极端并发下可能丢一条）。不小于 stale 阈值：活着的慢持有者（<5s）不该被绕过。 */
+const LOCK_RETRY_MS = 5e3;
 function sleep(ms) {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -3617,13 +3617,23 @@ async function withFileLock(fs, lockPath, task) {
 			try {
 				const stat$1 = await stat(lockPath);
 				if (Date.now() - stat$1.mtimeMs > LOCK_STALE_MS) {
-					await fs.remove(lockPath).catch(() => {});
+					tmpSeq += 1;
+					const stalePath = `${lockPath}.stale-${Date.now()}-${process.pid}-${tmpSeq}`;
+					try {
+						await fs.rename(lockPath, stalePath);
+					} catch {
+						continue;
+					}
+					await fs.remove(stalePath).catch(() => {});
 					continue;
 				}
 			} catch {
 				continue;
 			}
-			if (Date.now() >= deadline) return await task();
+			if (Date.now() >= deadline) {
+				console.warn(`[router] 模型能力级别文件锁重试超时（> ${LOCK_RETRY_MS}ms），降级为无锁写: ${lockPath}`);
+				return await task();
+			}
 			await sleep(25);
 			continue;
 		}
@@ -4025,54 +4035,61 @@ function createModelLevelsStore(base, deps = {}) {
 			const pair = validatePair(input.provider, input.model);
 			if (pair === void 0) throw new CollaborationError("INVALID_INPUT", "提供方或模型名非法（空、超 200 字符或含路径分隔符）");
 			if (input.level !== null && !isModelLevel(input.level)) throw new CollaborationError("INVALID_INPUT", `级别不在枚举: ${String(input.level)}`);
-			return enqueue(async () => withFileLock(fs, `${path}.lock`, async () => {
-				const current = await this.read();
-				if (current.problem === "corrupt") throw new CollaborationError("CORRUPT_RECORD", `模型能力级别文件已损坏，拒绝写入以免覆盖: ${path}（删除该文件即可恢复）`);
-				if (current.problemIo === "io") throw new CollaborationError("IO_ERROR", `模型能力级别文件不可读，拒绝写入: ${path}${current.ioReason === void 0 ? "" : `（${current.ioReason}）`}`);
-				const levels = Object.create(null);
-				for (const entry of current.entries) {
-					let table = levels[entry.provider];
-					if (table === void 0) {
-						table = Object.create(null);
-						levels[entry.provider] = table;
+			return enqueue(async () => {
+				await fs.mkdirp(join(path, ".."));
+				return withFileLock(fs, `${path}.lock`, async () => {
+					const current = await this.read();
+					if (current.problem === "corrupt") throw new CollaborationError("CORRUPT_RECORD", `模型能力级别文件已损坏，拒绝写入以免覆盖: ${path}（删除该文件即可恢复）`);
+					if (current.problemIo === "io") throw new CollaborationError("IO_ERROR", `模型能力级别文件不可读，拒绝写入: ${path}${current.ioReason === void 0 ? "" : `（${current.ioReason}）`}`);
+					const levels = Object.create(null);
+					for (const entry of current.entries) {
+						let table = levels[entry.provider];
+						if (table === void 0) {
+							table = Object.create(null);
+							levels[entry.provider] = table;
+						}
+						table[entry.model] = entry.level;
 					}
-					table[entry.model] = entry.level;
-				}
-				if (input.level === null) {
-					const table = levels[pair.provider];
-					if (table !== void 0) {
-						delete table[pair.model];
-						if (Object.keys(table).length === 0) delete levels[pair.provider];
-					}
-				} else {
 					if (pair.provider === MODEL_WIDE_PROVIDER) {
 						const key = modelKey(pair.model);
+						const wide = levels[MODEL_WIDE_PROVIDER];
+						if (wide !== void 0) {
+							for (const model of Object.keys(wide)) if (model !== pair.model && modelKey(model) === key) delete wide[model];
+						}
 						for (const provider of Object.keys(levels)) {
 							if (provider === MODEL_WIDE_PROVIDER) continue;
-							const table$1 = levels[provider];
-							for (const model of Object.keys(table$1)) if (modelKey(model) === key || model === pair.model) delete table$1[model];
-							if (Object.keys(table$1).length === 0) delete levels[provider];
+							const table = levels[provider];
+							for (const model of Object.keys(table)) if (modelKey(model) === key || model === pair.model) delete table[model];
+							if (Object.keys(table).length === 0) delete levels[provider];
 						}
 					}
-					let table = levels[pair.provider];
-					if (table === void 0) {
-						table = Object.create(null);
-						levels[pair.provider] = table;
+					if (input.level === null) {
+						const table = levels[pair.provider];
+						if (table !== void 0) {
+							delete table[pair.model];
+							if (Object.keys(table).length === 0) delete levels[pair.provider];
+						}
+					} else {
+						let table = levels[pair.provider];
+						if (table === void 0) {
+							table = Object.create(null);
+							levels[pair.provider] = table;
+						}
+						table[pair.model] = input.level;
 					}
-					table[pair.model] = input.level;
-				}
-				const file = {
-					version: FILE_VERSION$2,
-					levels
-				};
-				await guard.assertDirChain(path);
-				await fs.mkdirp(join(path, ".."));
-				await writeFileAtomic(fs, path, serializeFile$1(file));
-				return {
-					entry: effectiveLevelOf(pair.provider, pair.model, input.level),
-					file
-				};
-			}));
+					const file = {
+						version: FILE_VERSION$2,
+						levels
+					};
+					await guard.assertDirChain(path);
+					await fs.mkdirp(join(path, ".."));
+					await writeFileAtomic(fs, path, serializeFile$1(file));
+					return {
+						entry: effectiveLevelOf(pair.provider, pair.model, input.level),
+						file
+					};
+				});
+			});
 		}
 	};
 }
@@ -4498,7 +4515,7 @@ function createProviderConcurrencyStore(dataDir) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/constants.js
+//#region ../../../dsh-model-quota/lib/constants.js
 /**
 * 额度快照契约的常量。
 *
@@ -4530,7 +4547,7 @@ const DEFAULT_QUOTA_REFRESH_MS = 5 * 6e4;
 const QUOTA_SLUG_PATTERN = /^[a-z0-9-]{1,40}$/;
 
 //#endregion
-//#region ../dsh-model-quota/lib/paths.js
+//#region ../../../dsh-model-quota/lib/paths.js
 /** 判断 slug 是否合法（文件名白名单，防路径穿越）。 */
 function isValidQuotaSlug(slug) {
 	return typeof slug === "string" && QUOTA_SLUG_PATTERN.test(slug);
@@ -4551,7 +4568,7 @@ function quotaDirectory(options = {}) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/scrub.js
+//#region ../../../dsh-model-quota/lib/scrub.js
 /**
 * 脱敏工具：契约不允许出现绝对路径。
 *
@@ -4606,7 +4623,7 @@ function describeError(error) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/normalize.js
+//#region ../../../dsh-model-quota/lib/normalize.js
 const STATES = new Set(QUOTA_STATES);
 const WINDOW_KINDS = new Set(QUOTA_WINDOW_KINDS);
 /** stateDetail 的长度上限（契约要求 ≤200 字符）。 */
@@ -4763,7 +4780,7 @@ function normalizeSnapshot(raw) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/read.js
+//#region ../../../dsh-model-quota/lib/read.js
 /**
 * 读 `model-quota/` 目录下全部 `*.json` 快照。
 *

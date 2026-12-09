@@ -569,6 +569,36 @@ describe('模型级写入清精确行（写 `*` 即刻生效，不被旧精确�
     expect(entries.some((e) => e.provider === '*' && e.model === 'm')).toBe(true)
     expect(entries.some((e) => e.provider === 'p' && e.model === 'm')).toBe(true)
   })
+
+  it('B2: `*` + level:null 也清精确行（清除档位对精确行生效，与 dsh-model-levels 侧同口径）', async () => {
+    const { store } = await makeStore()
+    await store.set({ provider: 'acp:acp-zcode', model: 'GLM-5.3', level: 'low' })
+    await store.set({ provider: 'acp:acp-qwen-office', model: 'GLM-5.3', level: 'low' })
+    await store.set({ provider: '*', model: 'GLM-5.3', level: null })
+    // 精确行与 `*` 行全清，文件回到空表
+    expect((await store.read()).entries).toEqual([])
+    // 清除后任何一家都读不到显式标签（回落预填/默认）
+    expect(explicitLevelFor('acp:acp-zcode', 'GLM-5.3', new Map())).toBeUndefined()
+  })
+
+  it('B1: base 目录不存在（全新 DSH_HOME）也能 set 成功（建目录先于抢锁）', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'router-model-levels-fresh-'))
+    roots.push(home)
+    const base = join(home, 'model-levels') // 不建目录
+    const store = createModelLevelsStore(base, { fs: makeCollabFs().fs })
+    await expect(store.set({ provider: 'p', model: 'm', level: 'high' })).resolves.toBeDefined()
+    expect((await store.read()).entries).toEqual([{ provider: 'p', model: 'm', level: 'high', source: 'explicit' }])
+    const { readdir } = await import('node:fs/promises')
+    expect((await readdir(base)).filter((n) => n.endsWith('.lock'))).toEqual([])
+  })
+
+  it('S1: 写 `*` 时把同一模型大小写不同的旧 `*` 键归并成一条', async () => {
+    const { store } = await makeStore()
+    await store.set({ provider: '*', model: 'Kimi-K3.1-Pro', level: 'low' })
+    await store.set({ provider: '*', model: 'kimi-k3.1-pro', level: 'high' })
+    const entries = (await store.read()).entries
+    expect(entries).toEqual([{ provider: '*', model: 'kimi-k3.1-pro', level: 'high', source: 'explicit' }])
+  })
 })
 
 describe('跨实例写互斥（文件锁）：两个 store 实例交替写不丢条目', () => {
