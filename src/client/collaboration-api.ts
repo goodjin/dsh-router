@@ -45,8 +45,10 @@ export interface CollaborationModelLevelsSnapshot {
     modelName: string
     level: 'high' | 'medium' | 'low'
     source: 'explicit' | 'preset' | 'default'
-    /** 模型权重（0–10；缺省 = 默认 5，派发侧 0 = 永不选）。 */
+    /** 模型权重（0–10；缺省 = 默认 5，派发侧 0 = 永不选）。兼容字段：第一个 provider 的值。 */
     weight: number
+    /** 该模型在每家 provider 各自的权重（0–10；面板按家分组展示）。 */
+    weights: Record<string, number>
     routable: boolean
   }>
   problem?: string
@@ -131,8 +133,8 @@ export interface CollaborationApi {
   readModelLevels(): Promise<CollaborationModelLevelsSnapshot>
   /** 设一个模型的能力级别（对全 provider 生效）；level=null 恢复预填/默认。 */
   saveModelLevel(model: string, level: 'high' | 'medium' | 'low' | null): Promise<CollaborationModelLevel>
-  /** 设一个模型的权重；weight=null 恢复默认 5。 */
-  saveModelWeight(model: string, weight: number | null): Promise<CollaborationModelWeight>
+  /** 设某家 provider 下某个模型的权重；weight=null 恢复默认 5。 */
+  saveModelWeight(provider: string, model: string, weight: number | null): Promise<CollaborationModelWeight>
   /** 读每家并发上限快照（默认 + 各家覆盖 + 当前占用）。 */
   readProviderConcurrency(): Promise<CollaborationProviderConcurrencySnapshot>
   /** 设默认并发上限（作用于未单独设置的家）。 */
@@ -291,12 +293,12 @@ export function createCollaborationApi(deps: CollaborationApiDeps = {}): Collabo
       return { level: savedLevel, source }
     },
 
-    async saveModelWeight(model, weight) {
-      // 只发 { model, weight }：weight 为 0–10 整数或 null（null = 回到默认 5）。
+    async saveModelWeight(provider, model, weight) {
+      // 发 { provider, model, weight }：权重按 provider + model，weight 为 0–10 整数或 null（null = 回到默认 5）。
       const body = await request(COLLABORATION_API_MODEL_WEIGHTS_PATH, {
         method: 'PUT',
         headers: { accept: 'application/json', 'content-type': 'application/json' },
-        body: JSON.stringify({ model, weight }),
+        body: JSON.stringify({ provider, model, weight }),
       })
       const entry = (body as { entry?: unknown } | null)?.entry
       if (entry === null || typeof entry !== 'object' || typeof (entry as { model?: unknown }).model !== 'string') {

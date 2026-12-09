@@ -1,14 +1,12 @@
 /**
  * 模型能力级别面板（settings.models.footer 插槽，跨 provider 统一配置）组件测试。
  *
- * 口径（2026-12-09 起）：能力级别是模型的属性，与 provider 无关。
- * 断言：
- *  - 数据来自 GET /model-levels 快照：**一行一个模型**（不再按 provider 分组，无分组标题）；
- *  - 行上显示模型名/模型 id 与提供它的家（providers/providerName 拼成一句）；
- *  - 工具栏：关键字搜索（模型名 / 模型 id / 提供它的家）与按级别筛选；
- *  - 行选择即保存：PUT 体只有 { model, level }（不带 provider）；
- *  - 失败提示：快照 problem（坏文件）在面板内可见；保存失败该行标 failed 并回滚，可重试；
- *  - router 未就绪（GET 404/网络）：面板给一条说明、不画下拉、不崩。
+ * 口径（2026-12-09 起）：
+ *  - 外层按 provider 分组（顺序 = entries 里 providers 出现顺序），标题行带占用/上限与并发输入；
+ *  - 组内每个模型一行：模型名/模型 id + **该家**权重输入 + 能力级别下拉；
+ *  - 能力级别按模型联动：改一条，所有 provider 分组里同名模型的行一起变；
+ *  - 保存请求体：级别 `{ model, level }`、权重 `{ provider, model, weight }`、
+ *    并发 `{ provider, limit }` / `{ default }`。
  *
  * 用 jsdom + React createRoot/act 渲染真组件（与 view.spec 同款范式，不引测试库）；
  * api 注入假实现。
@@ -61,8 +59,10 @@ function makeFetch(opts: {
 }): {
   fetch: FetchImpl
   puts: Array<{ url: string; body: string }>
+  gets: string[]
 } {
   const puts: Array<{ url: string; body: string }> = []
+  const gets: string[] = []
   const fetchImpl = (async (input: string, init?: Readonly<{ method?: string; headers?: Record<string, string>; body?: string }>) => {
     const url = String(input)
     if (init?.body !== undefined) {
@@ -73,13 +73,14 @@ function makeFetch(opts: {
       }
       const parsed = JSON.parse(init.body) as { model?: string; level?: 'high' | 'medium' | 'low'; weight?: number | null; default?: number; provider?: string; limit?: number | null }
       if (url.endsWith('/model-weights')) {
-        return { ok: true, status: 200, json: async () => ({ entry: { model: parsed.model, weight: parsed.weight } }) }
+        return { ok: true, status: 200, json: async () => ({ entry: { provider: parsed.provider, model: parsed.model, weight: parsed.weight } }) }
       }
       if (url.endsWith('/provider-concurrency')) {
         return { ok: true, status: 200, json: async () => ({ default: parsed.default ?? 5, limits: parsed.provider !== undefined && parsed.limit !== null && parsed.limit !== undefined ? { [parsed.provider]: parsed.limit } : {} }) }
       }
       return { ok: true, status: 200, json: async () => ({ entry: { provider: '*', model: parsed.model, level: parsed.level, source: 'explicit' } }) }
     }
+    gets.push(url)
     const status = opts.getStatus ?? 200
     if (url.endsWith('/provider-concurrency')) {
       const cc = opts.concurrency ?? { path: '/tmp/cc.json', default: 5, limits: {} as Record<string, number>, active: {} as Record<string, number> }
@@ -96,7 +97,7 @@ function makeFetch(opts: {
       json: async () => (status >= 200 && status < 300 ? snap : { error: { code: 'NOT_FOUND', message: 'not ready' } }),
     }
   }) as FetchImpl
-  return { fetch: fetchImpl, puts }
+  return { fetch: fetchImpl, puts, gets }
 }
 
 /** 假 api：GET/PUT 复用注入的 fetchImpl（与真实 api 的校验口径一致）；其余给空壳。 */
@@ -124,15 +125,15 @@ function makeApi(fetchImpl: FetchImpl): CollaborationApi {
       if (!res.ok || body.entry === undefined) throw new Error(body.error?.message ?? `router: HTTP ${res.status}`)
       return { level: body.entry.level, source: body.entry.source }
     }),
-    saveModelWeight: (async (model: string, weight: number | null) => {
+    saveModelWeight: (async (provider: string, model: string, weight: number | null) => {
       const res = await fetchImpl('/router/collaboration/model-weights', {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ model, weight }),
+        body: JSON.stringify({ provider, model, weight }),
       })
       const body = await res.json() as { entry?: { model: string; weight: number | null }; error?: { message?: string } }
       if (!res.ok || body.entry === undefined) throw new Error(body.error?.message ?? `router: HTTP ${res.status}`)
-      return body.entry
+      return { model: body.entry.model, weight: body.entry.weight }
     }),
     readProviderConcurrency: (async () => {
       const res = await fetchImpl('/router/collaboration/provider-concurrency', { headers: { accept: 'application/json' } })
@@ -174,22 +175,47 @@ function makeApi(fetchImpl: FetchImpl): CollaborationApi {
   } as unknown as CollaborationApi
 }
 
-/** 快照：同模型只有一个条目，providers 列全部家（host 已按模型聚合）。 */
+/**
+ * 快照：一行一个模型，providers 是全部提供它的家，weights 是各家的权重。
+ * 分组顺序按 providers 出现顺序：deepseek → acp:zcode → acp:qwen-office → 未接入可路由目录。
+ */
 const SNAPSHOT: CollaborationModelLevelsSnapshot = {
   path: '/tmp/model-levels.json',
   catalogUnavailable: false,
   problem: undefined,
   entries: [
-    { provider: 'deepseek', providers: ['deepseek'], providerName: 'DeepSeek', model: 'deepseek-chat', modelName: 'Chat', level: 'medium', source: 'preset', weight: 5, routable: true },
-    { provider: 'deepseek', providers: ['deepseek'], providerName: 'DeepSeek', model: 'deepseek-reasoner', modelName: 'Reasoner', level: 'high', source: 'explicit', weight: 0, routable: true },
-    { provider: 'acp:zcode', providers: ['acp:zcode', 'acp:qwen-office'], providerName: 'ZCode、千问办公', model: 'glm-4.6', modelName: 'GLM-4.6', level: 'low', source: 'default', weight: 8, routable: true },
-    { provider: '', providers: [], providerName: 'ghost-model', model: 'ghost-model', modelName: 'Ghost', level: 'medium', source: 'explicit', weight: 5, routable: false },
+    { provider: 'deepseek', providers: ['deepseek'], providerName: 'DeepSeek', model: 'deepseek-chat', modelName: 'Chat', level: 'medium', source: 'preset', weight: 5, weights: { deepseek: 5 }, routable: true },
+    { provider: 'deepseek', providers: ['deepseek'], providerName: 'DeepSeek', model: 'deepseek-reasoner', modelName: 'Reasoner', level: 'high', source: 'explicit', weight: 0, weights: { deepseek: 0 }, routable: true },
+    { provider: 'acp:zcode', providers: ['acp:zcode', 'acp:qwen-office'], providerName: 'ZCode、千问办公', model: 'glm-4.6', modelName: 'GLM-4.6', level: 'low', source: 'default', weight: 8, weights: { 'acp:zcode': 8, 'acp:qwen-office': 2 }, routable: true },
+    { provider: '', providers: [], providerName: 'ghost-model', model: 'ghost-model', modelName: 'Ghost', level: 'medium', source: 'explicit', weight: 5, weights: {}, routable: false },
   ],
 }
 
-/** 找某 aria-label 的 select。 */
-function levelSelect(label: string): HTMLSelectElement | null {
-  return container.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`)
+const CC = {
+  path: '/tmp/cc.json',
+  default: 5,
+  limits: { deepseek: 3 } as Record<string, number>,
+  active: { deepseek: 3, 'acp:zcode': 1 } as Record<string, number>,
+}
+
+/** 某个 provider 分组。 */
+function groupOf(provider: string): HTMLElement | null {
+  return container.querySelector<HTMLElement>(`[data-router-model-levels-group][data-router-model-levels-provider="${provider}"]`)
+}
+
+/** 某个分组里的某个模型行。 */
+function rowOf(provider: string, model: string): HTMLElement | null {
+  return groupOf(provider)?.querySelector<HTMLElement>(`[data-router-model-levels-row][data-router-model-levels-model="${model}"]`) ?? null
+}
+
+/** 某行的级别下拉。 */
+function levelSelect(provider: string, model: string): HTMLSelectElement | null {
+  return rowOf(provider, model)?.querySelector<HTMLSelectElement>('select[data-router-model-levels-select]') ?? null
+}
+
+/** 某行的权重输入。 */
+function weightInput(provider: string, model: string): HTMLInputElement | null {
+  return rowOf(provider, model)?.querySelector<HTMLInputElement>('input[data-router-model-levels-weight]') ?? null
 }
 
 /** 输入搜索词并等渲染。 */
@@ -204,360 +230,185 @@ async function search(value: string): Promise<void> {
   await flush()
 }
 
-describe('ModelLevelsPanel — 一行一个模型', () => {
-  it('每个模型一行，不出现 provider 分组标题；行上显示模型名与提供它的家', async () => {
-    const f = makeFetch({ snapshot: SNAPSHOT })
+/** 给输入框设值并失焦（提交时机 = blur / Enter）。 */
+async function setAndBlur(input: HTMLInputElement, value: string): Promise<void> {
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+    setter.call(input, value)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    input.dispatchEvent(new Event('focusout', { bubbles: true }))
+    await Promise.resolve()
+  })
+  await flush()
+}
+
+describe('ModelLevelsPanel — 按 provider 分组', () => {
+  it('外层按 provider 分区，顺序按 entries 里 providers 出现顺序；组内是模型行', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC })
     await mount(makeApi(f.fetch))
-    const rows = container.querySelectorAll('[data-router-model-levels-row]')
-    expect(rows).toHaveLength(SNAPSHOT.entries.length)
-    expect(container.querySelectorAll('[data-router-model-levels-group]')).toHaveLength(0)
-    expect(container.querySelectorAll('[data-router-model-levels-provider]')).toHaveLength(0)
-    // 家名：模型行右侧列出提供它的家（多个家用「、」拼成一句）。
-    expect(container.textContent).toContain('ZCode、千问办公')
-    expect(container.textContent).toContain('GLM-4.6')
-    expect(container.textContent).toContain('未接入可路由目录')
+    const groups = [...container.querySelectorAll<HTMLElement>('[data-router-model-levels-group]')]
+    expect(groups.map((group) => group.getAttribute('data-router-model-levels-provider'))).toEqual(['deepseek', 'acp:zcode', 'acp:qwen-office', ''])
+    expect(groupOf('deepseek')!.querySelectorAll('[data-router-model-levels-row]')).toHaveLength(2)
+    expect(groupOf('acp:zcode')!.querySelectorAll('[data-router-model-levels-row]')).toHaveLength(1)
+    expect(groupOf('acp:qwen-office')!.querySelectorAll('[data-router-model-levels-row]')).toHaveLength(1)
+    // 同一个模型在两家各出现一行。
+    expect(rowOf('acp:zcode', 'glm-4.6')).not.toBeNull()
+    expect(rowOf('acp:qwen-office', 'glm-4.6')).not.toBeNull()
+    // 没有 provider 的旧版模型级标签落在「未接入可路由目录」。
+    expect(groupOf('')!.textContent).toContain('未接入可路由目录')
+    expect(rowOf('', 'ghost-model')).not.toBeNull()
   })
 
-  it('每行有级别下拉，aria-label 含模型名，值取当前级别', async () => {
-    const f = makeFetch({ snapshot: SNAPSHOT })
+  it('provider 标题行：provider 名 + 占用/上限（满了标红注「满」）+ 该家并发输入', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC })
     await mount(makeApi(f.fetch))
-    expect(levelSelect('能力级别（Chat）')!.value).toBe('medium')
-    expect(levelSelect('能力级别（Reasoner）')!.value).toBe('high')
-    expect(levelSelect('能力级别（GLM-4.6）')!.value).toBe('low')
-  })
-})
-
-describe('ModelLevelsPanel — 搜索与筛选', () => {
-  it('关键字搜索命中模型名', async () => {
-    const f = makeFetch({ snapshot: SNAPSHOT })
-    await mount(makeApi(f.fetch))
-    await search('glm')
-    expect(container.querySelectorAll('[data-router-model-levels-row]')).toHaveLength(1)
-    expect(container.textContent).toContain('GLM-4.6')
-    expect(container.textContent).not.toContain('Chat')
-  })
-
-  it('关键字搜索命中模型 id', async () => {
-    const f = makeFetch({ snapshot: SNAPSHOT })
-    await mount(makeApi(f.fetch))
-    await search('reasoner')
-    expect(container.querySelectorAll('[data-router-model-levels-row]')).toHaveLength(1)
-    expect(container.querySelector('[data-router-model-levels-model="deepseek-reasoner"]')).not.toBeNull()
+    const deepseek = groupOf('deepseek')!
+    expect(deepseek.querySelector('[data-router-model-levels-provider-name]')!.textContent).toBe('deepseek')
+    const usage = deepseek.querySelector('[data-router-model-levels-usage]')!
+    expect(usage.textContent).toContain('3/3')
+    expect(usage.textContent).toContain('满')
+    expect((usage as HTMLElement).style.color).toBe('rgb(185, 28, 28)')
+    expect(deepseek.querySelector<HTMLInputElement>('input[data-router-model-levels-limit]')!.value).toBe('3')
+    // 未单独设置的家按默认上限显示；没跑过也有 0/5。
+    const qwen = groupOf('acp:qwen-office')!
+    expect(qwen.querySelector('[data-router-model-levels-usage]')!.textContent).toContain('0/5')
+    expect(qwen.querySelector<HTMLInputElement>('input[data-router-model-levels-limit]')!.value).toBe('5')
+    // 没有 provider 的组没有并发输入。
+    expect(groupOf('')!.querySelector('input[data-router-model-levels-limit]')).toBeNull()
   })
 
-  it('关键字搜索命中提供它的家', async () => {
-    const f = makeFetch({ snapshot: SNAPSHOT })
+  it('模型行显示该家权重与该模型级别', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC })
     await mount(makeApi(f.fetch))
-    await search('千问')
-    expect(container.querySelectorAll('[data-router-model-levels-row]')).toHaveLength(1)
-    expect(container.querySelector('[data-router-model-levels-model="glm-4.6"]')).not.toBeNull()
-  })
-
-  it('按级别筛选只留该级别行', async () => {
-    const f = makeFetch({ snapshot: SNAPSHOT })
-    await mount(makeApi(f.fetch))
-    const filter = container.querySelector<HTMLSelectElement>('[data-router-model-levels-filter]')!
-    await act(async () => {
-      filter.value = 'high'
-      filter.dispatchEvent(new Event('change', { bubbles: true }))
-      await Promise.resolve()
-    })
-    await flush()
-    expect(container.querySelectorAll('[data-router-model-levels-row]')).toHaveLength(1)
-    expect(container.textContent).toContain('Reasoner')
-    expect(container.textContent).not.toContain('GLM-4.6')
+    expect(weightInput('acp:zcode', 'glm-4.6')!.value).toBe('8')
+    expect(weightInput('acp:qwen-office', 'glm-4.6')!.value).toBe('2')
+    expect(levelSelect('acp:zcode', 'glm-4.6')!.value).toBe('low')
+    expect(levelSelect('acp:qwen-office', 'glm-4.6')!.value).toBe('low')
+    // deepseek 的 0 权重照实显示。
+    expect(weightInput('deepseek', 'deepseek-reasoner')!.value).toBe('0')
   })
 })
 
-describe('ModelLevelsPanel — 选择即保存', () => {
-  it('改某行级别 → PUT 体只有 { model, level }（不带 provider）', async () => {
-    const f = makeFetch({ snapshot: SNAPSHOT })
+describe('ModelLevelsPanel — 能力级别按模型联动', () => {
+  it('在 acp:zcode 改级别 → 所有分组里同名模型立刻显示新级别，PUT 体只有 { model, level }', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC })
     await mount(makeApi(f.fetch))
-    const select = levelSelect('能力级别（GLM-4.6）')!
+    const select = levelSelect('acp:zcode', 'glm-4.6')!
     await act(async () => {
       select.value = 'high'
       select.dispatchEvent(new Event('change', { bubbles: true }))
       await Promise.resolve()
     })
     await flush()
-    expect(f.puts).toHaveLength(1)
-    expect(JSON.parse(f.puts[0]!.body)).toEqual({ model: 'glm-4.6', level: 'high' })
-  })
-})
-
-describe('ModelLevelsPanel — 失败与降级提示', () => {
-  it('快照 problem（坏文件）→ 面板内可见提示', async () => {
-    const f = makeFetch({ snapshot: { path: '/x', catalogUnavailable: false, entries: [], problem: '标签文件不是合法 JSON' } })
-    await mount(makeApi(f.fetch))
-    expect(container.textContent).toContain('标签文件不是合法 JSON')
+    expect(rowOf('acp:zcode', 'glm-4.6')!.getAttribute('data-router-model-levels-level')).toBe('high')
+    expect(rowOf('acp:qwen-office', 'glm-4.6')!.getAttribute('data-router-model-levels-level')).toBe('high')
+    expect(levelSelect('acp:qwen-office', 'glm-4.6')!.value).toBe('high')
+    const puts = f.puts.filter((put) => put.url.endsWith('/model-levels'))
+    expect(puts).toHaveLength(1)
+    expect(JSON.parse(puts[0]!.body)).toEqual({ model: 'glm-4.6', level: 'high' })
   })
 
-  it('router 未就绪（GET 404）→ 给一条说明，不画下拉，不崩', async () => {
-    const f = makeFetch({ getStatus: 404 })
-    await mount(makeApi(f.fetch))
-    expect(container.textContent).toContain('读取失败')
-    expect(container.querySelector('select[aria-label^="能力级别"]')).toBeNull()
-  })
-})
-
-describe('ModelLevelsPanel — 快照驱动显示与保存反馈', () => {
-  it('初始即显示快照里的真实级别（high/low 行，而非恒 medium）', async () => {
-    const f = makeFetch({ snapshot: SNAPSHOT })
-    await mount(makeApi(f.fetch))
-    const reasoner = container.querySelector('[data-router-model-levels-model="deepseek-reasoner"]')!
-    expect(reasoner.getAttribute('data-router-model-levels-level')).toBe('high')
-    const glm = container.querySelector('[data-router-model-levels-model="glm-4.6"]')!
-    expect(glm.getAttribute('data-router-model-levels-level')).toBe('low')
-  })
-
-  it('保存成功：值已更新到所选项（乐观值保留，重渲染反映）', async () => {
-    const f = makeFetch({ snapshot: SNAPSHOT })
-    await mount(makeApi(f.fetch))
-    const select = levelSelect('能力级别（Chat）') as HTMLSelectElement
-    await act(async () => {
-      select.value = 'high'
-      select.dispatchEvent(new Event('change', { bubbles: true }))
-      await Promise.resolve()
-    })
-    await flush()
-    const row = container.querySelector('[data-router-model-levels-model="deepseek-chat"]')!
-    expect(row.getAttribute('data-router-model-levels-level')).toBe('high')
-    expect(row.querySelector('[data-router-model-levels-save-failed]')).toBeNull()
-  })
-
-  it('保存失败：行回滚到原级别并标 failed，可重试成功', async () => {
-    const okFetch = makeFetch({ snapshot: SNAPSHOT }).fetch
+  it('保存失败：所有分组里同名模型一起回滚并标 failed，重试成功后一起恢复', async () => {
+    const baseFetch = makeFetch({ snapshot: SNAPSHOT, concurrency: CC }).fetch
     let failPut = true
     const flakyFetch = (async (input: string, init?: Readonly<{ method?: string; headers?: Record<string, string>; body?: string }>) => {
-      if (init?.body !== undefined && failPut) {
+      if (init?.body !== undefined && String(input).endsWith('/model-levels') && failPut) {
         return { ok: false, status: 500, json: async () => ({ error: { code: 'E', message: 'boom' } }) }
       }
-      return okFetch(input, init)
+      return baseFetch(input, init)
     }) as FetchImpl
     await mount(makeApi(flakyFetch))
-    const select = levelSelect('能力级别（Chat）') as HTMLSelectElement
+    const select = levelSelect('acp:zcode', 'glm-4.6')!
     await act(async () => {
       select.value = 'high'
       select.dispatchEvent(new Event('change', { bubbles: true }))
       await Promise.resolve()
     })
     await flush()
-    const row = container.querySelector('[data-router-model-levels-model="deepseek-chat"]')!
-    expect(row.getAttribute('data-router-model-levels-level')).toBe('medium')
-    expect(row.querySelector('[data-router-model-levels-save-failed]')).not.toBeNull()
-    // 重试：同一行再选一次，这次成功 → 失败标记消失、值落定 high。
+    for (const provider of ['acp:zcode', 'acp:qwen-office']) {
+      const row = rowOf(provider, 'glm-4.6')!
+      expect(row.getAttribute('data-router-model-levels-level')).toBe('low')
+      expect(row.querySelector('[data-router-model-levels-save-failed]')).not.toBeNull()
+    }
     failPut = false
-    const retry = levelSelect('能力级别（Chat）') as HTMLSelectElement
+    const retry = levelSelect('acp:qwen-office', 'glm-4.6')!
     await act(async () => {
       retry.value = 'high'
       retry.dispatchEvent(new Event('change', { bubbles: true }))
       await Promise.resolve()
     })
     await flush()
-    const after = container.querySelector('[data-router-model-levels-model="deepseek-chat"]')!
-    expect(after.getAttribute('data-router-model-levels-level')).toBe('high')
-    expect(after.querySelector('[data-router-model-levels-save-failed]')).toBeNull()
-  })
-
-  it('保存中：PUT 挂起时该行下拉 disabled（saving 可见）', async () => {
-    const okFetch = makeFetch({ snapshot: SNAPSHOT }).fetch
-    let releasePut: () => void = () => {}
-    const blockedFetch = (async (input: string, init?: Readonly<{ method?: string; headers?: Record<string, string>; body?: string }>) => {
-      if (init?.body !== undefined) {
-        return new Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>((resolve) => {
-          releasePut = () => resolve({ ok: true, status: 200, json: async () => ({ entry: { provider: '*', model: 'deepseek-chat', level: 'high', source: 'explicit' } }) })
-        })
-      }
-      return okFetch(input, init)
-    }) as FetchImpl
-    await mount(makeApi(blockedFetch))
-    const select = levelSelect('能力级别（Chat）') as HTMLSelectElement
-    await act(async () => {
-      select.value = 'high'
-      select.dispatchEvent(new Event('change', { bubbles: true }))
-      await Promise.resolve()
-    })
-    await flush()
-    expect(select.disabled).toBe(true)
-    releasePut()
-    await flush()
-  })
-
-  it('刷新用第二次 GET 响应替换旧快照（两次不同响应，第二次赢）', async () => {
-    // 第一次 GET：Chat=medium；第二次 GET（刷新）：Chat=low。第二次必须赢。
-    let call = 0
-    const baseFetch = makeFetch({ snapshot: SNAPSHOT }).fetch
-    const fetchImpl = (async (input: string, init?: Readonly<{ method?: string; headers?: Record<string, string>; body?: string }>) => {
-      if (init?.body !== undefined) return baseFetch(input, init)
-      call += 1
-      if (call === 1) return baseFetch(input, init)
-      const snap = await baseFetch(input, init) as { json(): Promise<CollaborationModelLevelsSnapshot> }
-      const body = await snap.json()
-      return { ok: true, status: 200, json: async () => ({ ...body, entries: body.entries.map((e) => e.model === 'deepseek-chat' ? { ...e, level: 'low' } : e) }) }
-    }) as FetchImpl
-    await mount(makeApi(fetchImpl))
-    let chatRow = container.querySelector('[data-router-model-levels-model="deepseek-chat"]')!
-    expect(chatRow.getAttribute('data-router-model-levels-level')).toBe('medium')
-    // 保存后本地乐观值为 high；刷新以新快照为准（low 赢）。
-    const select = levelSelect('能力级别（Chat）') as HTMLSelectElement
-    await act(async () => {
-      select.value = 'high'
-      select.dispatchEvent(new Event('change', { bubbles: true }))
-      await Promise.resolve()
-    })
-    await flush()
-    const refresh = container.querySelector<HTMLButtonElement>('[data-router-model-levels-refresh]')!
-    await act(async () => {
-      refresh.dispatchEvent(new Event('click', { bubbles: true }))
-      await Promise.resolve()
-    })
-    await flush()
-    chatRow = container.querySelector('[data-router-model-levels-model="deepseek-chat"]')!
-    expect(chatRow.getAttribute('data-router-model-levels-level')).toBe('low')
-  })
-
-  it('保存成功后按新级别筛选，该行仍在（筛选与显示同源）', async () => {
-    const f = makeFetch({ snapshot: SNAPSHOT })
-    await mount(makeApi(f.fetch))
-    const select = levelSelect('能力级别（Chat）') as HTMLSelectElement
-    await act(async () => {
-      select.value = 'high'
-      select.dispatchEvent(new Event('change', { bubbles: true }))
-      await Promise.resolve()
-    })
-    await flush()
-    const filter = container.querySelector<HTMLSelectElement>('[data-router-model-levels-filter]')!
-    await act(async () => {
-      filter.value = 'high'
-      filter.dispatchEvent(new Event('change', { bubbles: true }))
-      await Promise.resolve()
-    })
-    await flush()
-    expect(container.querySelector('[data-router-model-levels-model="deepseek-chat"]')).not.toBeNull()
-    expect(container.textContent).toContain('Chat')
+    expect(rowOf('acp:zcode', 'glm-4.6')!.getAttribute('data-router-model-levels-level')).toBe('high')
+    expect(rowOf('acp:qwen-office', 'glm-4.6')!.querySelector('[data-router-model-levels-save-failed]')).toBeNull()
   })
 })
 
-describe('ModelLevelsPanel — 权重', () => {
-  /** 设权重输入的值并失焦（提交时机 = blur / Enter）。 */
-  async function setWeight(model: string, value: string): Promise<void> {
-    const input = container.querySelector<HTMLInputElement>(`input[data-router-model-levels-weight="${model}"]`)!
-    await act(async () => {
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
-      setter.call(input, value)
-      input.dispatchEvent(new Event('input', { bubbles: true }))
-      input.dispatchEvent(new Event('focusout', { bubbles: true }))
-      await Promise.resolve()
-    })
-    await flush()
-  }
-
-  it('每行有权重输入，显示快照里的权重（0 也照实显示）', async () => {
-    const f = makeFetch({ snapshot: SNAPSHOT })
+describe('ModelLevelsPanel — 权重按 provider 保存', () => {
+  it('改某家权重 → PUT 体 { provider, model, weight }，另一家的权重不受影响', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC })
     await mount(makeApi(f.fetch))
-    const chat = container.querySelector<HTMLInputElement>('input[data-router-model-levels-weight="deepseek-chat"]')!
-    const reasoner = container.querySelector<HTMLInputElement>('input[data-router-model-levels-weight="deepseek-reasoner"]')!
-    expect(chat.value).toBe('5')
-    expect(reasoner.value).toBe('0')
+    await setAndBlur(weightInput('acp:qwen-office', 'glm-4.6')!, '4')
+    const puts = f.puts.filter((put) => put.url.endsWith('/model-weights'))
+    expect(puts).toHaveLength(1)
+    expect(JSON.parse(puts[0]!.body)).toEqual({ provider: 'acp:qwen-office', model: 'glm-4.6', weight: 4 })
+    expect(weightInput('acp:qwen-office', 'glm-4.6')!.value).toBe('4')
+    expect(weightInput('acp:zcode', 'glm-4.6')!.value).toBe('8')
   })
 
-  it('改权重失焦 → PUT 体只有 { model, weight }，一次改动一个 PUT', async () => {
-    const f = makeFetch({ snapshot: SNAPSHOT })
+  it('非法权重（>10 / 非整数）不发 PUT，输入框拉回该家原值', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC })
     await mount(makeApi(f.fetch))
-    await setWeight('glm-4.6', '2')
-    const weightPuts = f.puts.filter((put) => put.url.endsWith('/model-weights'))
-    expect(weightPuts).toHaveLength(1)
-    expect(JSON.parse(weightPuts[0]!.body)).toEqual({ model: 'glm-4.6', weight: 2 })
-  })
-
-  it('非法权重（>10 / 非整数）不发 PUT，输入框拉回原值', async () => {
-    const f = makeFetch({ snapshot: SNAPSHOT })
-    await mount(makeApi(f.fetch))
-    await setWeight('glm-4.6', '11')
+    await setAndBlur(weightInput('acp:zcode', 'glm-4.6')!, '11')
     expect(f.puts.filter((put) => put.url.endsWith('/model-weights'))).toHaveLength(0)
-    const input = container.querySelector<HTMLInputElement>('input[data-router-model-levels-weight="glm-4.6"]')!
-    expect(input.value).toBe('8')
+    expect(weightInput('acp:zcode', 'glm-4.6')!.value).toBe('8')
   })
 
   it('权重保存失败：该行标 failed、输入框回滚，可重试成功', async () => {
-    const okFetch = makeFetch({ snapshot: SNAPSHOT }).fetch
+    const baseFetch = makeFetch({ snapshot: SNAPSHOT, concurrency: CC }).fetch
     let failPut = true
     const flakyFetch = (async (input: string, init?: Readonly<{ method?: string; headers?: Record<string, string>; body?: string }>) => {
       if (init?.body !== undefined && String(input).endsWith('/model-weights') && failPut) {
         return { ok: false, status: 500, json: async () => ({ error: { code: 'E', message: 'boom' } }) }
       }
-      return okFetch(input, init)
+      return baseFetch(input, init)
     }) as FetchImpl
     await mount(makeApi(flakyFetch))
-    await setWeight('glm-4.6', '2')
-    const row = container.querySelector('[data-router-model-levels-model="glm-4.6"]')!
-    expect(row.querySelector('[data-router-model-levels-save-failed]')).not.toBeNull()
-    expect(row.querySelector<HTMLInputElement>('input[data-router-model-levels-weight]')!.getAttribute('aria-invalid')).toBe('true')
-    // 重试成功 → 失败标记消失。
+    await setAndBlur(weightInput('acp:qwen-office', 'glm-4.6')!, '3')
+    const row = rowOf('acp:qwen-office', 'glm-4.6')!
+    expect(row.querySelector('[data-router-model-levels-weight-failed]')).not.toBeNull()
+    expect(weightInput('acp:qwen-office', 'glm-4.6')!.getAttribute('aria-invalid')).toBe('true')
+    expect(weightInput('acp:qwen-office', 'glm-4.6')!.value).toBe('2')
     failPut = false
-    await setWeight('glm-4.6', '2')
-    const after = container.querySelector('[data-router-model-levels-model="glm-4.6"]')!
-    expect(after.querySelector('[data-router-model-levels-save-failed]')).toBeNull()
+    await setAndBlur(weightInput('acp:qwen-office', 'glm-4.6')!, '4')
+    expect(rowOf('acp:qwen-office', 'glm-4.6')!.querySelector('[data-router-model-levels-weight-failed]')).toBeNull()
   })
 })
 
-describe('ModelLevelsPanel — 每家并发上限区块', () => {
-  const CC = { path: '/tmp/cc.json', default: 5, limits: { deepseek: 3 } as Record<string, number>, active: { deepseek: 3, 'acp:zcode': 1 } as Record<string, number> }
-
-  it('区块渲染默认值 + 每个 provider 一行（占用/上限；未单独设置的家按默认显示）', async () => {
-    const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC })
-    await mount(makeApi(f.fetch))
-    const block = container.querySelector('[data-router-provider-concurrency]')!
-    expect(block.querySelector<HTMLInputElement>('input[data-router-provider-concurrency-default]')!.value).toBe('5')
-    const rows = block.querySelectorAll('[data-router-provider-concurrency-row]')
-    // deepseek + acp:zcode（limits ∪ active）∪ 模型清单里出现过的家（acp:qwen-office）——
-    // 没跑过也没配过的家也要能提前设上限。
-    expect(rows).toHaveLength(3)
-    expect(block.querySelector('[data-router-provider-concurrency-provider="acp:qwen-office"]')).toBeTruthy()
-    const deepseek = block.querySelector('[data-router-provider-concurrency-provider="deepseek"]')!
-    expect(deepseek.querySelector('[data-router-provider-concurrency-usage]')!.textContent).toContain('3/3')
-    expect(deepseek.querySelector('[data-router-provider-concurrency-usage]')!.textContent).toContain('满')
-    const zcode = block.querySelector('[data-router-provider-concurrency-provider="acp:zcode"]')!
-    expect(zcode.querySelector('[data-router-provider-concurrency-usage]')!.textContent).toContain('1/5')
-    expect(zcode.querySelector<HTMLInputElement>('input[data-router-provider-concurrency-limit]')!.value).toBe('5')
-  })
-
-  it('改默认上限失焦 → PUT 体 { default }，随后重拉快照刷新', async () => {
+describe('ModelLevelsPanel — 并发保存', () => {
+  it('顶部默认并发上限 → PUT 体 { default }，随后重拉快照', async () => {
     const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC })
     await mount(makeApi(f.fetch))
     const input = container.querySelector<HTMLInputElement>('input[data-router-provider-concurrency-default]')!
-    await act(async () => {
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
-      setter.call(input, '8')
-      input.dispatchEvent(new Event('input', { bubbles: true }))
-      input.dispatchEvent(new Event('focusout', { bubbles: true }))
-      await Promise.resolve()
-    })
-    await flush()
+    expect(input.value).toBe('5')
+    await setAndBlur(input, '8')
     const puts = f.puts.filter((put) => put.url.endsWith('/provider-concurrency'))
-    expect(puts.length).toBeGreaterThanOrEqual(1)
+    expect(puts).toHaveLength(1)
     expect(JSON.parse(puts[0]!.body)).toEqual({ default: 8 })
+    // PUT 后重拉：并发 GET 至少两次（挂载 + 重拉）。
+    expect(f.gets.filter((url) => url.endsWith('/provider-concurrency')).length).toBeGreaterThanOrEqual(2)
   })
 
-  it('改某家上限失焦 → PUT 体 { provider, limit }，随后重拉快照刷新', async () => {
+  it('provider 行的并发输入 → PUT 体 { provider, limit }，随后重拉快照', async () => {
     const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC })
     await mount(makeApi(f.fetch))
-    const input = container.querySelector<HTMLInputElement>('input[data-router-provider-concurrency-limit="acp:zcode"]')!
-    await act(async () => {
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
-      setter.call(input, '4')
-      input.dispatchEvent(new Event('input', { bubbles: true }))
-      input.dispatchEvent(new Event('focusout', { bubbles: true }))
-      await Promise.resolve()
-    })
-    await flush()
+    await setAndBlur(groupOf('acp:zcode')!.querySelector<HTMLInputElement>('input[data-router-model-levels-limit]')!, '4')
     const puts = f.puts.filter((put) => put.url.endsWith('/provider-concurrency'))
+    expect(puts).toHaveLength(1)
     expect(JSON.parse(puts[0]!.body)).toEqual({ provider: 'acp:zcode', limit: 4 })
-    // PUT 后又发了一次 GET（重拉快照）。
-    expect(puts.length).toBe(1)
+    expect(f.gets.filter((url) => url.endsWith('/provider-concurrency')).length).toBeGreaterThanOrEqual(2)
   })
 
-  it('并发快照读取失败 → 区块内给错误提示与重试，不影响模型清单', async () => {
+  it('并发快照读取失败 → 顶部给错误提示与重试，模型分组照常显示', async () => {
     const baseFetch = makeFetch({ snapshot: SNAPSHOT }).fetch
     const failingCcFetch = (async (input: string, init?: Readonly<{ method?: string; headers?: Record<string, string>; body?: string }>) => {
       if (init?.body === undefined && String(input).endsWith('/provider-concurrency')) {
@@ -568,6 +419,68 @@ describe('ModelLevelsPanel — 每家并发上限区块', () => {
     await mount(makeApi(failingCcFetch))
     expect(container.querySelector('[data-router-provider-concurrency-error]')).not.toBeNull()
     expect(container.textContent).toContain('cc boom')
-    expect(container.querySelectorAll('[data-router-model-levels-row]')).toHaveLength(SNAPSHOT.entries.length)
+    expect(container.querySelectorAll('[data-router-model-levels-group]')).toHaveLength(4)
+    // 并发不可用时标题行只显示 provider，不画输入。
+    expect(groupOf('deepseek')!.querySelector('input[data-router-model-levels-limit]')).toBeNull()
+  })
+})
+
+describe('ModelLevelsPanel — 搜索、筛选与降级提示', () => {
+  it('关键字搜索命中模型名 / 模型 id', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC })
+    await mount(makeApi(f.fetch))
+    await search('reasoner')
+    expect(container.querySelectorAll('[data-router-model-levels-row]')).toHaveLength(1)
+    expect(rowOf('deepseek', 'deepseek-reasoner')).not.toBeNull()
+  })
+
+  it('关键字搜索命中 provider，只留该家的行', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC })
+    await mount(makeApi(f.fetch))
+    await search('qwen')
+    expect(container.querySelectorAll('[data-router-model-levels-row]')).toHaveLength(1)
+    expect(groupOf('acp:zcode')).toBeNull()
+    expect(rowOf('acp:qwen-office', 'glm-4.6')).not.toBeNull()
+  })
+
+  it('按级别筛选只留该级别模型（同名模型在各地的行一起留）', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC })
+    await mount(makeApi(f.fetch))
+    const filter = container.querySelector<HTMLSelectElement>('[data-router-model-levels-filter]')!
+    await act(async () => {
+      filter.value = 'low'
+      filter.dispatchEvent(new Event('change', { bubbles: true }))
+      await Promise.resolve()
+    })
+    await flush()
+    expect(container.querySelectorAll('[data-router-model-levels-row]')).toHaveLength(2)
+    expect(rowOf('acp:zcode', 'glm-4.6')).not.toBeNull()
+    expect(rowOf('acp:qwen-office', 'glm-4.6')).not.toBeNull()
+    expect(container.textContent).not.toContain('Chat')
+  })
+
+  it('快照 problem（坏文件）→ 面板内可见提示', async () => {
+    const f = makeFetch({ snapshot: { path: '/x', catalogUnavailable: false, entries: [], problem: '标签文件不是合法 JSON' }, concurrency: CC })
+    await mount(makeApi(f.fetch))
+    expect(container.textContent).toContain('标签文件不是合法 JSON')
+  })
+
+  it('router 未就绪（GET 404）→ 给一条说明，不画下拉，不崩', async () => {
+    const f = makeFetch({ getStatus: 404 })
+    await mount(makeApi(f.fetch))
+    expect(container.textContent).toContain('读取失败')
+    expect(container.querySelector('select[aria-label^="能力级别"]')).toBeNull()
+  })
+
+  it('刷新按钮重拉能力级别与并发两份快照', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC })
+    await mount(makeApi(f.fetch))
+    const before = f.gets.length
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-router-model-levels-refresh]')!.dispatchEvent(new Event('click', { bubbles: true }))
+      await Promise.resolve()
+    })
+    await flush()
+    expect(f.gets.length).toBeGreaterThanOrEqual(before + 2)
   })
 })

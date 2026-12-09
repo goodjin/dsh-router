@@ -49,7 +49,7 @@ function scriptedApi(): {
     listModelCatalog: async () => ({ unavailable: true, providers: [] }),
     readModelLevels: async () => ({ path: undefined, catalogUnavailable: true, entries: [], problem: undefined }),
     saveModelLevel: async (_model, level) => ({ level: level ?? 'medium', source: 'explicit' }),
-    saveModelWeight: async (model, weight) => ({ model, weight }),
+    saveModelWeight: async (_provider, model, weight) => ({ model, weight }),
     readProviderConcurrency: async () => ({ path: '/tmp/cc.json', default: 5, limits: {}, active: {} }),
     saveProviderConcurrencyDefault: async (value) => ({ default: value, limits: {} }),
     saveProviderConcurrencyLimit: async (provider, limit) => ({ default: 5, limits: limit === null ? {} : { [provider]: limit } }),
