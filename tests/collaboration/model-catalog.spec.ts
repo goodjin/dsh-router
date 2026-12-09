@@ -7,7 +7,7 @@
 
 import { describe, expect, it } from 'vitest'
 
-import { judgeListed, modelListed, providerListed, type ModelListedLlm, type ModelListed } from '../../src/collaboration/model-catalog.ts'
+import { buildCatalogFromLlm, judgeListed, modelListed, providerListed, type ModelListedLlm, type ModelListed } from '../../src/collaboration/model-catalog.ts'
 
 /** 目录查询面的行为设定：providers / models 各自正常返回、抛错或返回非数组。 */
 type Listing = {
@@ -98,5 +98,35 @@ describe('model-catalog 目录判定（唯一口径）', () => {
     expect(providerListed([{ id: 'p1' }], 'p1')).toBe(true)
     expect(providerListed([{ id: 'p1' }], 'p2')).toBe(false)
     expect(providerListed([{ id: 'p1' }, { id: 'p2' }], 'p2')).toBe(true)
+  })
+})
+
+describe('buildCatalogFromLlm — 目录面缺席时用 llm 现拼目录', () => {
+  it('把 listProviders + listModels 拼成与 modelCatalog() 同形状的结果', async () => {
+    const llm = {
+      listProviders: async () => [{ id: 'p1', name: 'P1' }, { id: 'p2', name: 'P2' }],
+      listModels: async (provider: string) => (provider === 'p1' ? [{ id: 'm1' }, { id: 'm2' }] : []),
+    }
+    const built = await buildCatalogFromLlm(llm)
+    expect(built.routableProviders).toEqual(['p1', 'p2'])
+    // 没有模型的 provider 不进 groups（与宿主 modelCatalog() 的口径一致）
+    expect(built.groups).toEqual([{ id: 'p1', name: 'p1', models: [{ id: 'm1', name: 'm1' }, { id: 'm2', name: 'm2' }] }])
+    expect(built.failures).toEqual([])
+  })
+
+  it('单个 provider 的清单读失败只跳过它，不让整份目录失败', async () => {
+    const llm = {
+      listProviders: async () => [{ id: 'p1' }, { id: 'p2' }],
+      listModels: async (provider: string) => {
+        if (provider === 'p2') throw new Error('boom')
+        return [{ id: 'm1' }]
+      },
+    }
+    const built = await buildCatalogFromLlm(llm)
+    expect(built.groups.map((group) => group.id)).toEqual(['p1'])
+  })
+
+  it('listProviders 抛错 → 整体抛出（派发据此报「目录读不到」而不是「没有模型」）', async () => {
+    await expect(buildCatalogFromLlm({ listProviders: async () => { throw new Error('down') }, listModels: async () => [] })).rejects.toThrow()
   })
 })

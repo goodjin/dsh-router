@@ -3026,6 +3026,49 @@ async function modelListed(llm, provider, model) {
 	if (!providerListed(providers, provider)) return "unreadable";
 	return judgeListed(providers, await fetchModels(llm, provider), provider, model);
 }
+/**
+* 用宿主 llm 面现拼一份目录（sessionController 的目录面拿不到时的兜底）。
+*
+* 为什么不叠在 modelCatalog() 上做容错：目录面是**会话作用域**的服务，运行中换实例/短暂缺席
+* 都会让取用器返回 undefined（2026-12-09 现场：同一进程 11:14 起能派，11:32 起持续报「目录为空」）；
+* 而 llm 是全局服务，listProviders + listModels 就是目录的来源本身。取不到目录面时直接向它要，
+* 比等宿主把目录面还回来可靠。
+*
+* 形状与 modelCatalog() 的结果一致（groups / routableProviders），调用方 parseModelCatalog 可直接吃。
+* 单个 provider 的清单读失败只跳过它，不让整份目录失败。
+*/
+async function buildCatalogFromLlm(llm) {
+	const providers = await fetchProviders(llm);
+	if (providers === void 0) throw new Error("llm.listProviders returned no list");
+	const groups = [];
+	const routableProviders = [];
+	for (const provider of providers) {
+		const id = typeof provider?.id === "string" ? provider.id : void 0;
+		if (id === void 0 || id === "") continue;
+		routableProviders.push(id);
+		const models = await fetchModels(llm, id);
+		if (models === void 0) continue;
+		const named = models.flatMap((model) => {
+			const modelId = typeof model?.id === "string" ? model.id : void 0;
+			if (modelId === void 0 || modelId === "") return [];
+			return [{
+				id: modelId,
+				name: modelId
+			}];
+		});
+		if (named.length === 0) continue;
+		groups.push({
+			id,
+			name: id,
+			models: named
+		});
+	}
+	return {
+		groups,
+		routableProviders,
+		failures: []
+	};
+}
 
 //#endregion
 //#region src/collaboration/model-switch.ts
@@ -4603,14 +4646,23 @@ function apply(ctx, rawConfig) {
 		modelBreakers,
 		modelQuotas,
 		getLlm: () => llmFace,
-		modelCatalog: makeModelCatalogAccessor(() => {
-			if (scFace !== void 0) return scFace;
-			const live = ctx.get?.("sessionController");
-			if (live !== void 0 && typeof live.modelCatalog === "function") {
-				scFace = live;
-				return live;
-			}
-		}),
+		modelCatalog: (() => {
+			const catalogFromSc = makeModelCatalogAccessor(() => {
+				if (scFace !== void 0) return scFace;
+				const live = ctx.get?.("sessionController");
+				if (live !== void 0 && typeof live.modelCatalog === "function") {
+					scFace = live;
+					return live;
+				}
+			});
+			return () => {
+				const fromSc = catalogFromSc?.();
+				const fallback = llmFace;
+				if (fromSc !== void 0) return fromSc;
+				if (fallback === void 0) return void 0;
+				return { modelCatalog: () => buildCatalogFromLlm(fallback) };
+			};
+		})(),
 		modelLevels: (() => {
 			const store = createModelLevelsStore(runtime.dataDir);
 			store.migrate().catch((error) => {

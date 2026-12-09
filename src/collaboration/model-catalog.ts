@@ -163,3 +163,40 @@ export async function modelListed(
   const models = await fetchModels(llm, provider)
   return judgeListed(providers, models, provider, model)
 }
+
+/**
+ * 用宿主 llm 面现拼一份目录（sessionController 的目录面拿不到时的兜底）。
+ *
+ * 为什么不叠在 modelCatalog() 上做容错：目录面是**会话作用域**的服务，运行中换实例/短暂缺席
+ * 都会让取用器返回 undefined（2026-12-09 现场：同一进程 11:14 起能派，11:32 起持续报「目录为空」）；
+ * 而 llm 是全局服务，listProviders + listModels 就是目录的来源本身。取不到目录面时直接向它要，
+ * 比等宿主把目录面还回来可靠。
+ *
+ * 形状与 modelCatalog() 的结果一致（groups / routableProviders），调用方 parseModelCatalog 可直接吃。
+ * 单个 provider 的清单读失败只跳过它，不让整份目录失败。
+ */
+export async function buildCatalogFromLlm(llm: ModelListedLlm): Promise<{
+  groups: CatalogGroup[]
+  routableProviders: string[]
+  failures: Array<{ id?: string; name?: string }>
+}> {
+  const providers = await fetchProviders(llm)
+  if (providers === undefined) throw new Error('llm.listProviders returned no list')
+  const groups: CatalogGroup[] = []
+  const routableProviders: string[] = []
+  for (const provider of providers) {
+    const id = typeof provider?.id === 'string' ? provider.id : undefined
+    if (id === undefined || id === '') continue
+    routableProviders.push(id)
+    const models = await fetchModels(llm, id)
+    if (models === undefined) continue
+    const named = models.flatMap((model) => {
+      const modelId = typeof model?.id === 'string' ? model.id : undefined
+      if (modelId === undefined || modelId === '') return []
+      return [{ id: modelId, name: modelId }]
+    })
+    if (named.length === 0) continue
+    groups.push({ id, name: id, models: named })
+  }
+  return { groups, routableProviders, failures: [] }
+}
