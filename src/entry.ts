@@ -181,7 +181,19 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
     modelQuotas,
     getLlm: () => llmFace,
     // 按调用时读 live scFace：sessionController 晚注入也取得到；卸载后置 undefined → 取用器返回 undefined。
-    modelCatalog: makeModelCatalogAccessor(() => scFace),
+    // 取用顺序：先看注入回调维护的 scFace，再直接向 ctx 现取一次。
+    // 后者是「服务在运行中被重挂/换实例」时的兜底：inject 回调没跟上（卸载与重注入之间的一瞬、
+    // 或宿主热点重载插件行）时，注入回调持有的引用会短暂或长期失效，而 ctx.get 始终指向当前实例。
+    // 2026-12-09 现场：跑了几十分钟后派发突然报「目录为空」，而此前同一进程内一直能派。
+    modelCatalog: makeModelCatalogAccessor(() => {
+      if (scFace !== undefined) return scFace
+      const live = (ctx as { get?: (name: string) => unknown }).get?.('sessionController') as SessionControllerFace | undefined
+      if (live !== undefined && typeof live.modelCatalog === 'function') {
+        scFace = live
+        return live
+      }
+      return undefined
+    }),
     // 级别存储：落在 runtime.dataDir 下的协作目录单一份（与设计 §3.2 一致），
     // 不用 ~/.dsh 硬编码（那会越过 dataDir、破测试/临时 DSH_HOME 隔离）。
     modelLevels: (() => {

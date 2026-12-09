@@ -4603,7 +4603,14 @@ function apply(ctx, rawConfig) {
 		modelBreakers,
 		modelQuotas,
 		getLlm: () => llmFace,
-		modelCatalog: makeModelCatalogAccessor(() => scFace),
+		modelCatalog: makeModelCatalogAccessor(() => {
+			if (scFace !== void 0) return scFace;
+			const live = ctx.get?.("sessionController");
+			if (live !== void 0 && typeof live.modelCatalog === "function") {
+				scFace = live;
+				return live;
+			}
+		}),
 		modelLevels: (() => {
 			const store = createModelLevelsStore(runtime.dataDir);
 			store.migrate().catch((error) => {
