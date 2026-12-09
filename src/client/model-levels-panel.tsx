@@ -540,8 +540,10 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
         }),
       }))
       // 有匹配行就画；没有模型条目的「并发专属家」在无筛选时也画（只有标题行，可设上限）。
-      .filter((group) => group.entries.length > 0 || (unfiltered && group.provider !== UNROUTABLE_GROUP && !hasRoutable.has(group.provider)))
-  }, [snapshot, concurrency, enableState, entryVisible, terms, levelFilter])
+      .filter((group) => group.entries.length > 0
+        || (unfiltered && group.provider !== UNROUTABLE_GROUP && !hasRoutable.has(group.provider))
+        || (keyProviders.has(group.provider) && unfiltered))
+  }, [snapshot, concurrency, enableState, keyProviders, entryVisible, terms, levelFilter])
 
   const visibleRowCount = groups.reduce((total, group) => total + group.entries.length, 0)
 
@@ -648,8 +650,10 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
           const provider = group.provider
           const label = providerLabel(provider)
           const routable = provider !== UNROUTABLE_GROUP
-          const limit = routable && concurrency !== undefined ? (concurrency.limits[provider] ?? concurrency.default) : undefined
-          const active = routable && concurrency !== undefined ? (concurrency.active[provider] ?? 0) : 0
+          // 并发上限对所有**真实 provider** 都画（包括 key 型且此刻不在目录里的：先设好，恢复后即按它限流）；
+          // 只有「未接入可路由目录」那个兜底分组（provider 为空串）没有并发输入。
+          const limit = provider !== UNROUTABLE_GROUP && concurrency !== undefined ? (concurrency.limits[provider] ?? concurrency.default) : undefined
+          const active = provider !== UNROUTABLE_GROUP && concurrency !== undefined ? (concurrency.active[provider] ?? 0) : 0
           const full = limit !== undefined && active >= limit
           // key 型 provider（出现在 /model-enable/state 的 providers 里）才画启用开关与模型勾选。
           // 这里**不要求它此刻可路由**：模型目录里暂时没有它时，用户反而更需要这个开关把它打开。
@@ -657,6 +661,23 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
           const providerDisabled = disabledProviders.has(provider)
           const enableSave = enableProviderState[provider]
           const cardCollapsed = collapsed.has(provider)
+          // 卡片内要画的行：目录里有条目就用它；没有条目但这是 key 型 provider 时，
+          // 用 /model-enable/state 给出的模型清单兜底——否则「没有目录 = 连权重都设不了」。
+          const keyModels = enableState?.providers.find((item) => item.id === provider)?.models ?? []
+          const cardRows: LevelEntry[] = group.entries.length > 0
+            ? group.entries
+            : keyModels.map((model) => ({
+                provider,
+                providers: [provider],
+                providerName: label,
+                model: model.id,
+                modelName: model.name,
+                level: 'medium' as const,
+                source: 'default' as const,
+                weight: 5,
+                weights: { [provider]: 5 },
+                routable: false,
+              }))
           return (
             <div
               key={`group-${provider}`}
@@ -732,7 +753,7 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
                   启用开关保存失败，已回滚：{enableSave.reason}
                 </div>
               ) : null}
-              {cardCollapsed ? null : group.entries.map((entry) => {
+              {cardCollapsed ? null : cardRows.map((entry) => {
                 const level = levelRows[entry.model]?.level ?? entry.level
                 const source = levelRows[entry.model]?.source ?? entry.source
                 const levelState = levelRows[entry.model]?.state

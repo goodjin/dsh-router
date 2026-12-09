@@ -791,3 +791,32 @@ describe('ModelLevelsPanel — key 型 provider 缺席模型目录时仍可开�
     expect(toggle.checked).toBe(true)
   })
 })
+
+describe('ModelLevelsPanel — key 型 provider 缺席目录时也能设并发与权重', () => {
+  it('没有目录条目时：卡片画并发输入，模型行来自启用清单且能改权重', async () => {
+    const SNAP: CollaborationModelLevelsSnapshot = {
+      path: '/tmp/model-levels.json',
+      catalogUnavailable: false,
+      problem: undefined,
+      entries: [
+        { provider: 'deepseek', providers: ['deepseek'], providerName: 'DeepSeek', model: 'deepseek-chat', modelName: 'Chat', level: 'medium', source: 'preset', weight: 5, weights: { deepseek: 5 }, routable: true },
+      ],
+    }
+    const ENABLE = {
+      providers: [{ id: 'iquest', name: 'IQuest', models: [{ id: 'IQuest-Q1', name: 'IQuest-Q1' }] }],
+      disabled: { providers: [] as string[], models: [] as Array<{ provider: string; model: string }> },
+      status: 'ok' as const,
+    }
+    const f = makeFetch({ snapshot: SNAP, concurrency: { path: '/tmp/cc.json', default: 5, limits: {}, active: {} }, modelEnable: ENABLE })
+    await mount(makeApi(f.fetch))
+    const card = groupOf('iquest')!
+    // 并发输入在卡片标题行上
+    const limit = card.querySelector<HTMLInputElement>('input[data-router-model-levels-limit]')
+    expect(limit).toBeTruthy()
+    expect(limit!.value).toBe('5')
+    // 模型行来自启用清单，且有权重输入
+    const weight = card.querySelector<HTMLInputElement>('input[data-router-model-levels-weight]')
+    expect(weight).toBeTruthy()
+    expect(weight!.value).toBe('5')
+  })
+})
