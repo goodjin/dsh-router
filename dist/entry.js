@@ -3585,9 +3585,9 @@ function createModelSwitch(deps) {
 //#endregion
 //#region src/collaboration/model-levels.ts
 /** 文件形状版本号。形状变了才升。 */
-const FILE_VERSION = 1;
+const FILE_VERSION$2 = 1;
 /** 文件相对 dataDir 的子路径。 */
-const FILE_RELATIVE = join("collaboration", "model-levels.json");
+const FILE_RELATIVE$2 = join("collaboration", "model-levels.json");
 let tmpSeq = 0;
 /** 生产用 node:fs/promises 适配器（与 roles.ts 同款）。 */
 function nodeFs() {
@@ -3757,8 +3757,12 @@ function presetLevel(provider, model) {
 	if (hit !== void 0) return hit;
 	return MODEL_INDEX.get(key);
 }
+/** 规范化后的模型键（去空白 + 小写）：级别是模型的属性，大小写不该分裂成两条。 */
+function modelKey(model) {
+	return model.trim().toLowerCase();
+}
 /** 校验并归一化文件形状；不合法抛 CollaborationError('CORRUPT_RECORD')。 */
-function parseFile(text) {
+function parseFile$1(text) {
 	let parsed;
 	try {
 		parsed = JSON.parse(text);
@@ -3766,7 +3770,7 @@ function parseFile(text) {
 		throw new CollaborationError("CORRUPT_RECORD", "标签文件不是合法 JSON");
 	}
 	if (!isRecord$2(parsed)) throw new CollaborationError("CORRUPT_RECORD", "标签文件不是对象");
-	if (parsed["version"] !== FILE_VERSION) throw new CollaborationError("CORRUPT_RECORD", `标签文件版本不是 ${FILE_VERSION}`);
+	if (parsed["version"] !== FILE_VERSION$2) throw new CollaborationError("CORRUPT_RECORD", `标签文件版本不是 ${FILE_VERSION$2}`);
 	const levels = parsed["levels"];
 	if (!isRecord$2(levels)) throw new CollaborationError("CORRUPT_RECORD", "标签文件的 levels 不是对象");
 	const normalized = Object.create(null);
@@ -3784,12 +3788,12 @@ function parseFile(text) {
 		if (Object.keys(table).length > 0) normalized[pair.provider] = table;
 	}
 	return {
-		version: FILE_VERSION,
+		version: FILE_VERSION$2,
 		levels: normalized
 	};
 }
 /** 序列化：按 provider、model 排序，同一份内容永远同一份字节。 */
-function serializeFile(file) {
+function serializeFile$1(file) {
 	const levels = Object.create(null);
 	for (const provider of Object.keys(file.levels).sort()) {
 		const table = file.levels[provider];
@@ -3802,7 +3806,7 @@ function serializeFile(file) {
 		if (Object.keys(sorted).length > 0) levels[provider] = sorted;
 	}
 	return `${JSON.stringify({
-		version: FILE_VERSION,
+		version: FILE_VERSION$2,
 		levels
 	}, null, 2)}\n`;
 }
@@ -3835,7 +3839,7 @@ function flatten(levels) {
 /** 创建模型级别存储。dataDir 缺省 $DSH_HOME/router（调用方传入解析后的 dataDir）。 */
 function createModelLevelsStore(dataDir, deps = {}) {
 	const base = dataDir;
-	const path = join(base, FILE_RELATIVE);
+	const path = join(base, FILE_RELATIVE$2);
 	const legacyPaths = [join(base, "levels.json"), join(base, "model-levels", "levels.json")];
 	const fs = deps.fs ?? nodeFs();
 	const guard = new PathGuard(fs, base);
@@ -3884,7 +3888,7 @@ function createModelLevelsStore(dataDir, deps = {}) {
 				const text = await fs.readFile(path);
 				try {
 					return {
-						entries: flatten(parseFile(text).levels),
+						entries: flatten(parseFile$1(text).levels),
 						path
 					};
 				} catch (error) {
@@ -3992,11 +3996,11 @@ function createModelLevelsStore(dataDir, deps = {}) {
 					table[pair.model] = input.level;
 				}
 				const file = {
-					version: FILE_VERSION,
+					version: FILE_VERSION$2,
 					levels
 				};
 				await guard.assertDirChain(path);
-				await atomicWrite(fs, path, serializeFile(file));
+				await atomicWrite(fs, path, serializeFile$1(file));
 				return {
 					entry: effectiveLevelOf(pair.provider, pair.model, input.level),
 					file
@@ -4025,6 +4029,270 @@ function effectiveLevelOf(provider, model, explicit) {
 		model,
 		level: "medium",
 		source: "default"
+	};
+}
+
+//#endregion
+//#region src/collaboration/model-weights.ts
+const DEFAULT_MODEL_WEIGHT = 5;
+const MIN_MODEL_WEIGHT = 0;
+const MAX_MODEL_WEIGHT = 10;
+const FILE_VERSION$1 = 1;
+const FILE_RELATIVE$1 = join("collaboration", "model-weights.json");
+const isPlainRecord$1 = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+/** 权重是否合法：0–10 的整数。 */
+function isModelWeight(value) {
+	return typeof value === "number" && Number.isInteger(value) && value >= MIN_MODEL_WEIGHT && value <= MAX_MODEL_WEIGHT;
+}
+function parseFile(text) {
+	let parsed;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		throw new CollaborationError("CORRUPT_RECORD", "权重文件不是合法 JSON");
+	}
+	if (!isPlainRecord$1(parsed)) throw new CollaborationError("CORRUPT_RECORD", "权重文件不是对象");
+	if (parsed["version"] !== FILE_VERSION$1) throw new CollaborationError("CORRUPT_RECORD", `权重文件版本不是 ${FILE_VERSION$1}`);
+	const weights = parsed["weights"];
+	if (!isPlainRecord$1(weights)) throw new CollaborationError("CORRUPT_RECORD", "权重文件的 weights 不是对象");
+	const out = Object.create(null);
+	for (const [rawModel, value] of Object.entries(weights)) {
+		const model = rawModel.trim();
+		if (model === "" || model.length > 200) throw new CollaborationError("CORRUPT_RECORD", `权重文件模型名非法: ${rawModel}`);
+		if (!isModelWeight(value)) throw new CollaborationError("CORRUPT_RECORD", `权重文件权重不在 0–10: ${rawModel}`);
+		out[modelKey(model)] = value;
+	}
+	return {
+		version: FILE_VERSION$1,
+		weights: out
+	};
+}
+function serializeFile(file) {
+	const weights = Object.create(null);
+	for (const model of Object.keys(file.weights).sort()) weights[model] = file.weights[model];
+	return `${JSON.stringify({
+		version: FILE_VERSION$1,
+		weights
+	}, null, 2)}\n`;
+}
+function createModelWeightsStore(dataDir) {
+	const path = join(dataDir, FILE_RELATIVE$1);
+	let writeChain = Promise.resolve();
+	const enqueue = (task) => {
+		const run = writeChain.then(task, task);
+		writeChain = run.then(() => void 0, () => void 0);
+		return run;
+	};
+	const readFile$1 = async () => {
+		const { readFile: read } = await import("node:fs/promises");
+		let text;
+		try {
+			text = await read(path, "utf8");
+		} catch (error) {
+			if (error.code === "ENOENT") return { file: {
+				version: FILE_VERSION$1,
+				weights: Object.create(null)
+			} };
+			return {
+				file: {
+					version: FILE_VERSION$1,
+					weights: Object.create(null)
+				},
+				problem: `读取失败: ${String(error?.message ?? error)}`
+			};
+		}
+		try {
+			return { file: parseFile(text) };
+		} catch (error) {
+			return {
+				file: {
+					version: FILE_VERSION$1,
+					weights: Object.create(null)
+				},
+				problem: error instanceof Error ? error.message : String(error)
+			};
+		}
+	};
+	return {
+		path,
+		async read() {
+			const { file, problem } = await readFile$1();
+			return {
+				path,
+				entries: Object.keys(file.weights).sort().map((model) => ({
+					model,
+					weight: file.weights[model]
+				})),
+				...problem === void 0 ? {} : { problem }
+			};
+		},
+		async set(input) {
+			const model = input.model.trim();
+			if (model === "") throw new CollaborationError("INVALID_INPUT", "model 必填");
+			if (input.weight !== null && !isModelWeight(input.weight)) throw new CollaborationError("INVALID_INPUT", `权重须为 ${MIN_MODEL_WEIGHT}–${MAX_MODEL_WEIGHT} 的整数或 null`);
+			return enqueue(async () => {
+				const { file } = await readFile$1();
+				const key = modelKey(model);
+				if (input.weight === null) delete file.weights[key];
+				else file.weights[key] = input.weight;
+				const { writeFile: writeFile$1, rename: rename$1, mkdir: mkdir$1 } = await import("node:fs/promises");
+				const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
+				await mkdir$1(join(path, ".."), { recursive: true });
+				await writeFile$1(tmp, serializeFile(file), "utf8");
+				await rename$1(tmp, path);
+				return {
+					model,
+					weight: input.weight ?? DEFAULT_MODEL_WEIGHT
+				};
+			});
+		}
+	};
+}
+
+//#endregion
+//#region src/collaboration/provider-concurrency.ts
+const DEFAULT_PROVIDER_CONCURRENCY = 5;
+const MIN_PROVIDER_CONCURRENCY = 1;
+const MAX_PROVIDER_CONCURRENCY = 64;
+const FILE_VERSION = 1;
+const FILE_RELATIVE = join("collaboration", "provider-concurrency.json");
+const isPlainRecord = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+/** 并发数是否合法：1–64 的整数。 */
+function isProviderConcurrency(value) {
+	return typeof value === "number" && Number.isInteger(value) && value >= MIN_PROVIDER_CONCURRENCY && value <= MAX_PROVIDER_CONCURRENCY;
+}
+function parseConfig(text) {
+	let parsed;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		throw new CollaborationError("CORRUPT_RECORD", "并发配置不是合法 JSON");
+	}
+	if (!isPlainRecord(parsed)) throw new CollaborationError("CORRUPT_RECORD", "并发配置不是对象");
+	if (parsed["version"] !== FILE_VERSION) throw new CollaborationError("CORRUPT_RECORD", `并发配置版本不是 ${FILE_VERSION}`);
+	const fallback = parsed["default"];
+	const defaultLimit = isProviderConcurrency(fallback) ? fallback : DEFAULT_PROVIDER_CONCURRENCY;
+	const limits = Object.create(null);
+	const rawLimits = parsed["limits"];
+	if (isPlainRecord(rawLimits)) for (const [provider, value] of Object.entries(rawLimits)) {
+		if (provider.trim() === "") continue;
+		if (isProviderConcurrency(value)) limits[provider] = value;
+	}
+	return {
+		default: defaultLimit,
+		limits
+	};
+}
+function createProviderConcurrencyGate(initial) {
+	let defaultLimit = isProviderConcurrency(initial.default) ? initial.default : DEFAULT_PROVIDER_CONCURRENCY;
+	let limits = { ...initial.limits ?? {} };
+	const active = /* @__PURE__ */ new Map();
+	const limitOf = (provider) => limits[provider] ?? defaultLimit;
+	return {
+		limitOf,
+		activeOf: (provider) => active.get(provider) ?? 0,
+		hasRoom(provider) {
+			return (active.get(provider) ?? 0) < limitOf(provider);
+		},
+		acquire(provider) {
+			active.set(provider, (active.get(provider) ?? 0) + 1);
+			let released = false;
+			return () => {
+				if (released) return;
+				released = true;
+				const next = (active.get(provider) ?? 0) - 1;
+				if (next <= 0) active.delete(provider);
+				else active.set(provider, next);
+			};
+		},
+		setLimits(config) {
+			if (isProviderConcurrency(config.default)) defaultLimit = config.default;
+			if (config.limits !== void 0) {
+				const next = { ...limits };
+				for (const [provider, value] of Object.entries(config.limits)) {
+					if (value === void 0) {
+						delete next[provider];
+						continue;
+					}
+					if (isProviderConcurrency(value)) next[provider] = value;
+				}
+				limits = next;
+			}
+		},
+		snapshotLimits: () => ({
+			default: defaultLimit,
+			limits: { ...limits }
+		}),
+		snapshotActive: () => Object.fromEntries([...active.entries()])
+	};
+}
+function createProviderConcurrencyStore(dataDir) {
+	const path = join(dataDir, FILE_RELATIVE);
+	let writeChain = Promise.resolve();
+	const enqueue = (task) => {
+		const run = writeChain.then(task, task);
+		writeChain = run.then(() => void 0, () => void 0);
+		return run;
+	};
+	const load = async () => {
+		const { readFile: readFile$1 } = await import("node:fs/promises");
+		try {
+			return { config: parseConfig(await readFile$1(path, "utf8")) };
+		} catch (error) {
+			const code = error.code;
+			const config = {
+				default: DEFAULT_PROVIDER_CONCURRENCY,
+				limits: {}
+			};
+			if (code === "ENOENT") return { config };
+			return {
+				config,
+				problem: error instanceof Error ? error.message : String(error)
+			};
+		}
+	};
+	return {
+		path,
+		async read(gate) {
+			const { config, problem } = await load();
+			if (gate !== void 0) gate.setLimits?.(config);
+			return {
+				path,
+				default: config.default,
+				limits: config.limits,
+				active: gate?.snapshotActive?.() ?? {},
+				...problem === void 0 ? {} : { problem }
+			};
+		},
+		async set(input, gate) {
+			return enqueue(async () => {
+				const { config } = await load();
+				if (input.default !== void 0) {
+					if (!isProviderConcurrency(input.default)) throw new CollaborationError("INVALID_INPUT", `默认并发数须为 ${MIN_PROVIDER_CONCURRENCY}–${MAX_PROVIDER_CONCURRENCY} 的整数`);
+					config.default = input.default;
+				}
+				if (input.provider !== void 0) {
+					const provider = input.provider.trim();
+					if (provider === "") throw new CollaborationError("INVALID_INPUT", "provider 不能为空");
+					if (input.limit === null || input.limit === void 0) delete config.limits[provider];
+					else {
+						if (!isProviderConcurrency(input.limit)) throw new CollaborationError("INVALID_INPUT", `并发数须为 ${MIN_PROVIDER_CONCURRENCY}–${MAX_PROVIDER_CONCURRENCY} 的整数或 null`);
+						config.limits[provider] = input.limit;
+					}
+				}
+				const { writeFile: writeFile$1, rename: rename$1, mkdir: mkdir$1 } = await import("node:fs/promises");
+				const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
+				await mkdir$1(join(path, ".."), { recursive: true });
+				await writeFile$1(tmp, `${JSON.stringify({
+					version: FILE_VERSION,
+					default: config.default,
+					limits: config.limits
+				}, null, 2)}\n`, "utf8");
+				await rename$1(tmp, path);
+				gate?.setLimits?.(config);
+				return config;
+			});
+		}
 	};
 }
 
@@ -4669,6 +4937,16 @@ function apply(ctx, rawConfig) {
 				console.warn("[dsh-router] model-levels 迁移失败（不挡装载）:", error instanceof Error ? error.message : String(error));
 			});
 			return store;
+		})(),
+		modelWeights: createModelWeightsStore(runtime.dataDir),
+		providerConcurrency: (() => {
+			const store = createProviderConcurrencyStore(runtime.dataDir);
+			const gate = createProviderConcurrencyGate({ default: DEFAULT_PROVIDER_CONCURRENCY });
+			store.read(gate).catch(() => void 0);
+			return {
+				store,
+				gate
+			};
 		})()
 	};
 	const released = (!!ctx.root?.provide ? ctx.root.provide.bind(ctx.root) : ctx.provide.bind(ctx))("routerCollaboration", face);

@@ -130,11 +130,11 @@ function harness(opts: {
 }
 
 describe('routes_reuse_store — UI 模板保存与模型工具共享同一 RoleStore，控制路由不注册', () => {
-  it('注册七条协作路由 + 插件侧统一路径别名，旧控制路由未注册', async () => {
+  it('注册七条协作路由 + 三条扩展路径，旧控制路由未注册', async () => {
     const dataDir = await freshDir()
     const { routes } = harness({ records: createRecordStore(dataDir), roles: createRoleStore(dataDir) })
     const paths = routes.map((r) => r.path).sort()
-    expect(paths).toEqual([COLLABORATION_RECORDS_PATH, COLLABORATION_RECORD_PATH, COLLABORATION_ROLES_PATH, COLLABORATION_MODELS_PATH, COLLABORATION_PROMPT_PATH, COLLABORATION_MODEL_LEVELS_PATH, COLLABORATION_ROLE_PROBLEMS_PATH, '/model-levels/levels'].sort())
+    expect(paths).toEqual([COLLABORATION_RECORDS_PATH, COLLABORATION_RECORD_PATH, COLLABORATION_ROLES_PATH, COLLABORATION_MODELS_PATH, COLLABORATION_PROMPT_PATH, COLLABORATION_MODEL_LEVELS_PATH, COLLABORATION_ROLE_PROBLEMS_PATH, '/model-levels/levels', '/router/collaboration/model-weights', '/router/collaboration/provider-concurrency'].sort())
     // 旧事务协议控制路由一概不挂（首版工作台只读，记录修改由工具负责）。
     for (const legacy of ['/router/tasks/control', '/router/breaker/unfreeze', '/router/emergency-pause', '/router/state']) {
       expect(paths).not.toContain(legacy)

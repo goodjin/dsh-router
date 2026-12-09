@@ -392,6 +392,46 @@ function shuffleCandidates(models, random = Math.random) {
 	}
 	return deduped;
 }
+/**
+* 按权重排出的候选顺序（权重 0 的候选被剔除）。
+*
+* 用途：取代原来的均匀洗牌——第一个元素就是本次派发用的模型，其余按加权次序留作回退链。
+* 概率口径：第一个元素被选中的概率 = 它的权重 / 全部候选权重之和。
+* random 注入便于测试（取 [0,1)）。
+*/
+function weightedOrder(models, weights, random = Math.random) {
+	const pool = [];
+	const seen = /* @__PURE__ */ new Set();
+	for (const candidate of models ?? []) {
+		const key = `${candidate.provider}\0${candidate.model}`;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		const weight = weights.get(candidate.model.trim().toLowerCase()) ?? weights.get(candidate.model) ?? 5;
+		if (weight <= 0) continue;
+		pool.push({
+			candidate: {
+				provider: candidate.provider,
+				model: candidate.model
+			},
+			weight
+		});
+	}
+	const ordered = [];
+	while (pool.length > 0) {
+		const total = pool.reduce((sum, item) => sum + item.weight, 0);
+		let ticket = random() * total;
+		let index = pool.length - 1;
+		for (let i = 0; i < pool.length; i++) {
+			ticket -= pool[i].weight;
+			if (ticket < 0) {
+				index = i;
+				break;
+			}
+		}
+		ordered.push(pool.splice(index, 1)[0].candidate);
+	}
+	return ordered;
+}
 
 //#endregion
 //#region src/collaboration/circuit-breaker.ts
@@ -848,6 +888,25 @@ function buildDispatchTool(deps) {
 			const level = a.level === void 0 ? "medium" : a.level;
 			if (level !== "high" && level !== "medium" && level !== "low") throw new CollaborationError("INVALID_INPUT", `level 必须是 ${DISPATCH_LEVELS.join(" / ")}（要换档位请传 level，不能传 provider/model）`);
 			const catalog = await readDispatchCatalog(deps.modelCatalog, signal);
+			const weightMap = /* @__PURE__ */ new Map();
+			try {
+				const saved = await deps.modelWeights?.read();
+				for (const entry of saved?.entries ?? []) weightMap.set(entry.model.trim().toLowerCase(), entry.weight);
+			} catch {}
+			const gate = deps.concurrency;
+			/** 按权重排序（权重 0 = 永不选）；没有权重表时行为与均匀随机一致。 */
+			const order = (models) => weightMap.size === 0 ? shuffleCandidates(models, deps.random) : weightedOrder(models, weightMap, deps.random);
+			/** 去掉跑满的 provider；全满时返回空并记下满的家。 */
+			const withRoom = (models) => {
+				if (gate === void 0) return {
+					usable: [...models],
+					full: []
+				};
+				return {
+					usable: models.filter((candidate) => gate.hasRoom(candidate.provider)),
+					full: [...new Set(models.filter((candidate) => !gate.hasRoom(candidate.provider)).map((candidate) => candidate.provider))]
+				};
+			};
 			const explicitLevels = /* @__PURE__ */ new Map();
 			try {
 				const labels = await deps.modelLevels?.read();
@@ -867,6 +926,7 @@ function buildDispatchTool(deps) {
 			const members = levelMembers(level, catalog, explicitLevels, installed);
 			const chain = level === "medium" ? ["medium"] : [level, "medium"];
 			const views = [];
+			const fullProviders = [];
 			let chosen;
 			let ignoreQuota = false;
 			for (let i = 0; i < chain.length; i++) {
@@ -878,9 +938,11 @@ function buildDispatchTool(deps) {
 						const original = views[0];
 						if (original.routable.length > 0) {
 							ignoreQuota = true;
+							const relaxedOriginal = withRoom(original.routable);
+							if (relaxedOriginal.usable.length === 0) throw new CollaborationError("INVALID_INPUT", `派发已拒绝：可用的模型所在提供方都已跑满并发上限（${[...new Set(relaxedOriginal.full)].join("、")}）。请等已有子会话结束后重试，或在模型能力级别面板里调高该家的并发数。`);
 							chosen = {
 								view: original,
-								sequence: shuffleCandidates(original.routable, deps.random)
+								sequence: order(relaxedOriginal.usable)
 							};
 							break;
 						}
@@ -889,17 +951,27 @@ function buildDispatchTool(deps) {
 					continue;
 				}
 				if (view.quotaSufficient.length > 0) {
-					chosen = {
-						view,
-						sequence: shuffleCandidates(view.quotaSufficient, deps.random)
-					};
-					break;
+					const room = withRoom(view.quotaSufficient);
+					if (room.usable.length > 0) {
+						chosen = {
+							view,
+							sequence: order(room.usable)
+						};
+						break;
+					}
+					if (i < chain.length - 1) {
+						fullProviders.push(...room.full);
+						continue;
+					}
+					throw new CollaborationError("INVALID_INPUT", `派发已拒绝：可用的模型所在提供方都已跑满并发上限（${[...new Set(room.full)].join("、")}）。请等已有子会话结束后重试，或在模型能力级别面板里调高该家的并发数。`);
 				}
 				if (i < chain.length - 1) continue;
 				ignoreQuota = true;
+				const relaxed = withRoom(view.routable);
+				if (relaxed.usable.length === 0) throw new CollaborationError("INVALID_INPUT", `派发已拒绝：可用的模型所在提供方都已跑满并发上限（${[...new Set(relaxed.full)].join("、")}）。请等已有子会话结束后重试，或在模型能力级别面板里调高该家的并发数。`);
 				chosen = {
 					view,
-					sequence: shuffleCandidates(view.routable, deps.random)
+					sequence: order(relaxed.usable)
 				};
 				break;
 			}
@@ -948,17 +1020,30 @@ function buildDispatchTool(deps) {
 					...effort === void 0 ? {} : { reasoningEffort: effort }
 				};
 			}
-			const { childId } = await deps.subagents.startActivation({
-				provider: "spawn",
-				label: `${role.name}·${taskId}`,
-				parent,
-				prompt: request.prompt,
-				maxDepth: request.maxDepth,
-				...request.agentOptions === void 0 ? {} : { agentOptions: request.agentOptions },
-				signal,
-				delivery: "parent",
-				request
-			});
+			const release = first === void 0 ? void 0 : gate?.acquire(first.provider);
+			let startedActivation;
+			try {
+				startedActivation = await deps.subagents.startActivation({
+					provider: "spawn",
+					label: `${role.name}·${taskId}`,
+					parent,
+					prompt: request.prompt,
+					maxDepth: request.maxDepth,
+					...request.agentOptions === void 0 ? {} : { agentOptions: request.agentOptions },
+					signal,
+					delivery: "parent",
+					request
+				});
+			} catch (error) {
+				release?.();
+				throw error;
+			}
+			const childId = startedActivation.childId;
+			if (release !== void 0) {
+				const pending = startedActivation.result;
+				if (pending !== void 0 && typeof pending.then === "function") pending.then(() => release(), () => release());
+				else release();
+			}
 			if (first !== void 0 && deps.childModelRuns !== void 0) {
 				const parentSessionId = agentId(parent);
 				deps.childModelRuns.set(childId, {
@@ -1925,6 +2010,8 @@ function buildCollaborationTools(deps) {
 			llm: deps.llm,
 			modelCatalog: deps.modelCatalog,
 			modelLevels: deps.modelLevels,
+			modelWeights: deps.modelWeights,
+			concurrency: deps.concurrency,
 			modelQuotas: deps.modelQuotas
 		})),
 		{
@@ -2293,6 +2380,8 @@ function apply(ctx) {
 		llm: ctx.routerCollaboration.getLlm,
 		modelCatalog: ctx.routerCollaboration.modelCatalog,
 		modelLevels: ctx.routerCollaboration.modelLevels,
+		modelWeights: ctx.routerCollaboration.modelWeights,
+		concurrency: ctx.routerCollaboration.providerConcurrency?.gate,
 		modelQuotas: ctx.routerCollaboration.modelQuotas,
 		random: ctx.routerCollaboration.nextDispatchRandom
 	}).map((definition) => ctx.tools.register(definition));

@@ -47,6 +47,13 @@ interface WorkbenchContext {
     dataDir: string
     /** 模型能力级别存储（GET/PUT model-levels 用）。 */
     modelLevels: ReturnType<typeof createModelLevelsStore>
+    /** 模型权重存储（GET model-levels 带出 + PUT model-weights）。 */
+    modelWeights: ReturnType<typeof import('./collaboration/model-weights.ts').createModelWeightsStore>
+    /** 每家并发上限（GET/PUT provider-concurrency）：store 落盘、gate 内存门。 */
+    providerConcurrency: {
+      store: ReturnType<typeof import('./collaboration/provider-concurrency.ts').createProviderConcurrencyStore>
+      gate: ReturnType<typeof import('./collaboration/provider-concurrency.ts').createProviderConcurrencyGate>
+    }
     /** 坏角色文件清单（GET role-problems 用）。 */
     roleProblems: () => Promise<import('./collaboration/types.ts').RoleProblem[]>
   }
@@ -111,10 +118,12 @@ export function apply(ctx: WorkbenchContext): () => void {
       sessionController: () => scFace,
       llm: () => llmFace,
       modelLevels: ctx.routerCollaboration.modelLevels,
+      modelWeights: ctx.routerCollaboration.modelWeights,
+      concurrency: ctx.routerCollaboration.providerConcurrency,
       roleProblems: ctx.routerCollaboration.roleProblems,
     })
     console.log(
-      '[dsh-router] workbench routes registered: /router/collaboration/records, /router/collaboration/record, /router/collaboration/roles, /router/collaboration/models, /router/collaboration/prompt, /router/collaboration/model-levels, /router/collaboration/role-problems',
+      '[dsh-router] workbench routes registered: /router/collaboration/records, /router/collaboration/record, /router/collaboration/roles, /router/collaboration/models, /router/collaboration/prompt, /router/collaboration/model-levels, /router/collaboration/model-weights, /router/collaboration/provider-concurrency, /router/collaboration/role-problems',
     )
   } catch (error) {
     console.warn(
