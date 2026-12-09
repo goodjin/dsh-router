@@ -522,7 +522,7 @@ function registerCollaborationRoutes(ctx, deps) {
 			const weightMap = /* @__PURE__ */ new Map();
 			try {
 				const savedWeights = await deps.modelWeights?.read();
-				for (const entry of savedWeights?.entries ?? []) weightMap.set(entry.model.trim().toLowerCase(), entry.weight);
+				for (const entry of savedWeights?.entries ?? []) weightMap.set(`${entry.provider}\0${entry.model.trim().toLowerCase()}`, entry.weight);
 			} catch {}
 			const explicitByKey = /* @__PURE__ */ new Map();
 			for (const e of read.entries) explicitByKey.set(`${e.provider}\0${e.model.trim().toLowerCase()}`, e.level);
@@ -580,7 +580,10 @@ function registerCollaborationRoutes(ctx, deps) {
 			const entries = [...merged.values()].map((row) => {
 				const probe = row.providers[0] ?? "";
 				const resolved = effectiveLevelOf(probe, row.model, explicitLevelFor(probe, row.model, explicitByKey));
-				const weight = weightMap.get(row.model.trim().toLowerCase()) ?? DEFAULT_MODEL_WEIGHT;
+				const modelId = row.model.trim().toLowerCase();
+				const weights = {};
+				for (const provider$1 of row.providers) weights[provider$1] = weightMap.get(`${provider$1}\0${modelId}`) ?? weightMap.get(`\0${modelId}`) ?? DEFAULT_MODEL_WEIGHT;
+				const weight = weights[probe] ?? weightMap.get(`\0${modelId}`) ?? DEFAULT_MODEL_WEIGHT;
 				return {
 					provider: probe,
 					providers: [...row.providers],
@@ -590,6 +593,7 @@ function registerCollaborationRoutes(ctx, deps) {
 					level: resolved.level,
 					source: resolved.source,
 					weight,
+					weights,
 					routable: row.routable
 				};
 			}).sort((left, right) => left.model.localeCompare(right.model));
@@ -655,9 +659,11 @@ function registerCollaborationRoutes(ctx, deps) {
 		}
 		const body = await parseJsonObject(request);
 		const model = typeof body["model"] === "string" ? body["model"] : "";
+		const provider = typeof body["provider"] === "string" ? body["provider"] : "";
 		const weight = body["weight"] === null ? null : body["weight"];
 		if (weight !== null && weight !== void 0 && typeof weight !== "number") throw new CollaborationError("INVALID_INPUT", "weight 须为数字或 null");
 		const saved = await store.set({
+			provider,
 			model,
 			weight: weight ?? null
 		});

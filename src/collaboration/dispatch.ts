@@ -115,7 +115,7 @@ export interface DispatchDeps {
    */
   modelLevels?: { read(): Promise<ModelLevelsRead> }
   /** 模型权重（可选）：同等可用的候选里按权重抽起点；缺席一律按默认 5（等同均匀随机）。 */
-  modelWeights?: { read(): Promise<{ entries: ReadonlyArray<{ model: string; weight: number }> }> }
+  modelWeights?: { read(): Promise<{ entries: ReadonlyArray<{ provider: string; model: string; weight: number }> }> }
   /** 每家 provider 的并发门（可选）：某家跑满就跳过它换别家；缺席不做并发限制。 */
   concurrency?: ProviderConcurrencyGate
   /** 名额看护（可选）：登记名额并在子会话消失/长时间空闲时回收（每 30 分钟扫一次、闲 5 分钟即回收）。 */
@@ -445,7 +445,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       const weightMap = new Map<string, number>()
       try {
         const saved = await deps.modelWeights?.read()
-        for (const entry of saved?.entries ?? []) weightMap.set(entry.model.trim().toLowerCase(), entry.weight)
+        for (const entry of saved?.entries ?? []) weightMap.set(`${entry.provider}\0${entry.model.trim().toLowerCase()}`, entry.weight)
       } catch { /* 权重读失败不影响派发。 */ }
       // 并发门（可选）：某家跑满就跳过它换别家。
       const gate = deps.concurrency

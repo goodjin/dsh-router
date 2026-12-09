@@ -239,6 +239,7 @@ export function shuffleCandidates(
  * 按权重排出的候选顺序（权重 0 的候选被剔除）。
  *
  * 用途：取代原来的均匀洗牌——第一个元素就是本次派发用的模型，其余按加权次序留作回退链。
+ * 权重键：`${provider}\0${modelLower}`（按家），回落到 `\0${modelLower}`（所有家共用）。
  * 概率口径：第一个元素被选中的概率 = 它的权重 / 全部候选权重之和。
  * random 注入便于测试（取 [0,1)）。
  */
@@ -250,10 +251,11 @@ export function weightedOrder(
   const pool: Array<{ candidate: RoleModelCandidate; weight: number }> = []
   const seen = new Set<string>()
   for (const candidate of models ?? []) {
-    const key = `${candidate.provider}\0${candidate.model}`
-    if (seen.has(key)) continue
-    seen.add(key)
-    const weight = weights.get(candidate.model.trim().toLowerCase()) ?? weights.get(candidate.model) ?? 5
+    const pairKey = `${candidate.provider}\0${candidate.model}`
+    if (seen.has(pairKey)) continue
+    seen.add(pairKey)
+    const modelId = candidate.model.trim().toLowerCase()
+    const weight = weights.get(`${candidate.provider}\0${modelId}`) ?? weights.get(`\0${modelId}`) ?? 5
     if (weight <= 0) continue
     pool.push({ candidate: { provider: candidate.provider, model: candidate.model }, weight })
   }

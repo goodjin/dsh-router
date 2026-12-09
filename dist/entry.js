@@ -4037,7 +4037,7 @@ function effectiveLevelOf(provider, model, explicit) {
 const DEFAULT_MODEL_WEIGHT = 5;
 const MIN_MODEL_WEIGHT = 0;
 const MAX_MODEL_WEIGHT = 10;
-const FILE_VERSION$1 = 1;
+const FILE_VERSION$1 = 2;
 const FILE_RELATIVE$1 = join("collaboration", "model-weights.json");
 const isPlainRecord$1 = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
 /** 权重是否合法：0–10 的整数。 */
@@ -4052,28 +4052,72 @@ function parseFile(text) {
 		throw new CollaborationError("CORRUPT_RECORD", "权重文件不是合法 JSON");
 	}
 	if (!isPlainRecord$1(parsed)) throw new CollaborationError("CORRUPT_RECORD", "权重文件不是对象");
-	if (parsed["version"] !== FILE_VERSION$1) throw new CollaborationError("CORRUPT_RECORD", `权重文件版本不是 ${FILE_VERSION$1}`);
-	const weights = parsed["weights"];
-	if (!isPlainRecord$1(weights)) throw new CollaborationError("CORRUPT_RECORD", "权重文件的 weights 不是对象");
-	const out = Object.create(null);
-	for (const [rawModel, value] of Object.entries(weights)) {
+	const version = parsed["version"];
+	const weightsRaw = parsed["weights"];
+	if (!isPlainRecord$1(weightsRaw)) throw new CollaborationError("CORRUPT_RECORD", "权重文件的 weights 不是对象");
+	const pairs = Object.create(null);
+	const modelWide = Object.create(null);
+	if (version === 1) {
+		for (const [rawModel, value] of Object.entries(weightsRaw)) {
+			const model = rawModel.trim();
+			if (model === "" || model.length > 200) throw new CollaborationError("CORRUPT_RECORD", `权重文件模型名非法: ${rawModel}`);
+			if (!isModelWeight(value)) throw new CollaborationError("CORRUPT_RECORD", `权重文件权重不在 0–10: ${rawModel}`);
+			modelWide[modelKey(model)] = value;
+		}
+		return {
+			version: 2,
+			weights: pairs,
+			modelWide
+		};
+	}
+	if (version !== 2) throw new CollaborationError("CORRUPT_RECORD", `权重文件版本不认识: ${String(version)}`);
+	for (const [provider, table] of Object.entries(weightsRaw)) {
+		const providerId = provider.trim();
+		if (providerId === "") continue;
+		if (!isPlainRecord$1(table)) throw new CollaborationError("CORRUPT_RECORD", `权重文件 ${providerId} 下的表不是对象`);
+		const models = Object.create(null);
+		for (const [rawModel, value] of Object.entries(table)) {
+			const model = rawModel.trim();
+			if (model === "" || model.length > 200) throw new CollaborationError("CORRUPT_RECORD", `权重文件模型名非法: ${providerId}/${rawModel}`);
+			if (!isModelWeight(value)) throw new CollaborationError("CORRUPT_RECORD", `权重文件权重不在 0–10: ${providerId}/${rawModel}`);
+			models[modelKey(model)] = value;
+		}
+		if (Object.keys(models).length > 0) pairs[providerId] = models;
+	}
+	const wideRaw = parsed["modelWide"];
+	if (isPlainRecord$1(wideRaw)) for (const [rawModel, value] of Object.entries(wideRaw)) {
 		const model = rawModel.trim();
-		if (model === "" || model.length > 200) throw new CollaborationError("CORRUPT_RECORD", `权重文件模型名非法: ${rawModel}`);
-		if (!isModelWeight(value)) throw new CollaborationError("CORRUPT_RECORD", `权重文件权重不在 0–10: ${rawModel}`);
-		out[modelKey(model)] = value;
+		if (model === "" || !isModelWeight(value)) continue;
+		modelWide[modelKey(model)] = value;
 	}
 	return {
-		version: FILE_VERSION$1,
-		weights: out
+		version: 2,
+		weights: pairs,
+		modelWide
 	};
 }
 function serializeFile(file) {
 	const weights = Object.create(null);
-	for (const model of Object.keys(file.weights).sort()) weights[model] = file.weights[model];
+	for (const provider of Object.keys(file.weights).sort()) {
+		const table = file.weights[provider];
+		const sorted = Object.create(null);
+		for (const model of Object.keys(table).sort()) sorted[model] = table[model];
+		if (Object.keys(sorted).length > 0) weights[provider] = sorted;
+	}
+	const modelWide = Object.create(null);
+	for (const model of Object.keys(file.modelWide).sort()) modelWide[model] = file.modelWide[model];
 	return `${JSON.stringify({
-		version: FILE_VERSION$1,
-		weights
+		version: 2,
+		weights,
+		...Object.keys(modelWide).length === 0 ? {} : { modelWide }
 	}, null, 2)}\n`;
+}
+function emptyFile() {
+	return {
+		version: FILE_VERSION$1,
+		weights: Object.create(null),
+		modelWide: Object.create(null)
+	};
 }
 function createModelWeightsStore(dataDir) {
 	const path = join(dataDir, FILE_RELATIVE$1);
@@ -4089,15 +4133,9 @@ function createModelWeightsStore(dataDir) {
 		try {
 			text = await read(path, "utf8");
 		} catch (error) {
-			if (error.code === "ENOENT") return { file: {
-				version: FILE_VERSION$1,
-				weights: Object.create(null)
-			} };
+			if (error.code === "ENOENT") return { file: emptyFile() };
 			return {
-				file: {
-					version: FILE_VERSION$1,
-					weights: Object.create(null)
-				},
+				file: emptyFile(),
 				problem: `读取失败: ${String(error?.message ?? error)}`
 			};
 		}
@@ -4105,10 +4143,7 @@ function createModelWeightsStore(dataDir) {
 			return { file: parseFile(text) };
 		} catch (error) {
 			return {
-				file: {
-					version: FILE_VERSION$1,
-					weights: Object.create(null)
-				},
+				file: emptyFile(),
 				problem: error instanceof Error ? error.message : String(error)
 			};
 		}
@@ -4117,30 +4152,46 @@ function createModelWeightsStore(dataDir) {
 		path,
 		async read() {
 			const { file, problem } = await readFile$1();
+			const entries = [];
+			for (const provider of Object.keys(file.weights).sort()) {
+				const table = file.weights[provider];
+				for (const model of Object.keys(table).sort()) entries.push({
+					provider,
+					model,
+					weight: table[model]
+				});
+			}
+			for (const model of Object.keys(file.modelWide).sort()) entries.push({
+				provider: "",
+				model,
+				weight: file.modelWide[model]
+			});
 			return {
 				path,
-				entries: Object.keys(file.weights).sort().map((model) => ({
-					model,
-					weight: file.weights[model]
-				})),
+				entries,
 				...problem === void 0 ? {} : { problem }
 			};
 		},
 		async set(input) {
 			const model = input.model.trim();
+			const provider = (input.provider ?? "").trim();
 			if (model === "") throw new CollaborationError("INVALID_INPUT", "model 必填");
 			if (input.weight !== null && !isModelWeight(input.weight)) throw new CollaborationError("INVALID_INPUT", `权重须为 ${MIN_MODEL_WEIGHT}–${MAX_MODEL_WEIGHT} 的整数或 null`);
 			return enqueue(async () => {
 				const { file } = await readFile$1();
 				const key = modelKey(model);
-				if (input.weight === null) delete file.weights[key];
-				else file.weights[key] = input.weight;
+				const table = provider === "" ? file.modelWide : file.weights[provider] ??= Object.create(null);
+				if (input.weight === null) {
+					delete table[key];
+					if (provider !== "" && Object.keys(table).length === 0) delete file.weights[provider];
+				} else table[key] = input.weight;
 				const { writeFile: writeFile$1, rename: rename$1, mkdir: mkdir$1 } = await import("node:fs/promises");
 				const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
 				await mkdir$1(join(path, ".."), { recursive: true });
 				await writeFile$1(tmp, serializeFile(file), "utf8");
 				await rename$1(tmp, path);
 				return {
+					provider,
 					model,
 					weight: input.weight ?? DEFAULT_MODEL_WEIGHT
 				};

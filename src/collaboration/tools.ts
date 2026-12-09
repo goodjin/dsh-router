@@ -230,7 +230,7 @@ export function buildCollaborationTools(deps: {
   /** 模型能力级别标签存储（可选）：显式标签 + 预填；缺席按「无显式标签、无预填」处理。 */
   modelLevels?: { read(): Promise<import('./model-levels.ts').ModelLevelsRead> }
   /** 模型权重（可选）：同等可用候选中按权重抽起点。 */
-  modelWeights?: { read(): Promise<{ entries: ReadonlyArray<{ model: string; weight: number }> }> }
+  modelWeights?: { read(): Promise<{ entries: ReadonlyArray<{ provider: string; model: string; weight: number }> }> }
   /** 每家并发门（可选）：跑满的家跳过。 */
   concurrency?: import('./provider-concurrency.ts').ProviderConcurrencyGate
   /** 名额看护（可选）：派发登记、投递记活动、定时回收。 */

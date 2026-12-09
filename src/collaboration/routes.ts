@@ -473,10 +473,11 @@ export function registerCollaborationRoutes(
       // 一条记录 = 一个模型；`providers` 只作展示（哪些家提供它），不再参与档位判断。
       // 因此同一模型在任何一家 provider 下都只能看到同一档，界面里也不会出现「同一个模型好几行」。
       // 权重：与级别一起给面板（一条记录一个模型），缺省 5。
+      // 权重按 (provider, model)：面板按家分组展示，所以这里给每行一份 provider→权重 的表。
       const weightMap = new Map<string, number>()
       try {
         const savedWeights = await deps.modelWeights?.read()
-        for (const entry of savedWeights?.entries ?? []) weightMap.set(entry.model.trim().toLowerCase(), entry.weight)
+        for (const entry of savedWeights?.entries ?? []) weightMap.set(`${entry.provider}\0${entry.model.trim().toLowerCase()}`, entry.weight)
       } catch { /* 权重读失败按默认值继续。 */ }
       const explicitByKey = new Map<string, ModelLevel>()
       for (const e of read.entries) explicitByKey.set(`${e.provider}\0${e.model.trim().toLowerCase()}`, e.level)
@@ -519,7 +520,12 @@ export function registerCollaborationRoutes(
         .map((row) => {
           const probe = row.providers[0] ?? ''
           const resolved = effectiveLevelOf(probe, row.model, explicitLevelFor(probe, row.model, explicitByKey))
-          const weight = weightMap.get(row.model.trim().toLowerCase()) ?? DEFAULT_MODEL_WEIGHT
+          const modelId = row.model.trim().toLowerCase()
+          const weights: Record<string, number> = {}
+          for (const provider of row.providers) {
+            weights[provider] = weightMap.get(`${provider}\0${modelId}`) ?? weightMap.get(`\0${modelId}`) ?? DEFAULT_MODEL_WEIGHT
+          }
+          const weight = weights[probe] ?? weightMap.get(`\0${modelId}`) ?? DEFAULT_MODEL_WEIGHT
           return {
             provider: probe,
             providers: [...row.providers],
@@ -529,6 +535,7 @@ export function registerCollaborationRoutes(
             level: resolved.level,
             source: resolved.source,
             weight,
+            weights,
             routable: row.routable,
           }
         })
@@ -593,11 +600,12 @@ export function registerCollaborationRoutes(
     }
     const body = await parseJsonObject(request)
     const model = typeof body['model'] === 'string' ? body['model'] : ''
+    const provider = typeof body['provider'] === 'string' ? body['provider'] : ''
     const weight = body['weight'] === null ? null : body['weight']
     if (weight !== null && weight !== undefined && typeof weight !== 'number') {
       throw new CollaborationError('INVALID_INPUT', 'weight 须为数字或 null')
     }
-    const saved = await store.set({ model, weight: (weight ?? null) as number | null })
+    const saved = await store.set({ provider, model, weight: (weight ?? null) as number | null })
     return { status: 200, body: JSON.stringify({ entry: saved }) }
   })
 
