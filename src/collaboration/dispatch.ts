@@ -45,7 +45,8 @@ import {
 } from './model-catalog.ts'
 import { effectiveLevelOf, explicitLevelFor, MODEL_WIDE_PROVIDER, modelKey, presetPairs, type ModelLevel, type ModelLevelsRead } from './model-levels.ts'
 import type { QuotaService } from './quota.ts'
-import { shuffleCandidates } from './role-models.ts'
+import type { ProviderConcurrencyGate } from './provider-concurrency.ts'
+import { shuffleCandidates, weightedOrder } from './role-models.ts'
 import { isTripped, type BreakerTable } from './circuit-breaker.ts'
 
 /** 宿主 subagents 服务的最小面（真实服务由 dsh-subagent 提供，base 全局挂载）。 */
@@ -73,7 +74,7 @@ export interface SubagentsFace {
       maxDepth?: number
       agentOptions?: { provider: string; model: string; reasoningEffort?: ChildReasoningEffort }
     }
-  }): Promise<{ childId: string }>
+  }): Promise<{ childId: string; result?: Promise<unknown> }>
 }
 
 /** 派发工具依赖：记录/角色存储 + 子代理服务（缺席时工具明确报错）。 */
@@ -113,6 +114,10 @@ export interface DispatchDeps {
    * 缺席时按「无显式标签、无预填」处理（全部回默认 medium），派发仍按目录里能路由的中档走。
    */
   modelLevels?: { read(): Promise<ModelLevelsRead> }
+  /** 模型权重（可选）：同等可用的候选里按权重抽起点；缺席一律按默认 5（等同均匀随机）。 */
+  modelWeights?: { read(): Promise<{ entries: ReadonlyArray<{ model: string; weight: number }> }> }
+  /** 每家 provider 的并发门（可选）：某家跑满就跳过它换别家；缺席不做并发限制。 */
+  concurrency?: ProviderConcurrencyGate
   /**
    * 额度快照服务（可选，根服务共享单实例）：派发时把「额度不足」的候选剔掉（不作为起点、
    * 不进回退链）。缺席 → 不做额度过滤（行为与没有本功能时完全一致）。判定只有一份：
@@ -432,6 +437,24 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       const catalog = await readDispatchCatalog(deps.modelCatalog, signal)
       // 级别成员：目录中生效级别为 L 的对 ∪ 显式标签为 L 的对 ∪ 预填为 L 的对（预填对只在 provider
       // 出现在宿主 provider 名单里时才算——没装的提供方不算数）。角色围栏不再参与派发。
+      // 权重（可选）：同等可用的候选里按权重抽起点；读失败按空表（默认 5）继续。
+      const weightMap = new Map<string, number>()
+      try {
+        const saved = await deps.modelWeights?.read()
+        for (const entry of saved?.entries ?? []) weightMap.set(entry.model.trim().toLowerCase(), entry.weight)
+      } catch { /* 权重读失败不影响派发。 */ }
+      // 并发门（可选）：某家跑满就跳过它换别家。
+      const gate = deps.concurrency
+      /** 按权重排序（权重 0 = 永不选）；没有权重表时行为与均匀随机一致。 */
+      const order = (models: readonly RoleModelCandidate[]): RoleModelCandidate[] =>
+        weightMap.size === 0 ? shuffleCandidates(models, deps.random) : weightedOrder(models, weightMap, deps.random)
+      /** 去掉跑满的 provider；全满时返回空并记下满的家。 */
+      const withRoom = (models: readonly RoleModelCandidate[]): { usable: RoleModelCandidate[]; full: string[] } => {
+        if (gate === undefined) return { usable: [...models], full: [] }
+        const usable = models.filter((candidate) => gate.hasRoom(candidate.provider))
+        const full = [...new Set(models.filter((candidate) => !gate.hasRoom(candidate.provider)).map((candidate) => candidate.provider))]
+        return { usable, full }
+      }
       const explicitLevels = new Map<string, ModelLevel>()
       try {
         const labels = await deps.modelLevels?.read()
@@ -454,6 +477,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       const chain: DispatchLevel[] = level === 'medium' ? ['medium'] : [level, 'medium']
       // 逐级走：目录归因 → 熔断 → 额度；记录每一级的过滤视图，退让时被放弃级的归因进 level.fallback。
       const views: LevelView[] = []
+      const fullProviders: string[] = []
       let chosen: { view: LevelView; sequence: RoleModelCandidate[] } | undefined
       let ignoreQuota = false
       for (let i = 0; i < chain.length; i++) {
@@ -467,21 +491,38 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
             const original = views[0]!
             if (original.routable.length > 0) {
               ignoreQuota = true
-              chosen = { view: original, sequence: shuffleCandidates(original.routable, deps.random) }
+              const relaxedOriginal = withRoom(original.routable)
+              if (relaxedOriginal.usable.length === 0) {
+                throw new CollaborationError('INVALID_INPUT',
+                  `派发已拒绝：可用的模型所在提供方都已跑满并发上限（${[...new Set(relaxedOriginal.full)].join('、')}）。请等已有子会话结束后重试，或在模型能力级别面板里调高该家的并发数。`)
+              }
+              chosen = { view: original, sequence: order(relaxedOriginal.usable) }
               break
             }
             throw new CollaborationError('INVALID_INPUT', rejectMessage(level, views, catalog))          }
           continue
         }
         if (view.quotaSufficient.length > 0) {
-          chosen = { view, sequence: shuffleCandidates(view.quotaSufficient, deps.random) }
-          break
+          const room = withRoom(view.quotaSufficient)
+          if (room.usable.length > 0) {
+            chosen = { view, sequence: order(room.usable) }
+            break
+          }
+          // 额度够但每家都跑满：链上还有下一级就退让，末级则拒绝并点名满的家。
+          if (i < chain.length - 1) { fullProviders.push(...room.full); continue }
+          throw new CollaborationError('INVALID_INPUT',
+            `派发已拒绝：可用的模型所在提供方都已跑满并发上限（${[...new Set(room.full)].join('、')}）。请等已有子会话结束后重试，或在模型能力级别面板里调高该家的并发数。`)
         }
         // 这一级可路由候选全被额度跳过：链上还有下一级（「中」）→ 退让（记 fallback 后继续）。
         if (i < chain.length - 1) continue
         // 末级（「中」）也全被额度跳过 → 忽略额度预判、照常派（不堵死任务）。
         ignoreQuota = true
-        chosen = { view, sequence: shuffleCandidates(view.routable, deps.random) }
+        const relaxed = withRoom(view.routable)
+        if (relaxed.usable.length === 0) {
+          throw new CollaborationError('INVALID_INPUT',
+            `派发已拒绝：可用的模型所在提供方都已跑满并发上限（${[...new Set(relaxed.full)].join('、')}）。请等已有子会话结束后重试，或在模型能力级别面板里调高该家的并发数。`)
+        }
+        chosen = { view, sequence: order(relaxed.usable) }
         break
       }
       const picked = chosen!
@@ -539,7 +580,12 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           ...(effort === undefined ? {} : { reasoningEffort: effort }),
         }
       }
-      const { childId } = await deps.subagents.startActivation({
+      // 并发名额：在这家 provider 上占一个；子会话结束（activation.result 落定）即释放。
+      // 拿不到 result 的老宿主按「启动即释放」——宁可少限流，也不让名额漏不回来。
+      const release = first === undefined ? undefined : gate?.acquire(first.provider)
+      let startedActivation: { childId: string; result?: Promise<unknown> }
+      try {
+        startedActivation = await deps.subagents.startActivation({
         // 只有 spawn 一种新建方式（fork 已删除）：provider 固定传 spawn。
         provider: 'spawn',
         label: `${role.name}·${taskId}`,
@@ -551,9 +597,22 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         ...(request.agentOptions === undefined ? {} : { agentOptions: request.agentOptions }),
         signal,
         delivery: 'parent',
-        // 嵌套字段：旧宿主（rc.4 及更早）仍读 request。
-        request,
-      })
+          // 嵌套字段：旧宿主（rc.4 及更早）仍读 request。
+          request,
+        })
+      } catch (error) {
+        release?.()
+        throw error
+      }
+      const childId = startedActivation.childId
+      if (release !== undefined) {
+        const pending = startedActivation.result
+        if (pending !== undefined && typeof pending.then === 'function') {
+          void pending.then(() => release(), () => release())
+        } else {
+          release()
+        }
+      }
       if (first !== undefined && deps.childModelRuns !== undefined) {
         const parentSessionId = agentId(parent)
         deps.childModelRuns.set(childId, {

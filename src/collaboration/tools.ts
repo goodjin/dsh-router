@@ -229,6 +229,10 @@ export function buildCollaborationTools(deps: {
   modelCatalog?: () => { modelCatalog(): Promise<unknown> } | undefined
   /** 模型能力级别标签存储（可选）：显式标签 + 预填；缺席按「无显式标签、无预填」处理。 */
   modelLevels?: { read(): Promise<import('./model-levels.ts').ModelLevelsRead> }
+  /** 模型权重（可选）：同等可用候选中按权重抽起点。 */
+  modelWeights?: { read(): Promise<{ entries: ReadonlyArray<{ model: string; weight: number }> }> }
+  /** 每家并发门（可选）：跑满的家跳过。 */
+  concurrency?: import('./provider-concurrency.ts').ProviderConcurrencyGate
   /** 额度快照服务（共享单实例，可选）：派发时把「额度不足」的候选剔掉；缺席就不做额度过滤。 */
   modelQuotas?: QuotaService
 }): ToolDefinition[] {
@@ -255,6 +259,8 @@ export function buildCollaborationTools(deps: {
       llm: deps.llm,
       modelCatalog: deps.modelCatalog,
       modelLevels: deps.modelLevels,
+      modelWeights: deps.modelWeights,
+      concurrency: deps.concurrency,
       modelQuotas: deps.modelQuotas,
     })),
     {

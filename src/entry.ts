@@ -36,6 +36,8 @@ import {
 import type { BreakerTable } from './collaboration/circuit-breaker.ts'
 import type { ModelCatalogFace, ModelCatalogLookup } from './collaboration/reasoning-effort.ts'
 import { buildCatalogFromLlm, type ModelCatalogReaderFace, type ModelListedLlm } from './collaboration/model-catalog.ts'
+import { createModelWeightsStore } from './collaboration/model-weights.ts'
+import { createProviderConcurrencyStore, createProviderConcurrencyGate, DEFAULT_PROVIDER_CONCURRENCY } from './collaboration/provider-concurrency.ts'
 import { createModelLevelsStore } from './collaboration/model-levels.ts'
 import { createQuotaService, startQuotaRefresher, type QuotaService } from './collaboration/quota.ts'
 
@@ -128,6 +130,10 @@ export interface RouterCollaborationFace {
   modelCatalog?: () => ModelCatalogReaderFace | undefined
   /** 模型能力级别标签存储（共享单实例）：显式标签 + 预填；派发按级别选候选。 */
   modelLevels: { read(): Promise<import('./collaboration/model-levels.ts').ModelLevelsRead> }
+  /** 模型权重存储（路由与派发共用）。 */
+  modelWeights: ReturnType<typeof createModelWeightsStore>
+  /** 每家并发上限：存储（面板读写）+ 内存门（派发实时判定）。 */
+  providerConcurrency: { store: ReturnType<typeof createProviderConcurrencyStore>; gate: ReturnType<typeof createProviderConcurrencyGate> }
   /**
    * 宿主模型目录（可选，机会式注入 llm）：判定候选支持哪几档推理强度。
    * 取用器形式——调用时取值，llm 晚注入也能取到；缺席/读不到就不传强度
@@ -216,6 +222,15 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
         console.warn('[dsh-router] model-levels 迁移失败（不挡装载）:', error instanceof Error ? error.message : String(error))
       })
       return store
+    })(),
+    // 权重与并发上限：同样落在 dataDir 下，运行期读写（改完不需要重开桌面）。
+    modelWeights: createModelWeightsStore(runtime.dataDir),
+    providerConcurrency: (() => {
+      const store = createProviderConcurrencyStore(runtime.dataDir)
+      const gate = createProviderConcurrencyGate({ default: DEFAULT_PROVIDER_CONCURRENCY })
+      // 装载时把盘上的上限读进内存门；读失败按默认值（不挡装载）。
+      void store.read(gate).catch(() => undefined)
+      return { store, gate }
     })(),
   }
   // 服务必须发布到根作用域：预设内部插件（tools/context 行）经 isolate 符号解析服务，

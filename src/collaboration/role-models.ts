@@ -234,3 +234,39 @@ export function shuffleCandidates(
   }
   return deduped
 }
+
+/**
+ * 按权重排出的候选顺序（权重 0 的候选被剔除）。
+ *
+ * 用途：取代原来的均匀洗牌——第一个元素就是本次派发用的模型，其余按加权次序留作回退链。
+ * 概率口径：第一个元素被选中的概率 = 它的权重 / 全部候选权重之和。
+ * random 注入便于测试（取 [0,1)）。
+ */
+export function weightedOrder(
+  models: readonly RoleModelCandidate[] | undefined,
+  weights: ReadonlyMap<string, number>,
+  random: () => number = Math.random,
+): RoleModelCandidate[] {
+  const pool: Array<{ candidate: RoleModelCandidate; weight: number }> = []
+  const seen = new Set<string>()
+  for (const candidate of models ?? []) {
+    const key = `${candidate.provider}\0${candidate.model}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    const weight = weights.get(candidate.model.trim().toLowerCase()) ?? weights.get(candidate.model) ?? 5
+    if (weight <= 0) continue
+    pool.push({ candidate: { provider: candidate.provider, model: candidate.model }, weight })
+  }
+  const ordered: RoleModelCandidate[] = []
+  while (pool.length > 0) {
+    const total = pool.reduce((sum, item) => sum + item.weight, 0)
+    let ticket = random() * total
+    let index = pool.length - 1
+    for (let i = 0; i < pool.length; i++) {
+      ticket -= pool[i]!.weight
+      if (ticket < 0) { index = i; break }
+    }
+    ordered.push(pool.splice(index, 1)[0]!.candidate)
+  }
+  return ordered
+}

@@ -26,6 +26,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 
 import { CollaborationError, type RecordQuery, type RecordStore, type RoleProblem, type RoleStore } from './types.ts'
 import type { RouterPromptService } from './router-prompt.ts'
+import { createModelWeightsStore, DEFAULT_MODEL_WEIGHT } from './model-weights.ts'
+import { createProviderConcurrencyStore, createProviderConcurrencyGate } from './provider-concurrency.ts'
 import { createModelLevelsStore, effectiveLevelOf, presetPairs, type ModelLevel, type ModelLevelEntry, type ModelLevelsRead, MODEL_WIDE_PROVIDER, explicitLevelFor } from './model-levels.ts'
 
 /**
@@ -147,6 +149,10 @@ export interface CollaborationRouteDeps {
   llm?: () => CollaborationLlm | undefined
   /** 模型能力级别存储（GET/PUT model-levels 用；缺省 = 面板不可用时面板给空）。 */
   modelLevels?: ReturnType<typeof createModelLevelsStore>
+  /** 模型权重存储（GET model-levels 带出权重 + PUT model-weights）。缺省 = 全部默认权重。 */
+  modelWeights?: ReturnType<typeof createModelWeightsStore>
+  /** 每家并发上限存储 + 实时占用（GET/PUT provider-concurrency）。缺省 = 不做并发限制。 */
+  concurrency?: { store: ReturnType<typeof createProviderConcurrencyStore>; gate: ReturnType<typeof createProviderConcurrencyGate> }
   /** 坏角色文件清单（GET role-problems 用）。缺省 = 空清单。 */
   roleProblems?: () => Promise<RoleProblem[]>
 }
@@ -403,6 +409,21 @@ export function registerCollaborationRoutes(
    *   problem：标签文件损坏（corrupt/io），按空表 + 提示；损坏时预填仍给（面板可改）。
    * 预填对只在其 provider 出现在宿主名单（groups ∪ listProviders）里才算（没装的不显示）。
    */
+  /** 读请求体并解析成 JSON 对象（坏 JSON / 非对象都按 INVALID_INPUT 拒）。 */
+  async function parseJsonObject(request: IncomingMessage): Promise<Record<string, unknown>> {
+    const raw = await readBody(request)
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw)
+    } catch (error) {
+      throw new CollaborationError('INVALID_INPUT', `请求体不是合法 JSON：${error instanceof Error ? error.message : String(error)}`)
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new CollaborationError('INVALID_INPUT', '请求体须为 JSON 对象')
+    }
+    return parsed as Record<string, unknown>
+  }
+
   /** 能力级别的读写逻辑：Router 自己的路由与插件侧的统一路径共用同一份实现。 */
   const modelLevelsLogic = async (request: IncomingMessage) => {
     if (request.method === 'GET') {
@@ -451,6 +472,12 @@ export function registerCollaborationRoutes(
       // ── 按「模型」唯一合并（2026-12-09 用户口径：能力级别是模型的属性，与 provider 无关）──
       // 一条记录 = 一个模型；`providers` 只作展示（哪些家提供它），不再参与档位判断。
       // 因此同一模型在任何一家 provider 下都只能看到同一档，界面里也不会出现「同一个模型好几行」。
+      // 权重：与级别一起给面板（一条记录一个模型），缺省 5。
+      const weightMap = new Map<string, number>()
+      try {
+        const savedWeights = await deps.modelWeights?.read()
+        for (const entry of savedWeights?.entries ?? []) weightMap.set(entry.model.trim().toLowerCase(), entry.weight)
+      } catch { /* 权重读失败按默认值继续。 */ }
       const explicitByKey = new Map<string, ModelLevel>()
       for (const e of read.entries) explicitByKey.set(`${e.provider}\0${e.model.trim().toLowerCase()}`, e.level)
       const modelKeyOf = (model: string): string => model.trim().toLowerCase()
@@ -492,6 +519,7 @@ export function registerCollaborationRoutes(
         .map((row) => {
           const probe = row.providers[0] ?? ''
           const resolved = effectiveLevelOf(probe, row.model, explicitLevelFor(probe, row.model, explicitByKey))
+          const weight = weightMap.get(row.model.trim().toLowerCase()) ?? DEFAULT_MODEL_WEIGHT
           return {
             provider: probe,
             providers: [...row.providers],
@@ -500,6 +528,7 @@ export function registerCollaborationRoutes(
             modelName: row.modelName,
             level: resolved.level,
             source: resolved.source,
+            weight,
             routable: row.routable,
           }
         })
@@ -552,9 +581,52 @@ export function registerCollaborationRoutes(
   // 同一个宿主的 webServer 上直接提供别名，免得每个插件各写一份代理路由。
   handle('/model-levels/levels', ['GET', 'PUT'], modelLevelsLogic)
 
-  /** 坏角色文件清单（只读；不改 GET /roles 的既有响应形状）。 */
+  /** 模型权重：GET 列已保存的权重；PUT { model, weight }（weight 为 0–10 或 null = 回到默认 5）。 */
+  handle(COLLABORATION_MODEL_WEIGHTS_PATH, ['GET', 'PUT'], async (request) => {
+    const store = deps.modelWeights
+    if (store === undefined) {
+      throw new CollaborationError('INVALID_INPUT', '模型权重存储不可用')
+    }
+    if (request.method === 'GET') {
+      const read = await store.read()
+      return { status: 200, body: JSON.stringify({ path: read.path, default: DEFAULT_MODEL_WEIGHT, entries: read.entries, ...(read.problem === undefined ? {} : { problem: read.problem }) }) }
+    }
+    const body = await parseJsonObject(request)
+    const model = typeof body['model'] === 'string' ? body['model'] : ''
+    const weight = body['weight'] === null ? null : body['weight']
+    if (weight !== null && weight !== undefined && typeof weight !== 'number') {
+      throw new CollaborationError('INVALID_INPUT', 'weight 须为数字或 null')
+    }
+    const saved = await store.set({ model, weight: (weight ?? null) as number | null })
+    return { status: 200, body: JSON.stringify({ entry: saved }) }
+  })
+
+  /** 每家并发上限：GET 返回默认值、各家覆盖与当前占用；PUT { default } 或 { provider, limit }（limit null = 回到默认）。 */
+  handle(COLLABORATION_PROVIDER_CONCURRENCY_PATH, ['GET', 'PUT'], async (request) => {
+    const concurrency = deps.concurrency
+    if (concurrency === undefined) {
+      throw new CollaborationError('INVALID_INPUT', '并发配置不可用')
+    }
+    if (request.method === 'GET') {
+      const read = await concurrency.store.read(concurrency.gate)
+      return { status: 200, body: JSON.stringify(read) }
+    }
+    const body = await parseJsonObject(request)
+    const def = typeof body['default'] === 'number' ? body['default'] : undefined
+    const provider = typeof body['provider'] === 'string' ? body['provider'] : undefined
+    const limit = body['limit'] === null ? null : (typeof body['limit'] === 'number' ? body['limit'] : undefined)
+    const saved = await concurrency.store.set({ ...(def === undefined ? {} : { default: def }), ...(provider === undefined ? {} : { provider, limit: limit ?? null }) }, concurrency.gate)
+    return { status: 200, body: JSON.stringify({ default: saved.default, limits: saved.limits }) }
+  })
+
+  // 主路径：Router 工作台自己用。
   handle(COLLABORATION_ROLE_PROBLEMS_PATH, ['GET'], async () => {
     const problems = deps.roleProblems === undefined ? [] : await deps.roleProblems()
     return { status: 200, body: JSON.stringify({ problems }) }
   })
 }
+
+/** 权重路由路径（面板读写单个模型的权重）。 */
+export const COLLABORATION_MODEL_WEIGHTS_PATH = '/router/collaboration/model-weights'
+/** 并发路由路径（面板读写每家的并发上限）。 */
+export const COLLABORATION_PROVIDER_CONCURRENCY_PATH = '/router/collaboration/provider-concurrency'
