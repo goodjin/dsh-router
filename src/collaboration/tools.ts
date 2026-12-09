@@ -10,6 +10,10 @@
  * 存储薄壳不读 exec；router_dispatch 读 exec.agent（宿主传入的调用方）。
  */
 
+import { appendFileSync, mkdirSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+
 import { CollaborationError, type RecordDraft, type RecordPatch, type RecordQuery, type RecordStore, type RoleStore } from './types.ts'
 import { buildDispatchTool, type RoleDutyBinder, type SubagentsFace } from './dispatch.ts'
 import type { ChildModelRun } from './model-switch.ts'
@@ -158,6 +162,34 @@ function jsonRender(_args: unknown, value: unknown): ToolContentBlock[] {
   return [{ type: 'text', text: JSON.stringify(value) }]
 }
 
+/**
+ * 给 router_dispatch 包一层「异常留痕」：任何上抛的错误都先把 stack 追加到
+ * `$DSH_HOME/router/dispatch-error.log`，再把原错误原样抛回去。
+ *
+ * 为什么需要它：宿主侧抛出的 TypeError 只有一行 message 回到工具调用方，没有调用栈，
+ * 光靠 message 无法判断是路由、目录、还是子会话创建那一步。留痕不改变行为，只补证据。
+ * 写日志本身失败一律吞掉——诊断不能影响派发。
+ */
+function withDispatchErrorLog(tool: ToolDefinition): ToolDefinition {
+  return {
+    ...tool,
+    async execute(args: unknown, exec: unknown): Promise<unknown> {
+      try {
+        return await tool.execute(args, exec)
+      } catch (error) {
+        try {
+          const home = process.env['DSH_HOME'] !== undefined && process.env['DSH_HOME'] !== ''
+            ? process.env['DSH_HOME'] : join(homedir(), '.dsh')
+          mkdirSync(join(home, 'router'), { recursive: true })
+          const stack = error instanceof Error ? (error.stack ?? `${error.name}: ${error.message}`) : String(error)
+          appendFileSync(join(home, 'router', 'dispatch-error.log'), `${new Date().toISOString()}\n${stack}\n\n`, 'utf8')
+        } catch { /* 诊断失败不影响原错误 */ }
+        throw error
+      }
+    },
+  }
+}
+
 /** 固定八个工具名（注册与上下文共用的基准顺序）。 */
 export const COLLABORATION_TOOL_NAMES = [
   'router_dispatch',
@@ -211,7 +243,7 @@ export function buildCollaborationTools(deps: {
     }
   }
   return [
-    buildDispatchTool({
+    withDispatchErrorLog(buildDispatchTool({
       records,
       roles,
       subagents: deps.subagents,
@@ -224,7 +256,7 @@ export function buildCollaborationTools(deps: {
       modelCatalog: deps.modelCatalog,
       modelLevels: deps.modelLevels,
       modelQuotas: deps.modelQuotas,
-    }),
+    })),
     {
       name: 'router_record_create',
       description:

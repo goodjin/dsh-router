@@ -1,6 +1,8 @@
 import Schema from "@deepseek-ai/schemastery";
-import "node:fs/promises";
+import { appendFileSync, mkdirSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
+import "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { CompactionId, toolPairingBalancedBefore } from "@deepseek-ai/dsh-compaction";
 import { compactCheckpointSource, isCompactCheckpointSource } from "@deepseek-ai/dsh-compaction/checkpoint";
@@ -1855,6 +1857,32 @@ function jsonRender(_args, value) {
 		text: JSON.stringify(value)
 	}];
 }
+/**
+* 给 router_dispatch 包一层「异常留痕」：任何上抛的错误都先把 stack 追加到
+* `$DSH_HOME/router/dispatch-error.log`，再把原错误原样抛回去。
+*
+* 为什么需要它：宿主侧抛出的 TypeError 只有一行 message 回到工具调用方，没有调用栈，
+* 光靠 message 无法判断是路由、目录、还是子会话创建那一步。留痕不改变行为，只补证据。
+* 写日志本身失败一律吞掉——诊断不能影响派发。
+*/
+function withDispatchErrorLog(tool) {
+	return {
+		...tool,
+		async execute(args, exec) {
+			try {
+				return await tool.execute(args, exec);
+			} catch (error) {
+				try {
+					const home = process.env["DSH_HOME"] !== void 0 && process.env["DSH_HOME"] !== "" ? process.env["DSH_HOME"] : join(homedir(), ".dsh");
+					mkdirSync(join(home, "router"), { recursive: true });
+					const stack = error instanceof Error ? error.stack ?? `${error.name}: ${error.message}` : String(error);
+					appendFileSync(join(home, "router", "dispatch-error.log"), `${(/* @__PURE__ */ new Date()).toISOString()}\n${stack}\n\n`, "utf8");
+				} catch {}
+				throw error;
+			}
+		}
+	};
+}
 function buildCollaborationTools(deps) {
 	const { records, roles } = deps;
 	const afterWrite = async (rootSessionId) => {
@@ -1866,7 +1894,7 @@ function buildCollaborationTools(deps) {
 		}
 	};
 	return [
-		buildDispatchTool({
+		withDispatchErrorLog(buildDispatchTool({
 			records,
 			roles,
 			subagents: deps.subagents,
@@ -1879,7 +1907,7 @@ function buildCollaborationTools(deps) {
 			modelCatalog: deps.modelCatalog,
 			modelLevels: deps.modelLevels,
 			modelQuotas: deps.modelQuotas
-		}),
+		})),
 		{
 			name: "router_record_create",
 			description: "新建一条工作记录（任务说明 task / 分工 assignment / 工作报告 report / 汇总 summary）。rootSessionId 是整棵任务树的根会话，必须显式传入，不要拿当前会话 ID 充当根会话。空 body 合法，空 title 不合法。",
