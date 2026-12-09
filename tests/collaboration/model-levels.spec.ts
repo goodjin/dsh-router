@@ -40,8 +40,8 @@ describe('预填表', () => {
     const high = PRESET_MODEL_LEVELS.high.length
     const low = PRESET_MODEL_LEVELS.low.length
     expect(high).toBe(28)
-    expect(low).toBe(18)
-    expect(high + low).toBe(46)
+    expect(low).toBe(15)
+    expect(high + low).toBe(43)
     const all = [...PRESET_MODEL_LEVELS.high, ...PRESET_MODEL_LEVELS.low]
     for (const [provider, model] of all) {
       expect([provider, model]).not.toEqual(['acp:acp-qwen-office', 'step-5'])
@@ -53,9 +53,11 @@ describe('预填表', () => {
     expect(presetLevel('acp:acp-zcode', 'glm-5.3')).toBe('high')
     expect(presetLevel('acp:acp-zcode', '  GLM-5.3 ')).toBe('high')
     expect(presetLevel('acp:acp-zcode', 'GLM-5.3-Flash')).toBeUndefined()
-    expect(presetLevel('acp:opencode-global', 'STEP-5')).toBe('low')
-    expect(presetLevel('iquest', 'IQuest-Q1')).toBe('low')
-    expect(presetLevel('iquest', 'iquest-q1')).toBe('low') // model 大小写不敏感：与 IQuest-Q1 同一条
+    // 用户口径（2026-12-09）：step-5 与 iquest 都是「中」——即不列预填、按默认档；
+    // 大小写不敏感仍生效（把它们写成大写/小写都该落到同一个「无预填」结论）。
+    expect(presetLevel('acp:opencode-global', 'STEP-5')).toBeUndefined()
+    expect(presetLevel('iquest', 'IQuest-Q1')).toBeUndefined()
+    expect(presetLevel('iquest', 'iquest-q1')).toBeUndefined()
     expect(presetLevel('acp:acp-qoder-global', 'kmodel_latest')).toBe('high') // 2026-12-08 补：上游别名
     expect(presetLevel('acp:acp-qodercn', 'kmodel_latest')).toBe('high')
     expect(presetLevel('acp:acp-workbuddy', 'hy4std')).toBe('low')
@@ -64,13 +66,13 @@ describe('预填表', () => {
 
   it('presetPairs 按级别给对，且只在指定 provider 名单内的才算', () => {
     expect(presetPairs('high')).toEqual(PRESET_MODEL_LEVELS.high)
-    const filtered = presetPairs('low', ['iquest', 'acp:acp-qodercn'])
+    const filtered = presetPairs('low', ['acp:acp-qwen-office', 'acp:acp-qodercn'])
     expect(filtered).toEqual([
-      ['iquest', 'IQuest-Q1'],
-      ['acp:acp-qodercn', 'jmodel'],
+      ['acp:acp-qwen-office', 'qwen4-max'],
       ['acp:acp-qodercn', 'qmodel_latest'],
     ])
-    expect(presetPairs('low', ['iquest'])).toEqual([['iquest', 'IQuest-Q1']])
+    // iquest 按用户口径归「中」，不再进低档预填；只为未列的 provider 名单过滤时结果应为空。
+    expect(presetPairs('low', ['iquest'])).toEqual([])
   })
 })
 

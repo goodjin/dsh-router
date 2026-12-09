@@ -100,22 +100,19 @@ const PRESET_MODEL_LEVELS = {
 		["acp:acp-openrouter", "openai/gpt-6.2-astra"]
 	],
 	low: [
-		["acp:opencode-global", "step-5"],
 		["acp:opencode-global", "gemini-4-argon"],
 		["acp:opencode-global", "hy4"],
-		["iquest", "IQuest-Q1"],
 		["acp:acp-qwen-office", "qwen4-max"],
 		["acp:acp-trae-cn", "mimo-v2.6-pro"],
-		["acp:acp-trae-cn", "step-5-preview"],
 		["acp:acp-trae-cn", "qwen4-max"],
 		["acp:acp-workbuddy", "mimo-v2.6-pro"],
+		["acp:acp-workbuddy", "mimo-flash"],
+		["acp:opencode-global", "mimo-flash"],
 		["acp:acp-workbuddy", "hy4std"],
-		["acp:acp-qodercn", "jmodel"],
 		["acp:acp-qodercn", "qmodel_latest"],
-		["acp:acp-opencode-global", "step-5-preview"],
-		["acp:acp-opencode-global", "qwen4-max"],
+		["acp:opencode-global", "qwen4-max"],
 		["acp:acp-openrouter", "qwen/qwen4-max"],
-		["acp:acp-opencode-global", "mimo-v2.6-pro"],
+		["acp:opencode-global", "mimo-v2.6-pro"],
 		["acp:acp-openrouter", "xiaomi/mimo-v2.6-pro"],
 		["acp:acp-openrouter", "tencent/hy4"]
 	]
