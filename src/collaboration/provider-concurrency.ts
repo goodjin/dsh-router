@@ -9,14 +9,15 @@
  * 宁可少限流，也不让名额永远漏不回来。
  *
  * 上限配置：<dataDir>/collaboration/provider-concurrency.json，{ version: 1, default: 5, limits: { provider: n } }。
+ * 范围 0–20（用户 2026-12-09 定），0 = 该家永不接收新派发（hasRoom 恒 false）。
  */
 import { join } from 'node:path'
 
 import { CollaborationError } from './types.ts'
 
 export const DEFAULT_PROVIDER_CONCURRENCY = 5
-export const MIN_PROVIDER_CONCURRENCY = 1
-export const MAX_PROVIDER_CONCURRENCY = 64
+export const MIN_PROVIDER_CONCURRENCY = 0
+export const MAX_PROVIDER_CONCURRENCY = 20
 
 const FILE_VERSION = 1
 const FILE_RELATIVE = join('collaboration', 'provider-concurrency.json')
@@ -29,7 +30,7 @@ export interface ProviderConcurrencyConfig {
 const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
-/** 并发数是否合法：1–64 的整数。 */
+/** 并发数是否合法：0–20 的整数（0 = 该家一个名额都不给）。 */
 export function isProviderConcurrency(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= MIN_PROVIDER_CONCURRENCY && value <= MAX_PROVIDER_CONCURRENCY
 }

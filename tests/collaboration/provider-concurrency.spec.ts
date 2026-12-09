@@ -46,15 +46,27 @@ describe('provider 并发门', () => {
     }
   })
 
-  it('越界值被拒（0 / 65 / 小数）', async () => {
+  it('越界值被拒（21 / 64 / 小数）；0 与 20 是合法边界', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'router-concurrency-'))
     try {
       const store = createProviderConcurrencyStore(dir)
-      await expect(store.set({ default: 0 })).rejects.toThrow()
-      await expect(store.set({ provider: 'p', limit: 65 })).rejects.toThrow()
+      await expect(store.set({ provider: 'p', limit: 21 })).rejects.toThrow()
+      await expect(store.set({ provider: 'p', limit: 64 })).rejects.toThrow()
       await expect(store.set({ provider: 'p', limit: 2.5 })).rejects.toThrow()
+      await expect(store.set({ default: -1 })).rejects.toThrow()
+      // 0 合法：该家一个名额都不给。
+      await expect(store.set({ default: 0 })).resolves.toBeDefined()
+      // 20 是合法上界。
+      await expect(store.set({ provider: 'p', limit: 20 })).resolves.toBeDefined()
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
+  })
+
+  it('limit = 0 时 hasRoom 恒 false（该家永不接收新派发）', () => {
+    const gate = createProviderConcurrencyGate({ default: 5, limits: { p0: 0 } })
+    expect(gate.hasRoom('p0')).toBe(false)
+    expect(gate.limitOf('p0')).toBe(0)
+    expect(gate.hasRoom('other')).toBe(true)
   })
 })

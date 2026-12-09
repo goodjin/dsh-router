@@ -36,8 +36,8 @@ const ORDER = 200
 const DEFAULT_WEIGHT = 5
 const WEIGHT_MIN = 0
 const WEIGHT_MAX = 10
-const CONCURRENCY_MIN = 1
-const CONCURRENCY_MAX = 64
+const CONCURRENCY_MIN = 0
+const CONCURRENCY_MAX = 20
 
 /** 收起状态（收起的 provider id 清单）记在浏览器本地；键名带 router 前缀。 */
 const COLLAPSED_STORAGE_KEY = 'router:model-levels:collapsed'
@@ -626,7 +626,7 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
 
       {concurrency !== undefined ? (
         <div data-router-model-levels-default-row style={{ ...ROW_STYLE, marginTop: 8 }}>
-          <span style={ROW_LABEL_STYLE}>默认并发上限 1–64（未单独设置的家）</span>
+          <span style={ROW_LABEL_STYLE}>默认并发上限 0–20（未单独设置的家）</span>
           <input
             type="number"
             data-router-provider-concurrency-default
@@ -731,7 +731,7 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
                       key={`cc-${provider}-${limit}`}
                       disabled={concurrencyState.state === 'saving'}
                       style={{ ...SELECT_STYLE, width: 64, flex: 'none' }}
-                      title="该家并发上限 1–64（失焦 / Enter 提交）"
+                      title="该家并发上限 0–20；0 = 不再派发到这家（失焦 / Enter 提交）"
                       onBlur={(event) => {
                         const raw = event.currentTarget.value.trim()
                         if (raw === '') { event.currentTarget.value = String(limit); return }
