@@ -1277,7 +1277,8 @@ function buildLevelInfo(requested, used, picked, views, fallbackView, ignoreQuot
 function rejectMessage(requested, views, catalog) {
 	const lines = [];
 	if (catalog.problem !== void 0) {
-		lines.push("派发已拒绝：模型目录为空或当前全部不可路由，已无法创建子会话（这通常是宿主模型目录服务未就绪，而非级别选错）。");
+		const why = catalog.problem === "absent" ? "宿主 sessionController 未注入，router 取不到模型目录服务" : catalog.problem === "timeout" ? `读取超时（>${CATALOG_READ_TIMEOUT_MS}ms，已等 ${catalog.ms}ms）` : catalog.problem === "threw" ? "读取抛错（宿主 modelCatalog() 拒绝）" : "返回形状不符（缺 groups / routableProviders）";
+		lines.push(`派发已拒绝：模型目录为空或当前全部不可路由，已无法创建子会话（这通常是宿主模型目录服务未就绪，而非级别选错；原因：${why}，耗时 ${catalog.ms}ms）。`);
 		lines.push("请稍后重试，或在模型设置里确认模型行已接入可路由目录后重试。");
 		return lines.join(" ");
 	}
