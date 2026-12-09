@@ -123,25 +123,30 @@ interface Started {
   delivery: string
 }
 
-function fakeSubagents(childId = 'child-1'): { face: SubagentsFace; started: () => Started | undefined; failWith?: (e: Error) => void; setFail(e: Error | undefined): void } {
+function fakeSubagents(childId = 'child-1'): { face: SubagentsFace; started: () => Started | undefined; lastSpec: () => unknown; failWith?: (e: Error) => void; setFail(e: Error | undefined): void } {
   let captured: Started | undefined
   let fail: Error | undefined
+  let lastSpec: unknown
   const face: SubagentsFace = {
-    async startActivation(request) {
+    async startActivation(spec) {
       if (fail !== undefined) throw fail
+      lastSpec = spec
+      // 宿主 0.2.2-rc.5 起是扁平形状；旧宿主读 request。这里两种都认，断言不偏向某一版。
+      const flat = spec as { prompt?: Array<{ text: string }>; parent?: unknown; maxDepth?: number }
+      const nested = spec.request as { prompt: Array<{ text: string }>; parent: unknown; maxDepth?: number } | undefined
       captured = {
-        provider: request.provider,
-        label: request.label,
-        promptText: (request.request.prompt[0] as { text: string }).text,
-        parent: request.request.parent,
-        maxDepth: (request.request as { maxDepth?: number }).maxDepth,
-        signal: request.signal,
-        delivery: request.delivery,
+        provider: spec.provider,
+        label: spec.label,
+        promptText: ((flat.prompt ?? nested!.prompt)[0] as { text: string }).text,
+        parent: flat.parent ?? nested!.parent,
+        maxDepth: flat.maxDepth ?? nested!.maxDepth,
+        signal: spec.signal,
+        delivery: spec.delivery,
       }
       return { childId }
     },
   }
-  return { face, started: () => captured, setFail: (e) => { fail = e } }
+  return { face, started: () => captured, lastSpec: () => lastSpec, setFail: (e) => { fail = e } }
 }
 
 async function makeDeps(): Promise<{ records: ReturnType<typeof createRecordStore>; roles: ReturnType<typeof createRoleStore>; dir: string }> {
@@ -184,6 +189,25 @@ describe('dispatch_composes_duty — 代码拼装初始指令（职责不在指�
 })
 
 describe('dispatch_spawns_and_records — 创建子会话并登记分工记录', () => {
+  it('spawn：给宿主的 spec 是扁平的（parent/prompt/maxDepth/agentOptions 在顶层），同时保留 request 兼容旧宿主', async () => {
+    // 现场：宿主 0.2.2-rc.5 的 startActivation 第一件事就是读 spec.parent.id；
+    // 只把 parent 放在 request 里会让它抛 TypeError（Cannot read properties of undefined (reading 'id')）。
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '拆解并汇总。' })
+    const subs = fakeSubagents()
+    const tool = buildDispatchTool({ records, roles, subagents: subs.face, modelCatalog: dispatchableCatalog() })
+    const result = await run(tool, { ...BASE_ARGS, taskTitle: '扁平契约' }, { agent: { id: 'parent-9', session: 'parent-9' } }) as { childId: string }
+    expect(result.childId).toBe('child-1')
+    const spec = subs.lastSpec() as Record<string, unknown>
+    expect(spec['provider']).toBe('spawn')
+    expect(spec['parent']).toBeDefined()
+    expect(Array.isArray(spec['prompt'])).toBe(true)
+    expect(spec['maxDepth']).toBe(2)
+    expect(spec['delivery']).toBe('parent')
+    // 兼容：旧宿主读的嵌套对象仍在
+    expect(spec['request']).toBeDefined()
+  })
+
   it('spawn：startActivation 收到 provider/prompt/parent/maxDepth/delivery；分工记录带 childId 会话与待处理标签', async () => {
     const { records, roles } = await makeDeps()
     await roles.save({ name: '执行者', description: '拆解并汇总。' })
