@@ -55,6 +55,7 @@ type FetchImpl = (input: string, init?: Readonly<{ method?: string; headers?: Re
 /** 假 fetch：记录 PUT 调用，GET 按注入快照 / 状态应答。 */
 function makeFetch(opts: {
   snapshot?: CollaborationModelLevelsSnapshot
+  concurrency?: { path: string; default: number; limits: Record<string, number>; active: Record<string, number> }
   getStatus?: number
   putStatus?: number
 }): {
@@ -70,10 +71,24 @@ function makeFetch(opts: {
       if (status < 200 || status >= 300) {
         return { ok: false, status, json: async () => ({ error: { code: 'IO_ERROR', message: 'boom' } }) }
       }
-      const { model, level } = JSON.parse(init.body) as { model: string; level: 'high' | 'medium' | 'low' }
-      return { ok: true, status: 200, json: async () => ({ entry: { provider: '*', model, level, source: 'explicit' } }) }
+      const parsed = JSON.parse(init.body) as { model?: string; level?: 'high' | 'medium' | 'low'; weight?: number | null; default?: number; provider?: string; limit?: number | null }
+      if (url.endsWith('/model-weights')) {
+        return { ok: true, status: 200, json: async () => ({ entry: { model: parsed.model, weight: parsed.weight } }) }
+      }
+      if (url.endsWith('/provider-concurrency')) {
+        return { ok: true, status: 200, json: async () => ({ default: parsed.default ?? 5, limits: parsed.provider !== undefined && parsed.limit !== null && parsed.limit !== undefined ? { [parsed.provider]: parsed.limit } : {} }) }
+      }
+      return { ok: true, status: 200, json: async () => ({ entry: { provider: '*', model: parsed.model, level: parsed.level, source: 'explicit' } }) }
     }
     const status = opts.getStatus ?? 200
+    if (url.endsWith('/provider-concurrency')) {
+      const cc = opts.concurrency ?? { path: '/tmp/cc.json', default: 5, limits: {} as Record<string, number>, active: {} as Record<string, number> }
+      return {
+        ok: status >= 200 && status < 300,
+        status,
+        json: async () => (status >= 200 && status < 300 ? cc : { error: { code: 'NOT_FOUND', message: 'not ready' } }),
+      }
+    }
     const snap = opts.snapshot ?? { path: undefined, catalogUnavailable: false, entries: [], problem: undefined }
     return {
       ok: status >= 200 && status < 300,
@@ -109,6 +124,45 @@ function makeApi(fetchImpl: FetchImpl): CollaborationApi {
       if (!res.ok || body.entry === undefined) throw new Error(body.error?.message ?? `router: HTTP ${res.status}`)
       return { level: body.entry.level, source: body.entry.source }
     }),
+    saveModelWeight: (async (model: string, weight: number | null) => {
+      const res = await fetchImpl('/router/collaboration/model-weights', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model, weight }),
+      })
+      const body = await res.json() as { entry?: { model: string; weight: number | null }; error?: { message?: string } }
+      if (!res.ok || body.entry === undefined) throw new Error(body.error?.message ?? `router: HTTP ${res.status}`)
+      return body.entry
+    }),
+    readProviderConcurrency: (async () => {
+      const res = await fetchImpl('/router/collaboration/provider-concurrency', { headers: { accept: 'application/json' } })
+      const body = await res.json()
+      if (!res.ok) {
+        const err = (body as { error?: { message?: string } })?.error
+        throw new Error(err?.message ?? `router: HTTP ${res.status}`)
+      }
+      return body as { path: string; default: number; limits: Record<string, number>; active: Record<string, number> }
+    }),
+    saveProviderConcurrencyDefault: (async (value: number) => {
+      const res = await fetchImpl('/router/collaboration/provider-concurrency', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ default: value }),
+      })
+      const body = await res.json() as { default?: number; limits?: Record<string, number>; error?: { message?: string } }
+      if (!res.ok || body.default === undefined) throw new Error(body.error?.message ?? `router: HTTP ${res.status}`)
+      return { default: body.default, limits: body.limits ?? {} }
+    }),
+    saveProviderConcurrencyLimit: (async (provider: string, limit: number | null) => {
+      const res = await fetchImpl('/router/collaboration/provider-concurrency', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ provider, limit }),
+      })
+      const body = await res.json() as { default?: number; limits?: Record<string, number>; error?: { message?: string } }
+      if (!res.ok || body.default === undefined) throw new Error(body.error?.message ?? `router: HTTP ${res.status}`)
+      return { default: body.default, limits: body.limits ?? {} }
+    }),
     listRoleProblems: async () => [],
     listRecords: async () => [],
     readRecord: async () => ({ record: {}, path: '' }),
@@ -126,10 +180,10 @@ const SNAPSHOT: CollaborationModelLevelsSnapshot = {
   catalogUnavailable: false,
   problem: undefined,
   entries: [
-    { provider: 'deepseek', providers: ['deepseek'], providerName: 'DeepSeek', model: 'deepseek-chat', modelName: 'Chat', level: 'medium', source: 'preset', routable: true },
-    { provider: 'deepseek', providers: ['deepseek'], providerName: 'DeepSeek', model: 'deepseek-reasoner', modelName: 'Reasoner', level: 'high', source: 'explicit', routable: true },
-    { provider: 'acp:zcode', providers: ['acp:zcode', 'acp:qwen-office'], providerName: 'ZCode、千问办公', model: 'glm-4.6', modelName: 'GLM-4.6', level: 'low', source: 'default', routable: true },
-    { provider: '', providers: [], providerName: 'ghost-model', model: 'ghost-model', modelName: 'Ghost', level: 'medium', source: 'explicit', routable: false },
+    { provider: 'deepseek', providers: ['deepseek'], providerName: 'DeepSeek', model: 'deepseek-chat', modelName: 'Chat', level: 'medium', source: 'preset', weight: 5, routable: true },
+    { provider: 'deepseek', providers: ['deepseek'], providerName: 'DeepSeek', model: 'deepseek-reasoner', modelName: 'Reasoner', level: 'high', source: 'explicit', weight: 0, routable: true },
+    { provider: 'acp:zcode', providers: ['acp:zcode', 'acp:qwen-office'], providerName: 'ZCode、千问办公', model: 'glm-4.6', modelName: 'GLM-4.6', level: 'low', source: 'default', weight: 8, routable: true },
+    { provider: '', providers: [], providerName: 'ghost-model', model: 'ghost-model', modelName: 'Ghost', level: 'medium', source: 'explicit', weight: 5, routable: false },
   ],
 }
 
@@ -381,5 +435,136 @@ describe('ModelLevelsPanel — 快照驱动显示与保存反馈', () => {
     await flush()
     expect(container.querySelector('[data-router-model-levels-model="deepseek-chat"]')).not.toBeNull()
     expect(container.textContent).toContain('Chat')
+  })
+})
+
+describe('ModelLevelsPanel — 权重', () => {
+  /** 设权重输入的值并失焦（提交时机 = blur / Enter）。 */
+  async function setWeight(model: string, value: string): Promise<void> {
+    const input = container.querySelector<HTMLInputElement>(`input[data-router-model-levels-weight="${model}"]`)!
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+      setter.call(input, value)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      input.dispatchEvent(new Event('focusout', { bubbles: true }))
+      await Promise.resolve()
+    })
+    await flush()
+  }
+
+  it('每行有权重输入，显示快照里的权重（0 也照实显示）', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT })
+    await mount(makeApi(f.fetch))
+    const chat = container.querySelector<HTMLInputElement>('input[data-router-model-levels-weight="deepseek-chat"]')!
+    const reasoner = container.querySelector<HTMLInputElement>('input[data-router-model-levels-weight="deepseek-reasoner"]')!
+    expect(chat.value).toBe('5')
+    expect(reasoner.value).toBe('0')
+  })
+
+  it('改权重失焦 → PUT 体只有 { model, weight }，一次改动一个 PUT', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT })
+    await mount(makeApi(f.fetch))
+    await setWeight('glm-4.6', '2')
+    const weightPuts = f.puts.filter((put) => put.url.endsWith('/model-weights'))
+    expect(weightPuts).toHaveLength(1)
+    expect(JSON.parse(weightPuts[0]!.body)).toEqual({ model: 'glm-4.6', weight: 2 })
+  })
+
+  it('非法权重（>10 / 非整数）不发 PUT，输入框拉回原值', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT })
+    await mount(makeApi(f.fetch))
+    await setWeight('glm-4.6', '11')
+    expect(f.puts.filter((put) => put.url.endsWith('/model-weights'))).toHaveLength(0)
+    const input = container.querySelector<HTMLInputElement>('input[data-router-model-levels-weight="glm-4.6"]')!
+    expect(input.value).toBe('8')
+  })
+
+  it('权重保存失败：该行标 failed、输入框回滚，可重试成功', async () => {
+    const okFetch = makeFetch({ snapshot: SNAPSHOT }).fetch
+    let failPut = true
+    const flakyFetch = (async (input: string, init?: Readonly<{ method?: string; headers?: Record<string, string>; body?: string }>) => {
+      if (init?.body !== undefined && String(input).endsWith('/model-weights') && failPut) {
+        return { ok: false, status: 500, json: async () => ({ error: { code: 'E', message: 'boom' } }) }
+      }
+      return okFetch(input, init)
+    }) as FetchImpl
+    await mount(makeApi(flakyFetch))
+    await setWeight('glm-4.6', '2')
+    const row = container.querySelector('[data-router-model-levels-model="glm-4.6"]')!
+    expect(row.querySelector('[data-router-model-levels-save-failed]')).not.toBeNull()
+    expect(row.querySelector<HTMLInputElement>('input[data-router-model-levels-weight]')!.getAttribute('aria-invalid')).toBe('true')
+    // 重试成功 → 失败标记消失。
+    failPut = false
+    await setWeight('glm-4.6', '2')
+    const after = container.querySelector('[data-router-model-levels-model="glm-4.6"]')!
+    expect(after.querySelector('[data-router-model-levels-save-failed]')).toBeNull()
+  })
+})
+
+describe('ModelLevelsPanel — 每家并发上限区块', () => {
+  const CC = { path: '/tmp/cc.json', default: 5, limits: { deepseek: 3 } as Record<string, number>, active: { deepseek: 3, 'acp:zcode': 1 } as Record<string, number> }
+
+  it('区块渲染默认值 + 每个 provider 一行（占用/上限；未单独设置的家按默认显示）', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC })
+    await mount(makeApi(f.fetch))
+    const block = container.querySelector('[data-router-provider-concurrency]')!
+    expect(block.querySelector<HTMLInputElement>('input[data-router-provider-concurrency-default]')!.value).toBe('5')
+    const rows = block.querySelectorAll('[data-router-provider-concurrency-row]')
+    expect(rows).toHaveLength(2) // deepseek + acp:zcode（limits ∪ active）
+    const deepseek = block.querySelector('[data-router-provider-concurrency-provider="deepseek"]')!
+    expect(deepseek.querySelector('[data-router-provider-concurrency-usage]')!.textContent).toContain('3/3')
+    expect(deepseek.querySelector('[data-router-provider-concurrency-usage]')!.textContent).toContain('满')
+    const zcode = block.querySelector('[data-router-provider-concurrency-provider="acp:zcode"]')!
+    expect(zcode.querySelector('[data-router-provider-concurrency-usage]')!.textContent).toContain('1/5')
+    expect(zcode.querySelector<HTMLInputElement>('input[data-router-provider-concurrency-limit]')!.value).toBe('5')
+  })
+
+  it('改默认上限失焦 → PUT 体 { default }，随后重拉快照刷新', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC })
+    await mount(makeApi(f.fetch))
+    const input = container.querySelector<HTMLInputElement>('input[data-router-provider-concurrency-default]')!
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+      setter.call(input, '8')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      input.dispatchEvent(new Event('focusout', { bubbles: true }))
+      await Promise.resolve()
+    })
+    await flush()
+    const puts = f.puts.filter((put) => put.url.endsWith('/provider-concurrency'))
+    expect(puts.length).toBeGreaterThanOrEqual(1)
+    expect(JSON.parse(puts[0]!.body)).toEqual({ default: 8 })
+  })
+
+  it('改某家上限失焦 → PUT 体 { provider, limit }，随后重拉快照刷新', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC })
+    await mount(makeApi(f.fetch))
+    const input = container.querySelector<HTMLInputElement>('input[data-router-provider-concurrency-limit="acp:zcode"]')!
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+      setter.call(input, '4')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      input.dispatchEvent(new Event('focusout', { bubbles: true }))
+      await Promise.resolve()
+    })
+    await flush()
+    const puts = f.puts.filter((put) => put.url.endsWith('/provider-concurrency'))
+    expect(JSON.parse(puts[0]!.body)).toEqual({ provider: 'acp:zcode', limit: 4 })
+    // PUT 后又发了一次 GET（重拉快照）。
+    expect(puts.length).toBe(1)
+  })
+
+  it('并发快照读取失败 → 区块内给错误提示与重试，不影响模型清单', async () => {
+    const baseFetch = makeFetch({ snapshot: SNAPSHOT }).fetch
+    const failingCcFetch = (async (input: string, init?: Readonly<{ method?: string; headers?: Record<string, string>; body?: string }>) => {
+      if (init?.body === undefined && String(input).endsWith('/provider-concurrency')) {
+        return { ok: false, status: 500, json: async () => ({ error: { code: 'E', message: 'cc boom' } }) }
+      }
+      return baseFetch(input, init)
+    }) as FetchImpl
+    await mount(makeApi(failingCcFetch))
+    expect(container.querySelector('[data-router-provider-concurrency-error]')).not.toBeNull()
+    expect(container.textContent).toContain('cc boom')
+    expect(container.querySelectorAll('[data-router-model-levels-row]')).toHaveLength(SNAPSHOT.entries.length)
   })
 })

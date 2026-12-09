@@ -15,10 +15,16 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 
-import type { CollaborationApi, CollaborationModelLevelsSnapshot } from './collaboration-api.ts'
+import type { CollaborationApi, CollaborationModelLevelsSnapshot, CollaborationProviderConcurrencySnapshot } from './collaboration-api.ts'
 
 const PANEL_ID = 'router-model-levels'
 const ORDER = 200
+
+const DEFAULT_WEIGHT = 5
+const WEIGHT_MIN = 0
+const WEIGHT_MAX = 10
+const CONCURRENCY_MIN = 1
+const CONCURRENCY_MAX = 64
 
 /** 面板向宿主 slots 注册的最小面（与 model-enable 同款）。 */
 export interface SlotFace {
@@ -39,6 +45,14 @@ type LevelEntry = CollaborationModelLevelsSnapshot['entries'][number]
 interface RowState {
   level: ModelLevel
   source: ModelLevelSource
+  /** 模型权重乐观值（null = 未改过 / 回默认显示 5）。 */
+  weight?: number | null
+  state?: 'saving' | 'failed'
+  reason?: string
+}
+
+/** 并发区块的保存状态（默认值 / 某家）：saving 或失败原因。 */
+interface ConcurrencyState {
   state?: 'saving' | 'failed'
   reason?: string
 }
@@ -140,6 +154,9 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
   rowsRef.current = rows
   // 每个模型一条保存序号：旧请求晚到时不覆盖新结果。
   const saveSerials = useRef(new Map<string, number>())
+  // 每家并发上限快照与保存状态。
+  const [concurrency, setConcurrency] = useState<CollaborationProviderConcurrencySnapshot | undefined>(undefined)
+  const [concurrencyState, setConcurrencyState] = useState<ConcurrencyState>({})
 
   // 拉快照（用户可见的打开动作 + 刷新）；失败可见、不冒充空。
   const reload = useCallback(async (): Promise<void> => {
@@ -159,6 +176,80 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
   }, [props.api])
 
   useEffect(() => { void reload() }, [reload])
+
+  // 拉并发快照（失败可见但不拖垮模型清单：区块内单独提示）。
+  const reloadConcurrency = useCallback(async (): Promise<void> => {
+    try {
+      const snap = await props.api.readProviderConcurrency()
+      setConcurrency(snap)
+      setConcurrencyState((prev) => (prev.state === 'saving' ? prev : {}))
+    } catch (error) {
+      setConcurrencyState({ state: 'failed', reason: error instanceof Error ? error.message : String(error) })
+    }
+  }, [props.api])
+
+  useEffect(() => { void reloadConcurrency() }, [reloadConcurrency])
+
+  /** 改默认并发上限（作用于未单独设置的家）：立即 PUT → 重拉快照（占用/覆盖一起刷新）。 */
+  const saveConcurrencyDefault = useCallback(async (value: number): Promise<void> => {
+    setConcurrencyState({ state: 'saving' })
+    try {
+      await props.api.saveProviderConcurrencyDefault(value)
+      await reloadConcurrency()
+    } catch (error) {
+      setConcurrencyState({ state: 'failed', reason: error instanceof Error ? error.message : String(error) })
+    }
+  }, [props.api, reloadConcurrency])
+
+  /** 改某家的并发上限（null = 回到默认）：立即 PUT → 重拉快照。 */
+  const saveConcurrencyLimit = useCallback(async (provider: string, limit: number | null): Promise<void> => {
+    setConcurrencyState({ state: 'saving' })
+    try {
+      await props.api.saveProviderConcurrencyLimit(provider, limit)
+      await reloadConcurrency()
+    } catch (error) {
+      setConcurrencyState({ state: 'failed', reason: error instanceof Error ? error.message : String(error) })
+    }
+  }, [props.api, reloadConcurrency])
+
+  /** 改某行权重：乐观更新 → PUT { model, weight } → 失败回滚 + 标 failed（可重试）。 */
+  const saveWeight = useCallback(async (entry: LevelEntry, weight: number | null): Promise<void> => {
+    const model = entry.model
+    const serial = (saveSerials.current.get(model) ?? 0) + 1
+    saveSerials.current.set(model, serial)
+    const current = rowsRef.current[model]
+    const rollbackWeight = current?.weight !== undefined ? current.weight : (entry.weight ?? DEFAULT_WEIGHT)
+    setRows((prev) => ({ ...prev, [model]: { ...(prev[model] ?? { level: entry.level, source: entry.source }), weight, state: 'saving' } }))
+    try {
+      const saved = await props.api.saveModelWeight(model, weight)
+      if (saveSerials.current.get(model) !== serial) return
+      setRows((prev) => ({ ...prev, [model]: { ...(prev[model] ?? { level: entry.level, source: entry.source }), weight: saved.weight ?? DEFAULT_WEIGHT } }))
+    } catch (error) {
+      if (saveSerials.current.get(model) !== serial) return
+      setRows((prev) => ({
+        ...prev,
+        [model]: { ...(prev[model] ?? { level: entry.level, source: entry.source }), weight: rollbackWeight, state: 'failed', reason: error instanceof Error ? error.message : String(error) },
+      }))
+      // 失败回滚：输入框拉回回滚后的值（用户输入的值没保存成功）。
+      const input = document.querySelector<HTMLInputElement>(`input[data-router-model-levels-weight="${entry.model}"]`)
+      if (input !== null) input.value = String(rollbackWeight)
+    }
+  }, [props.api])
+
+  /** 权重输入的 blur 提交：改一次只发一次 PUT（number 输入逐键触发 change，不在 change 上发）。 */
+  const commitWeight = useCallback((entry: LevelEntry, raw: string): void => {
+    const current = rows[entry.model]?.weight ?? entry.weight ?? DEFAULT_WEIGHT
+    if (raw.trim() === '') return
+    const value = Number(raw)
+    if (!Number.isInteger(value) || value < WEIGHT_MIN || value > WEIGHT_MAX) {
+      // 非法输入不发 PUT，输入框拉回当前生效值。
+      const input = document.querySelector<HTMLInputElement>(`input[data-router-model-levels-weight="${entry.model}"]`)
+      if (input !== null) input.value = String(current)
+      return
+    }
+    if (value === current) return
+    void saveWeight(entry, value)
+  }, [rows, saveWeight])
 
   /** 选择即保存：乐观更新 → PUT { model, level } → 失败回滚 + 标 failed。 */
   const save = useCallback(async (entry: LevelEntry, level: ModelLevel): Promise<void> => {
@@ -279,6 +370,22 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
                 <span style={MUTED_STYLE}>（{entry.model}）</span>
               </span>
               <span data-router-model-levels-homes style={MUTED_STYLE}>{family}</span>
+              <input
+                type="number"
+                data-router-model-levels-weight={entry.model}
+                aria-label={`权重（${entry.modelName}）`}
+                min={WEIGHT_MIN}
+                max={WEIGHT_MAX}
+                step={1}
+                defaultValue={String(row?.weight ?? entry.weight ?? DEFAULT_WEIGHT)}
+                key={`weight-${row?.weight ?? entry.weight ?? DEFAULT_WEIGHT}`}
+                title="权重 0–10；0 = 派发时永不选；留默认 5"
+                disabled={state === 'saving'}
+                aria-invalid={state === 'failed'}
+                style={{ ...SELECT_STYLE, width: 64, flex: 'none' }}
+                onBlur={(event) => { commitWeight(entry, event.currentTarget.value) }}
+                onKeyDown={(event) => { if (event.key === 'Enter') (event.currentTarget as HTMLInputElement).blur() }}
+              />
               <select
                 data-router-model-levels-select
                 aria-label={`能力级别（${entry.modelName}）`}
@@ -298,6 +405,93 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
           )
         })
         : null}
+
+      <div data-router-provider-concurrency style={{ marginTop: 12, borderTop: '1px solid var(--dsw-alias-border-l2, #e4e7ec)', paddingTop: 8 }}>
+        <div style={{ ...HEAD_STYLE, marginBottom: 4 }}>
+          <span style={{ flex: 1 }}>每家并发上限</span>
+          <button
+            type="button"
+            data-router-provider-concurrency-refresh
+            style={SELECT_STYLE}
+            onClick={() => { void reloadConcurrency() }}
+          >
+            刷新
+          </button>
+        </div>
+        {concurrencyState.state === 'failed' ? (
+          <div data-router-provider-concurrency-error role="alert" style={{ ...NOTICE_STYLE, marginTop: 0, marginBottom: 8 }}>
+            并发上限读取失败：{concurrencyState.reason}
+            <button type="button" style={SELECT_STYLE} onClick={() => { void reloadConcurrency() }}>重试</button>
+          </div>
+        ) : null}
+        {concurrency === undefined && concurrencyState.state !== 'failed'
+          ? <div style={{ ...MUTED_STYLE, marginTop: 4 }}>加载中…</div>
+          : null}
+        {concurrency !== undefined ? (
+          <>
+            <div style={ROW_STYLE} data-router-provider-concurrency-default-row>
+              <span style={ROW_LABEL_STYLE}>默认上限（未单独设置的家）</span>
+              <input
+                type="number"
+                data-router-provider-concurrency-default
+                aria-label="默认并发上限"
+                min={CONCURRENCY_MIN}
+                max={CONCURRENCY_MAX}
+                step={1}
+                defaultValue={String(concurrency.default)}
+                key={`cc-default-${concurrency.default}`}
+                disabled={concurrencyState.state === 'saving'}
+                style={{ ...SELECT_STYLE, width: 64, flex: 'none' }}
+                onBlur={(event) => {
+                  const value = Number(event.currentTarget.value)
+                  if (Number.isInteger(value) && value >= CONCURRENCY_MIN && value <= CONCURRENCY_MAX && value !== concurrency.default) {
+                    void saveConcurrencyDefault(value)
+                  } else {
+                    event.currentTarget.value = String(concurrency.default)
+                  }
+                }}
+                onKeyDown={(event) => { if (event.key === 'Enter') (event.currentTarget as HTMLInputElement).blur() }}
+              />
+            </div>
+            {Object.keys({ ...concurrency.active, ...concurrency.limits }).sort().map((provider) => {
+              const limit = concurrency.limits[provider] ?? concurrency.default
+              const active = concurrency.active[provider] ?? 0
+              const full = active >= limit
+              return (
+                <div key={provider} data-router-provider-concurrency-row data-router-provider-concurrency-provider={provider} style={ROW_STYLE}>
+                  <span style={ROW_LABEL_STYLE}>{provider}</span>
+                  <span data-router-provider-concurrency-usage style={{ ...MUTED_STYLE, ...(full ? { color: '#b91c1c' } : {}) }}>
+                    {active}/{limit}{full ? '（满）' : ''}
+                  </span>
+                  <input
+                    type="number"
+                    data-router-provider-concurrency-limit={provider}
+                    aria-label={`并发上限（${provider}）`}
+                    min={CONCURRENCY_MIN}
+                    max={CONCURRENCY_MAX}
+                    step={1}
+                    defaultValue={String(limit)}
+                    key={`cc-${provider}-${limit}`}
+                    disabled={concurrencyState.state === 'saving'}
+                    style={{ ...SELECT_STYLE, width: 64, flex: 'none' }}
+                    onBlur={(event) => {
+                      const raw = event.currentTarget.value.trim()
+                      if (raw === '') { event.currentTarget.value = String(limit); return }
+                      const value = Number(raw)
+                      if (Number.isInteger(value) && value >= CONCURRENCY_MIN && value <= CONCURRENCY_MAX && value !== limit) {
+                        void saveConcurrencyLimit(provider, value)
+                      } else {
+                        event.currentTarget.value = String(limit)
+                      }
+                    }}
+                    onKeyDown={(event) => { if (event.key === 'Enter') (event.currentTarget as HTMLInputElement).blur() }}
+                  />
+                </div>
+              )
+            })}
+          </>
+        ) : null}
+      </div>
     </div>
   )
 }

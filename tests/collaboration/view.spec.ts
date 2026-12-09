@@ -81,6 +81,10 @@ function scriptedApi(overrides: {
     saveRouterPrompt: async (text) => text,
     readModelLevels: async () => ({ path: undefined, catalogUnavailable: true, entries: [], problem: undefined }),
     saveModelLevel: async (_model, level) => ({ level: level ?? 'medium', source: 'explicit' }),
+        saveModelWeight: async (model, weight) => ({ model, weight }),
+        readProviderConcurrency: async () => ({ path: '/tmp/cc.json', default: 5, limits: {}, active: {} }),
+        saveProviderConcurrencyDefault: async (value) => ({ default: value, limits: {} }),
+        saveProviderConcurrencyLimit: async (provider, limit) => ({ default: 5, limits: limit === null ? {} : { [provider]: limit } }),
     listRoleProblems: async () => [],
   }
   return { api, setRecords: (r) => { records = r } }
@@ -203,6 +207,10 @@ function catalogApi(catalog: CollaborationModelCatalog, overrides?: Partial<Coll
     saveRouterPrompt: async (text) => text,
     readModelLevels: async () => ({ path: undefined, catalogUnavailable: true, entries: [], problem: undefined }),
     saveModelLevel: async (_model, level) => ({ level: level ?? 'medium', source: 'explicit' }),
+        saveModelWeight: async (model, weight) => ({ model, weight }),
+        readProviderConcurrency: async () => ({ path: '/tmp/cc.json', default: 5, limits: {}, active: {} }),
+        saveProviderConcurrencyDefault: async (value) => ({ default: value, limits: {} }),
+        saveProviderConcurrencyLimit: async (provider, limit) => ({ default: 5, limits: limit === null ? {} : { [provider]: limit } }),
     listRoleProblems: async () => [],
     ...overrides,
   }
@@ -362,6 +370,10 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
       saveRouterPrompt: async (text) => text,
       readModelLevels: async () => ({ path: undefined, catalogUnavailable: true, entries: [], problem: undefined }),
     saveModelLevel: async (_model, level) => ({ level: level ?? 'medium', source: 'explicit' }),
+          saveModelWeight: async (model, weight) => ({ model, weight }),
+          readProviderConcurrency: async () => ({ path: '/tmp/cc.json', default: 5, limits: {}, active: {} }),
+          saveProviderConcurrencyDefault: async (value) => ({ default: value, limits: {} }),
+          saveProviderConcurrencyLimit: async (provider, limit) => ({ default: 5, limits: limit === null ? {} : { [provider]: limit } }),
       listRoleProblems: async () => [],
     }
     return { api, posts, roles }
@@ -389,6 +401,10 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
       saveRouterPrompt: async (next) => { text = next; return next },
       readModelLevels: async () => ({ path: undefined, catalogUnavailable: true, entries: [], problem: undefined }),
     saveModelLevel: async (_model, level) => ({ level: level ?? 'medium', source: 'explicit' }),
+          saveModelWeight: async (model, weight) => ({ model, weight }),
+          readProviderConcurrency: async () => ({ path: '/tmp/cc.json', default: 5, limits: {}, active: {} }),
+          saveProviderConcurrencyDefault: async (value) => ({ default: value, limits: {} }),
+          saveProviderConcurrencyLimit: async (provider, limit) => ({ default: 5, limits: limit === null ? {} : { [provider]: limit } }),
       listRoleProblems: async () => [],
     })
     const store = startCollaborationStore({ api })
@@ -1543,6 +1559,10 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
       saveRouterPrompt: async (text) => text,
       readModelLevels: async () => ({ path: undefined, catalogUnavailable: true, entries: [], problem: undefined }),
     saveModelLevel: async (_model, level) => ({ level: level ?? 'medium', source: 'explicit' }),
+          saveModelWeight: async (model, weight) => ({ model, weight }),
+          readProviderConcurrency: async () => ({ path: '/tmp/cc.json', default: 5, limits: {}, active: {} }),
+          saveProviderConcurrencyDefault: async (value) => ({ default: value, limits: {} }),
+          saveProviderConcurrencyLimit: async (provider, limit) => ({ default: 5, limits: limit === null ? {} : { [provider]: limit } }),
       listRoleProblems: async () => [],
     }
     const store = startCollaborationStore({ api })
@@ -1581,6 +1601,10 @@ describe('staleasyncresultsignored — 切换根后旧响应不落地', () => {
       saveRouterPrompt: async (text) => text,
       readModelLevels: async () => ({ path: undefined, catalogUnavailable: true, entries: [], problem: undefined }),
     saveModelLevel: async (_model, level) => ({ level: level ?? 'medium', source: 'explicit' }),
+          saveModelWeight: async (model, weight) => ({ model, weight }),
+          readProviderConcurrency: async () => ({ path: '/tmp/cc.json', default: 5, limits: {}, active: {} }),
+          saveProviderConcurrencyDefault: async (value) => ({ default: value, limits: {} }),
+          saveProviderConcurrencyLimit: async (provider, limit) => ({ default: 5, limits: limit === null ? {} : { [provider]: limit } }),
       listRoleProblems: async () => [],
     }
     const store = startCollaborationStore({ api })
