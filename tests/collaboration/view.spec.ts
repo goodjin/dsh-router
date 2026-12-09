@@ -85,6 +85,9 @@ function scriptedApi(overrides: {
         readProviderConcurrency: async () => ({ path: '/tmp/cc.json', default: 5, limits: {}, active: {} }),
         saveProviderConcurrencyDefault: async (value) => ({ default: value, limits: {} }),
         saveProviderConcurrencyLimit: async (provider, limit) => ({ default: 5, limits: limit === null ? {} : { [provider]: limit } }),
+        readModelEnableState: async () => ({ providers: [], disabled: { providers: [], models: [] }, status: 'ok' }),
+        saveModelEnableProvider: async () => ({ providers: [], disabled: { providers: [], models: [] }, status: 'ok' }),
+        saveModelEnableModel: async () => ({ providers: [], disabled: { providers: [], models: [] }, status: 'ok' }),
     listRoleProblems: async () => [],
   }
   return { api, setRecords: (r) => { records = r } }
@@ -211,6 +214,9 @@ function catalogApi(catalog: CollaborationModelCatalog, overrides?: Partial<Coll
         readProviderConcurrency: async () => ({ path: '/tmp/cc.json', default: 5, limits: {}, active: {} }),
         saveProviderConcurrencyDefault: async (value) => ({ default: value, limits: {} }),
         saveProviderConcurrencyLimit: async (provider, limit) => ({ default: 5, limits: limit === null ? {} : { [provider]: limit } }),
+        readModelEnableState: async () => ({ providers: [], disabled: { providers: [], models: [] }, status: 'ok' }),
+        saveModelEnableProvider: async () => ({ providers: [], disabled: { providers: [], models: [] }, status: 'ok' }),
+        saveModelEnableModel: async () => ({ providers: [], disabled: { providers: [], models: [] }, status: 'ok' }),
     listRoleProblems: async () => [],
     ...overrides,
   }
@@ -374,6 +380,9 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
           readProviderConcurrency: async () => ({ path: '/tmp/cc.json', default: 5, limits: {}, active: {} }),
           saveProviderConcurrencyDefault: async (value) => ({ default: value, limits: {} }),
           saveProviderConcurrencyLimit: async (provider, limit) => ({ default: 5, limits: limit === null ? {} : { [provider]: limit } }),
+          readModelEnableState: async () => ({ providers: [], disabled: { providers: [], models: [] }, status: 'ok' }),
+          saveModelEnableProvider: async () => ({ providers: [], disabled: { providers: [], models: [] }, status: 'ok' }),
+          saveModelEnableModel: async () => ({ providers: [], disabled: { providers: [], models: [] }, status: 'ok' }),
       listRoleProblems: async () => [],
     }
     return { api, posts, roles }
@@ -405,6 +414,9 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
           readProviderConcurrency: async () => ({ path: '/tmp/cc.json', default: 5, limits: {}, active: {} }),
           saveProviderConcurrencyDefault: async (value) => ({ default: value, limits: {} }),
           saveProviderConcurrencyLimit: async (provider, limit) => ({ default: 5, limits: limit === null ? {} : { [provider]: limit } }),
+          readModelEnableState: async () => ({ providers: [], disabled: { providers: [], models: [] }, status: 'ok' }),
+          saveModelEnableProvider: async () => ({ providers: [], disabled: { providers: [], models: [] }, status: 'ok' }),
+          saveModelEnableModel: async () => ({ providers: [], disabled: { providers: [], models: [] }, status: 'ok' }),
       listRoleProblems: async () => [],
     })
     const store = startCollaborationStore({ api })
@@ -1563,6 +1575,9 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
           readProviderConcurrency: async () => ({ path: '/tmp/cc.json', default: 5, limits: {}, active: {} }),
           saveProviderConcurrencyDefault: async (value) => ({ default: value, limits: {} }),
           saveProviderConcurrencyLimit: async (provider, limit) => ({ default: 5, limits: limit === null ? {} : { [provider]: limit } }),
+          readModelEnableState: async () => ({ providers: [], disabled: { providers: [], models: [] }, status: 'ok' }),
+          saveModelEnableProvider: async () => ({ providers: [], disabled: { providers: [], models: [] }, status: 'ok' }),
+          saveModelEnableModel: async () => ({ providers: [], disabled: { providers: [], models: [] }, status: 'ok' }),
       listRoleProblems: async () => [],
     }
     const store = startCollaborationStore({ api })
@@ -1605,6 +1620,9 @@ describe('staleasyncresultsignored — 切换根后旧响应不落地', () => {
           readProviderConcurrency: async () => ({ path: '/tmp/cc.json', default: 5, limits: {}, active: {} }),
           saveProviderConcurrencyDefault: async (value) => ({ default: value, limits: {} }),
           saveProviderConcurrencyLimit: async (provider, limit) => ({ default: 5, limits: limit === null ? {} : { [provider]: limit } }),
+          readModelEnableState: async () => ({ providers: [], disabled: { providers: [], models: [] }, status: 'ok' }),
+          saveModelEnableProvider: async () => ({ providers: [], disabled: { providers: [], models: [] }, status: 'ok' }),
+          saveModelEnableModel: async () => ({ providers: [], disabled: { providers: [], models: [] }, status: 'ok' }),
       listRoleProblems: async () => [],
     }
     const store = startCollaborationStore({ api })

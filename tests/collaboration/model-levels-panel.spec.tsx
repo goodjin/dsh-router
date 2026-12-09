@@ -6,7 +6,8 @@
  *  - 组内每个模型一行：模型名/模型 id + **该家**权重输入 + 能力级别下拉；
  *  - 能力级别按模型联动：改一条，所有 provider 分组里同名模型的行一起变；
  *  - 保存请求体：级别 `{ model, level }`、权重 `{ provider, model, weight }`、
- *    并发 `{ provider, limit }` / `{ default }`。
+ *    并发 `{ provider, limit }` / `{ default }`、启用（dsh-model-enable 的
+ *    POST /model-enable/state）`{ action, provider[, model], enabled }`。
  *
  * 用 jsdom + React createRoot/act 渲染真组件（与 view.spec 同款范式，不引测试库）；
  * api 注入假实现。
@@ -18,7 +19,9 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ModelLevelsPanel } from '../../src/client/model-levels-panel.tsx'
-import type { CollaborationApi, CollaborationModelLevelsSnapshot } from '../../src/client/collaboration-api.ts'
+import type { CollaborationApi, CollaborationModelLevelsSnapshot, ModelEnableState } from '../../src/client/collaboration-api.ts'
+
+const COLLAPSED_STORAGE_KEY = 'router:model-levels:collapsed'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -34,6 +37,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => { root.unmount() })
   container.remove()
+  localStorage.clear()
   vi.restoreAllMocks()
 })
 
@@ -54,6 +58,9 @@ type FetchImpl = (input: string, init?: Readonly<{ method?: string; headers?: Re
 function makeFetch(opts: {
   snapshot?: CollaborationModelLevelsSnapshot
   concurrency?: { path: string; default: number; limits: Record<string, number>; active: Record<string, number> }
+  modelEnable?: ModelEnableState
+  modelEnableStatus?: number
+  modelEnablePutStatus?: number
   getStatus?: number
   putStatus?: number
 }): {
@@ -63,8 +70,43 @@ function makeFetch(opts: {
 } {
   const puts: Array<{ url: string; body: string }> = []
   const gets: string[] = []
+  let enableState: ModelEnableState = opts.modelEnable ?? {
+    providers: [],
+    disabled: { providers: [], models: [] },
+    status: 'ok',
+  }
   const fetchImpl = (async (input: string, init?: Readonly<{ method?: string; headers?: Record<string, string>; body?: string }>) => {
     const url = String(input)
+    if (url.endsWith('/model-enable/state')) {
+      if (init?.body !== undefined) {
+        puts.push({ url, body: init.body })
+        const status = opts.modelEnablePutStatus ?? 200
+        if (status < 200 || status >= 300) {
+          return { ok: false, status, json: async () => ({ ok: false, code: 'IO_ERROR', error: 'enable boom' }) }
+        }
+        const action = JSON.parse(init.body) as { action: string; provider: string; model?: string; enabled: boolean }
+        const view: ModelEnableState = {
+          providers: enableState.providers,
+          status: 'ok',
+          disabled: {
+            providers: action.action === 'set-provider'
+              ? (action.enabled ? enableState.disabled.providers.filter((id) => id !== action.provider) : [...new Set([...enableState.disabled.providers, action.provider])])
+              : enableState.disabled.providers,
+            models: action.action === 'set-model' && action.model !== undefined
+              ? (action.enabled ? enableState.disabled.models.filter((item) => !(item.provider === action.provider && item.model === action.model)) : [...enableState.disabled.models.filter((item) => !(item.provider === action.provider && item.model === action.model)), { provider: action.provider, model: action.model }])
+              : enableState.disabled.models,
+          },
+        }
+        enableState = view
+        return { ok: true, status: 200, json: async () => ({ ok: true, view }) }
+      }
+      gets.push(url)
+      const status = opts.modelEnableStatus ?? 200
+      if (status < 200 || status >= 300) {
+        return { ok: false, status, json: async () => ({ error: { code: 'NOT_FOUND', message: 'enable not ready' } }) }
+      }
+      return { ok: true, status, json: async () => ({ ok: true, ...enableState }) }
+    }
     if (init?.body !== undefined) {
       puts.push({ url, body: init.body })
       const status = opts.putStatus ?? 200
@@ -164,6 +206,33 @@ function makeApi(fetchImpl: FetchImpl): CollaborationApi {
       if (!res.ok || body.default === undefined) throw new Error(body.error?.message ?? `router: HTTP ${res.status}`)
       return { default: body.default, limits: body.limits ?? {} }
     }),
+    readModelEnableState: (async () => {
+      const res = await fetchImpl('/model-enable/state', { headers: { accept: 'application/json' } })
+      const body = await res.json() as { ok?: boolean } & ModelEnableState & { error?: { message?: string } }
+      if (!res.ok) throw new Error((body as { error?: { message?: string } })?.error?.message ?? `model-enable: HTTP ${res.status}`)
+      if (body.ok !== true || !Array.isArray(body.providers)) throw new Error('model-enable: state response missing view')
+      return { providers: body.providers, disabled: body.disabled, status: body.status } satisfies ModelEnableState
+    }),
+    saveModelEnableProvider: (async (provider: string, enabled: boolean) => {
+      const res = await fetchImpl('/model-enable/state', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'set-provider', provider, enabled }),
+      })
+      const body = await res.json() as { ok?: boolean; view?: ModelEnableState; error?: { message?: string } }
+      if (!res.ok || body.ok !== true || body.view === undefined) throw new Error(body.error?.message ?? `model-enable: HTTP ${res.status}`)
+      return body.view
+    }),
+    saveModelEnableModel: (async (provider: string, model: string, enabled: boolean) => {
+      const res = await fetchImpl('/model-enable/state', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'set-model', provider, model, enabled }),
+      })
+      const body = await res.json() as { ok?: boolean; view?: ModelEnableState; error?: { message?: string } }
+      if (!res.ok || body.ok !== true || body.view === undefined) throw new Error(body.error?.message ?? `model-enable: HTTP ${res.status}`)
+      return body.view
+    }),
     listRoleProblems: async () => [],
     listRecords: async () => [],
     readRecord: async () => ({ record: {}, path: '' }),
@@ -198,9 +267,49 @@ const CC = {
   active: { deepseek: 3, 'acp:zcode': 1 } as Record<string, number>,
 }
 
+/** key 型 provider 启用清单：只有 deepseek 是 key 型（acp:zcode / acp:qwen-office 是模型行插件家）。 */
+const ENABLE: ModelEnableState = {
+  providers: [{ id: 'deepseek', name: 'DeepSeek', models: [{ id: 'deepseek-chat', name: 'Chat' }, { id: 'deepseek-reasoner', name: 'Reasoner' }] }],
+  disabled: { providers: [], models: [{ provider: 'deepseek', model: 'deepseek-reasoner' }] },
+  status: 'ok',
+}
+
 /** 某个 provider 分组。 */
 function groupOf(provider: string): HTMLElement | null {
   return container.querySelector<HTMLElement>(`[data-router-model-levels-group][data-router-model-levels-provider="${provider}"]`)
+}
+
+/** 某个 provider 卡片上的启用开关（仅 key 型 provider 才有）。 */
+function providerToggle(provider: string): HTMLInputElement | null {
+  return groupOf(provider)?.querySelector<HTMLInputElement>(`input[data-router-model-enable-provider="${provider}"]`) ?? null
+}
+
+/** 某行上的模型启用勾选（仅 key 型 provider 才有）。 */
+function modelCheckbox(provider: string, model: string): HTMLInputElement | null {
+  return rowOf(provider, model)?.querySelector<HTMLInputElement>(`input[data-router-model-enable-model="${model}"][data-router-model-enable-model-provider="${provider}"]`) ?? null
+}
+
+/** 某个 provider 卡片的收起/展开按钮。 */
+function collapseButton(provider: string): HTMLButtonElement | null {
+  return groupOf(provider)?.querySelector<HTMLButtonElement>(`button[data-router-model-levels-collapse="${provider}"]`) ?? null
+}
+
+/** 点复选框（React 对 checkbox 的 onChange 走 click）。 */
+async function clickCheckbox(box: HTMLInputElement): Promise<void> {
+  await act(async () => {
+    box.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await Promise.resolve()
+  })
+  await flush()
+}
+
+/** 点普通按钮。 */
+async function clickButton(button: HTMLElement): Promise<void> {
+  await act(async () => {
+    button.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await Promise.resolve()
+  })
+  await flush()
 }
 
 /** 某个分组里的某个模型行。 */
@@ -473,7 +582,7 @@ describe('ModelLevelsPanel — 搜索、筛选与降级提示', () => {
   })
 
   it('刷新按钮重拉能力级别与并发两份快照', async () => {
-    const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC })
+    const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC, modelEnable: ENABLE })
     await mount(makeApi(f.fetch))
     const before = f.gets.length
     await act(async () => {
@@ -482,5 +591,176 @@ describe('ModelLevelsPanel — 搜索、筛选与降级提示', () => {
     })
     await flush()
     expect(f.gets.length).toBeGreaterThanOrEqual(before + 2)
+  })
+})
+
+describe('ModelLevelsPanel — key 型 provider 的启用开关与模型勾选', () => {
+  it('key 型卡片画启用开关与模型勾选（按禁用清单显示）；非 key 型 provider 一样都不画', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC, modelEnable: ENABLE })
+    await mount(makeApi(f.fetch))
+    // key 型（deepseek）：有开关、有模型勾选；模型按 disabled.models 显示。
+    expect(providerToggle('deepseek')).not.toBeNull()
+    expect(providerToggle('deepseek')!.checked).toBe(true)
+    expect(modelCheckbox('deepseek', 'deepseek-chat')!.checked).toBe(true)
+    expect(modelCheckbox('deepseek', 'deepseek-reasoner')!.checked).toBe(false)
+    // 模型行插件家（acp:zcode / acp:qwen-office）：不画启用开关，也不画模型勾选；其余控件照常。
+    expect(providerToggle('acp:zcode')).toBeNull()
+    expect(providerToggle('acp:qwen-office')).toBeNull()
+    expect(modelCheckbox('acp:zcode', 'glm-4.6')).toBeNull()
+    expect(modelCheckbox('acp:qwen-office', 'glm-4.6')).toBeNull()
+    expect(weightInput('acp:zcode', 'glm-4.6')).not.toBeNull()
+    expect(levelSelect('acp:zcode', 'glm-4.6')).not.toBeNull()
+    expect(collapseButton('acp:zcode')).not.toBeNull()
+    // 未接入可路由目录的组不画启用开关。
+    expect(providerToggle('')).toBeNull()
+  })
+
+  it('点 provider 启用开关 → POST 体 { action:"set-provider", provider, enabled:false }', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC, modelEnable: ENABLE })
+    await mount(makeApi(f.fetch))
+    await clickCheckbox(providerToggle('deepseek')!)
+    const puts = f.puts.filter((put) => put.url.endsWith('/model-enable/state'))
+    expect(puts).toHaveLength(1)
+    expect(JSON.parse(puts[0]!.body)).toEqual({ action: 'set-provider', provider: 'deepseek', enabled: false })
+    expect(providerToggle('deepseek')!.checked).toBe(false)
+  })
+
+  it('provider 被禁用时模型行勾选置灰但保留原值（不发请求）', async () => {
+    const f = makeFetch({
+      snapshot: SNAPSHOT,
+      concurrency: CC,
+      modelEnable: { ...ENABLE, disabled: { providers: ['deepseek'], models: [{ provider: 'deepseek', model: 'deepseek-reasoner' }] } },
+    })
+    await mount(makeApi(f.fetch))
+    expect(providerToggle('deepseek')!.checked).toBe(false)
+    // 模型行照常渲染；勾选置灰，值按模型级禁用清单保留。
+    const chat = modelCheckbox('deepseek', 'deepseek-chat')!
+    const reasoner = modelCheckbox('deepseek', 'deepseek-reasoner')!
+    expect(chat.disabled).toBe(true)
+    expect(chat.checked).toBe(true)
+    expect(reasoner.disabled).toBe(true)
+    expect(reasoner.checked).toBe(false)
+  })
+
+  it('点模型勾选 → POST 体 { action:"set-model", provider, model, enabled:true }', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC, modelEnable: ENABLE })
+    await mount(makeApi(f.fetch))
+    await clickCheckbox(modelCheckbox('deepseek', 'deepseek-reasoner')!)
+    const puts = f.puts.filter((put) => put.url.endsWith('/model-enable/state'))
+    expect(puts).toHaveLength(1)
+    expect(JSON.parse(puts[0]!.body)).toEqual({ action: 'set-model', provider: 'deepseek', model: 'deepseek-reasoner', enabled: true })
+    expect(modelCheckbox('deepseek', 'deepseek-reasoner')!.checked).toBe(true)
+  })
+
+  it('/model-enable/state 读取失败 → 面板提示与重试可用，Router 数据照常显示，不画启用控件', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC, modelEnableStatus: 500 })
+    await mount(makeApi(f.fetch))
+    expect(container.querySelector('[data-router-model-enable-error]')).not.toBeNull()
+    expect(container.textContent).toContain('启用状态读取失败')
+    expect(providerToggle('deepseek')).toBeNull()
+    expect(modelCheckbox('deepseek', 'deepseek-chat')).toBeNull()
+    // Router 自己的数据不受影响：分组与行照常。
+    expect(container.querySelectorAll('[data-router-model-levels-group]')).toHaveLength(4)
+    expect(rowOf('deepseek', 'deepseek-chat')).not.toBeNull()
+    expect(rowOf('acp:zcode', 'glm-4.6')).not.toBeNull()
+  })
+
+  it('启用开关保存失败：回滚（勾选回到原值）、卡片标 failed 可重试', async () => {
+    const baseFetch = makeFetch({ snapshot: SNAPSHOT, concurrency: CC, modelEnable: ENABLE }).fetch
+    let failPut = true
+    const flakyFetch = (async (input: string, init?: Readonly<{ method?: string; headers?: Record<string, string>; body?: string }>) => {
+      if (init?.body !== undefined && String(input).endsWith('/model-enable/state') && failPut) {
+        return { ok: false, status: 500, json: async () => ({ ok: false, code: 'E', error: 'enable boom' }) }
+      }
+      return baseFetch(input, init)
+    }) as FetchImpl
+    const puts: Array<{ url: string; body: string }> = []
+    await mount(makeApi((async (input: string, init?: Readonly<{ method?: string; headers?: Record<string, string>; body?: string }>) => {
+      if (init?.body !== undefined) puts.push({ url: String(input), body: init.body })
+      return flakyFetch(input, init)
+    }) as FetchImpl))
+    await clickCheckbox(providerToggle('deepseek')!)
+    // 回滚：开关回到启用；卡片标红可重试。
+    expect(providerToggle('deepseek')!.checked).toBe(true)
+    expect(groupOf('deepseek')!.querySelector('[data-router-model-enable-provider-failed]')).not.toBeNull()
+    // 失败只影响这一处：级别 / 权重控件照常，别的卡片不受影响。
+    expect(levelSelect('deepseek', 'deepseek-chat')).not.toBeNull()
+    expect(groupOf('acp:zcode')!.querySelector('[data-router-model-enable-provider-failed]')).toBeNull()
+    failPut = false
+    await clickCheckbox(providerToggle('deepseek')!)
+    expect(providerToggle('deepseek')!.checked).toBe(false)
+    expect(groupOf('deepseek')!.querySelector('[data-router-model-enable-provider-failed]')).toBeNull()
+  })
+
+  it('模型启用保存失败：该行勾选回滚、行标 failed 可重试', async () => {
+    const baseFetch = makeFetch({ snapshot: SNAPSHOT, concurrency: CC, modelEnable: ENABLE }).fetch
+    let failPut = true
+    const flakyFetch = (async (input: string, init?: Readonly<{ method?: string; headers?: Record<string, string>; body?: string }>) => {
+      if (init?.body !== undefined && String(input).endsWith('/model-enable/state') && failPut) {
+        return { ok: false, status: 500, json: async () => ({ ok: false, code: 'E', error: 'enable boom' }) }
+      }
+      return baseFetch(input, init)
+    }) as FetchImpl
+    await mount(makeApi(flakyFetch))
+    await clickCheckbox(modelCheckbox('deepseek', 'deepseek-reasoner')!)
+    const row = rowOf('deepseek', 'deepseek-reasoner')!
+    expect(modelCheckbox('deepseek', 'deepseek-reasoner')!.checked).toBe(false)
+    expect(row.querySelector('[data-router-model-enable-save-failed]')).not.toBeNull()
+    expect(modelCheckbox('deepseek', 'deepseek-reasoner')!.getAttribute('aria-invalid')).toBe('true')
+    // 同卡片其它行不受影响。
+    expect(rowOf('deepseek', 'deepseek-chat')!.querySelector('[data-router-model-enable-save-failed]')).toBeNull()
+    failPut = false
+    await clickCheckbox(modelCheckbox('deepseek', 'deepseek-reasoner')!)
+    expect(modelCheckbox('deepseek', 'deepseek-reasoner')!.checked).toBe(true)
+    expect(rowOf('deepseek', 'deepseek-reasoner')!.querySelector('[data-router-model-enable-save-failed]')).toBeNull()
+  })
+})
+
+describe('ModelLevelsPanel — 卡片收起/展开（localStorage 记忆）', () => {
+  it('收起后不渲染该卡片的模型行、不发任何请求；展开后恢复', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC, modelEnable: ENABLE })
+    await mount(makeApi(f.fetch))
+    expect(groupOf('deepseek')!.querySelectorAll('[data-router-model-levels-row]')).toHaveLength(2)
+    const putsBefore = f.puts.length
+    const getsBefore = f.gets.length
+    await clickButton(collapseButton('deepseek')!)
+    // 不渲染模型行；标题行（占用/上限、并发输入、开关）还在。
+    expect(groupOf('deepseek')!.querySelectorAll('[data-router-model-levels-row]')).toHaveLength(0)
+    expect(providerToggle('deepseek')).not.toBeNull()
+    expect(groupOf('deepseek')!.querySelector<HTMLInputElement>('input[data-router-model-levels-limit]')).not.toBeNull()
+    expect(collapseButton('deepseek')!.textContent).toBe('展开')
+    // 没有发出任何请求。
+    expect(f.puts.length).toBe(putsBefore)
+    expect(f.gets.length).toBe(getsBefore)
+    // 其它卡片不受影响。
+    expect(groupOf('acp:zcode')!.querySelectorAll('[data-router-model-levels-row]')).toHaveLength(1)
+    // 展开后恢复。
+    await clickButton(collapseButton('deepseek')!)
+    expect(groupOf('deepseek')!.querySelectorAll('[data-router-model-levels-row]')).toHaveLength(2)
+  })
+
+  it('收起状态写入 localStorage（router 前缀键），重新打开面板按记忆恢复；没记忆默认展开', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC, modelEnable: ENABLE })
+    // 没记忆 → 默认展开。
+    await mount(makeApi(f.fetch))
+    expect(groupOf('deepseek')!.querySelectorAll('[data-router-model-levels-row]')).toHaveLength(2)
+    await clickButton(collapseButton('deepseek')!)
+    expect(localStorage.getItem(COLLAPSED_STORAGE_KEY)).toBe(JSON.stringify(['deepseek']))
+    // 重新挂载（模拟重开面板）：按记忆恢复收起。
+    await act(async () => { root.render(createElement(ModelLevelsPanel, { api: makeApi(f.fetch) })) })
+    await flush()
+    expect(groupOf('deepseek')!.querySelectorAll('[data-router-model-levels-row]')).toHaveLength(0)
+    expect(collapseButton('deepseek')!.textContent).toBe('展开')
+    // 展开后记忆更新（移出收起清单）。
+    await clickButton(collapseButton('deepseek')!)
+    expect(localStorage.getItem(COLLAPSED_STORAGE_KEY)).toBe(JSON.stringify([]))
+    expect(groupOf('deepseek')!.querySelectorAll('[data-router-model-levels-row]')).toHaveLength(2)
+  })
+
+  it('localStorage 里损坏的记忆按默认展开处理，不崩', async () => {
+    localStorage.setItem(COLLAPSED_STORAGE_KEY, '{not json')
+    const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC, modelEnable: ENABLE })
+    await mount(makeApi(f.fetch))
+    expect(groupOf('deepseek')!.querySelectorAll('[data-router-model-levels-row]')).toHaveLength(2)
   })
 })

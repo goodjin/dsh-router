@@ -7,11 +7,19 @@
  *  - 权重是 **provider + model** 的属性：同一模型在不同家可以不同；保存发
  *    `{ provider, model, weight }`。
  *
- * 界面结构（用户口径：provider + model 列表）：
- *  - 外层按 provider 分区（顺序 = entries 里 providers 出现的顺序），每个分组一个标题行；
- *  - 标题行：provider 名 + 当前占用/上限（满了标红注「满」）+ 该家并发数输入（{ provider, limit }）；
- *  - 分组内每个模型一行：模型名/模型 id + 该家权重输入 + 能力级别下拉；
+ * 界面结构（用户口径 2026-12-09 起：一屏 provider 卡片，不再拆上下两个面板）：
+ *  - 每个 provider 一张卡片；标题行 = provider 名 + 启用开关（仅 key 型）+ 当前占用/上限
+ *    （满了标红注「满」）+ 该家并发数输入（{ provider, limit }）+ 收起/展开按钮；
+ *  - 卡片体内每个模型一行：模型勾选（仅 key 型 provider 有）+ 模型名/模型 id +
+ *    该家权重输入 + 能力级别下拉；
  *  - 顶部保留一处默认并发上限（{ default }）。
+ *  - 卡片收起状态记在 localStorage（router 前缀键），打开时按记忆恢复，没记忆默认展开；
+ *    收起时不渲染模型行、不发任何请求。
+ *
+ * key 型 provider 启用清单来自宿主 dsh-model-enable 插件（同源 GET/POST /model-enable/state，
+ * 不引它的包）：disabled 是禁用清单；provider 出现在它的 providers 里 = key 型，才画启用开关
+ * 与模型勾选；十二家模型行插件的 provider 不画这两样，其余控件照常。provider 被禁用时其模型行
+ * 勾选置灰但保留原值。该接口失败只影响这部分控件（卡片上提示），不拖垮 Router 自己的数据。
  *
  * 数据源 = GET /router/collaboration/model-levels 快照（每行带 providers 与 weights），
  * 并发数据来自 GET /router/collaboration/provider-concurrency。乐观更新，失败回滚并标 failed。
@@ -20,7 +28,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 
-import type { CollaborationApi, CollaborationModelLevelsSnapshot, CollaborationProviderConcurrencySnapshot } from './collaboration-api.ts'
+import type { CollaborationApi, CollaborationModelLevelsSnapshot, CollaborationProviderConcurrencySnapshot, ModelEnableState } from './collaboration-api.ts'
 
 const PANEL_ID = 'router-model-levels'
 const ORDER = 200
@@ -30,6 +38,9 @@ const WEIGHT_MIN = 0
 const WEIGHT_MAX = 10
 const CONCURRENCY_MIN = 1
 const CONCURRENCY_MAX = 64
+
+/** 收起状态（收起的 provider id 清单）记在浏览器本地；键名带 router 前缀。 */
+const COLLAPSED_STORAGE_KEY = 'router:model-levels:collapsed'
 
 /** 面板向宿主 slots 注册的最小面（与 model-enable 同款）。 */
 export interface SlotFace {
@@ -66,6 +77,32 @@ interface WeightRowState {
 interface ConcurrencyState {
   state?: 'saving' | 'failed'
   reason?: string
+}
+
+/** key 型启用开关的保存状态（provider 级 / 模型级）：saving 或失败原因。 */
+interface EnableSaveState {
+  state?: 'saving' | 'failed'
+  reason?: string
+}
+
+/** 读收起状态：localStorage 里 JSON 数组；读不到 / 损坏 → 空（默认全展开）。 */
+function readCollapsed(): Set<string> {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_STORAGE_KEY)
+    if (raw === null) return new Set()
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return new Set()
+    return new Set(parsed.filter((item): item is string => typeof item === 'string'))
+  } catch {
+    return new Set()
+  }
+}
+
+/** 写收起状态（损坏 / 不可写就放弃，不影响界面）。 */
+function writeCollapsed(collapsed: ReadonlySet<string>): void {
+  try {
+    localStorage.setItem(COLLAPSED_STORAGE_KEY, JSON.stringify([...collapsed]))
+  } catch { /* 本地记忆只是体验，写不进就算了。 */ }
 }
 
 const LEVEL_FILTERS = ['all', 'high', 'medium', 'low'] as const
@@ -198,6 +235,16 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
   const [concurrencyState, setConcurrencyState] = useState<ConcurrencyState>({})
   // provider 显示名（模型目录里有就用名字，没有回落 id）；只影响展示。
   const [providerNames, setProviderNames] = useState<Record<string, string>>({})
+  // key 型 provider 启用清单（宿主 dsh-model-enable 插件，/model-enable/state）。
+  // disabled 是禁用清单；只影响卡片上的启用开关与模型勾选，失败不拖垮其余数据。
+  const [enableState, setEnableState] = useState<ModelEnableState | undefined>(undefined)
+  const [enableError, setEnableError] = useState<string | null>(null)
+  const [disabledProviders, setDisabledProviders] = useState<ReadonlySet<string>>(() => new Set<string>())
+  const [disabledModels, setDisabledModels] = useState<ReadonlySet<string>>(() => new Set<string>())
+  const [enableProviderState, setEnableProviderState] = useState<Record<string, EnableSaveState>>({})
+  const [enableModelStates, setEnableModelStates] = useState<Record<string, EnableSaveState>>({})
+  // 卡片收起状态（localStorage 记忆，没记忆默认展开）；收起时不渲染模型行、不发请求。
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(readCollapsed)
 
   // 拉快照（用户可见的打开动作 + 刷新）；失败可见、不冒充空。
   const reload = useCallback(async (): Promise<void> => {
@@ -235,6 +282,109 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
   }, [props.api])
 
   useEffect(() => { void reloadConcurrency() }, [reloadConcurrency])
+
+  // 拉启用清单（失败可见但不拖垮其余数据：只是不画启用开关与模型勾选）。
+  const reloadModelEnable = useCallback(async (): Promise<void> => {
+    try {
+      const state = await props.api.readModelEnableState()
+      setEnableState(state)
+      setDisabledProviders(new Set(state.disabled.providers))
+      setDisabledModels(new Set(state.disabled.models.map((item) => weightKey(item.provider, item.model))))
+      setEnableError(null)
+      // 重拉后以新视图为准：清掉已落定的保存中状态；失败行保留提示（值已回滚）。
+      const keepFailed = (prev: Record<string, EnableSaveState>): Record<string, EnableSaveState> => {
+        const next: Record<string, EnableSaveState> = {}
+        for (const [key, value] of Object.entries(prev)) if (value.state === 'failed') next[key] = value
+        return next
+      }
+      setEnableProviderState(keepFailed)
+      setEnableModelStates(keepFailed)
+    } catch (error) {
+      setEnableError(error instanceof Error ? error.message : String(error))
+    }
+  }, [props.api])
+
+  useEffect(() => { void reloadModelEnable() }, [reloadModelEnable])
+
+  /** key 型 provider 集合（出现在 /model-enable/state 的 providers 里）。 */
+  const keyProviders = useMemo(
+    () => new Set((enableState?.providers ?? []).map((provider) => provider.id)),
+    [enableState],
+  )
+
+  /** 收起/展开一张卡片：写 localStorage，收起时不渲染模型行、不发请求。 */
+  const toggleCollapsed = useCallback((provider: string): void => {
+    setCollapsed((prev) => {
+      const next = new Set(prev)
+      if (prev.has(provider)) next.delete(provider)
+      else next.add(provider)
+      writeCollapsed(next)
+      return next
+    })
+  }, [])
+
+  /** 开关某家 key 型 provider：乐观更新 → POST { action:'set-provider', provider, enabled } → 失败回滚 + 标 failed。 */
+  const saveProviderEnabled = useCallback(async (provider: string, enabled: boolean): Promise<void> => {
+    const wasDisabled = disabledProviders.has(provider)
+    setEnableProviderState((prev) => ({ ...prev, [provider]: { state: 'saving' } }))
+    setDisabledProviders((prev) => {
+      const next = new Set(prev)
+      if (enabled) next.delete(provider)
+      else next.add(provider)
+      return next
+    })
+    try {
+      await props.api.saveModelEnableProvider(provider, enabled)
+      setEnableProviderState((prev) => {
+        const next = { ...prev }
+        delete next[provider]
+        return next
+      })
+    } catch (error) {
+      setDisabledProviders((prev) => {
+        const next = new Set(prev)
+        if (wasDisabled) next.add(provider)
+        else next.delete(provider)
+        return next
+      })
+      setEnableProviderState((prev) => ({
+        ...prev,
+        [provider]: { state: 'failed', reason: error instanceof Error ? error.message : String(error) },
+      }))
+    }
+  }, [props.api, disabledProviders])
+
+  /** 开关某家某模型的启用：乐观更新 → POST { action:'set-model', provider, model, enabled } → 失败回滚 + 标 failed。 */
+  const saveModelEnabled = useCallback(async (provider: string, model: string, enabled: boolean): Promise<void> => {
+    const key = weightKey(provider, model)
+    const wasDisabled = disabledModels.has(key)
+    setEnableModelStates((prev) => ({ ...prev, [key]: { state: 'saving' } }))
+    setDisabledModels((prev) => {
+      const next = new Set(prev)
+      if (enabled) next.delete(key)
+      else next.add(key)
+      return next
+    })
+    try {
+      await props.api.saveModelEnableModel(provider, model, enabled)
+      setEnableModelStates((prev) => {
+        const next = { ...prev }
+        delete next[key]
+        return next
+      })
+    } catch (error) {
+      setDisabledModels((prev) => {
+        const next = new Set(prev)
+        if (wasDisabled) next.add(key)
+        else next.delete(key)
+        return next
+      })
+      setEnableModelStates((prev) => ({
+        ...prev,
+        [key]: { state: 'failed', reason: error instanceof Error ? error.message : String(error) },
+      }))
+    }
+  }, [props.api, disabledModels])
 
   // provider 显示名：模型目录同一份；拿不到不影响配置，回落 provider id。
   useEffect(() => {
@@ -400,7 +550,7 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
           type="button"
           data-router-model-levels-refresh
           style={SELECT_STYLE}
-          onClick={() => { void reload(); void reloadConcurrency() }}
+          onClick={() => { void reload(); void reloadConcurrency(); void reloadModelEnable() }}
         >
           刷新
         </button>
@@ -448,6 +598,13 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
         </div>
       ) : null}
 
+      {enableError !== null ? (
+        <div data-router-model-enable-error role="alert" style={NOTICE_STYLE}>
+          <span style={{ flex: 1 }}>key 型 provider 启用状态读取失败（启用开关与模型勾选暂不可用）：{enableError}</span>
+          <button type="button" data-router-model-enable-retry style={SELECT_STYLE} onClick={() => { void reloadModelEnable() }}>重试</button>
+        </div>
+      ) : null}
+
       {snapshot === undefined && loadError === null
         ? <div data-router-model-levels-loading style={{ ...MUTED_STYLE, marginTop: 8 }}>加载中…</div>
         : null}
@@ -491,6 +648,11 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
           const limit = routable && concurrency !== undefined ? (concurrency.limits[provider] ?? concurrency.default) : undefined
           const active = routable && concurrency !== undefined ? (concurrency.active[provider] ?? 0) : 0
           const full = limit !== undefined && active >= limit
+          // key 型 provider（出现在 /model-enable/state 的 providers 里）才画启用开关与模型勾选。
+          const keyProvider = routable && keyProviders.has(provider)
+          const providerDisabled = disabledProviders.has(provider)
+          const enableSave = enableProviderState[provider]
+          const cardCollapsed = collapsed.has(provider)
           return (
             <div
               key={`group-${provider}`}
@@ -500,6 +662,19 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
             >
               <div data-router-model-levels-provider-row style={PROVIDER_ROW_STYLE}>
                 <span data-router-model-levels-provider-name style={{ flex: 1, fontWeight: 600 }}>{label}</span>
+                {keyProvider ? (
+                  <input
+                    type="checkbox"
+                    data-router-model-enable-provider={provider}
+                    aria-label={`启用（${label}）`}
+                    aria-invalid={enableSave?.state === 'failed'}
+                    title="key 型 provider 的启用开关（写入宿主模型启用清单）"
+                    checked={!providerDisabled}
+                    disabled={enableSave?.state === 'saving'}
+                    onChange={(event) => { void saveProviderEnabled(provider, event.currentTarget.checked) }}
+                    style={{ flex: 'none' }}
+                  />
+                ) : null}
                 {limit !== undefined ? (
                   <>
                     <span
@@ -536,8 +711,24 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
                     />
                   </>
                 ) : null}
+                <button
+                  type="button"
+                  data-router-model-levels-collapse={provider}
+                  aria-expanded={!cardCollapsed}
+                  aria-label={`${cardCollapsed ? '展开' : '收起'}（${label}）`}
+                  title={cardCollapsed ? '展开卡片（收起状态记在浏览器本地）' : '收起卡片（收起状态记在浏览器本地）'}
+                  style={SELECT_STYLE}
+                  onClick={() => { toggleCollapsed(provider) }}
+                >
+                  {cardCollapsed ? '展开' : '收起'}
+                </button>
               </div>
-              {group.entries.map((entry) => {
+              {keyProvider && enableSave?.state === 'failed' ? (
+                <div data-router-model-enable-provider-failed role="alert" style={{ ...MUTED_STYLE, color: '#b91c1c', paddingBottom: 2 }}>
+                  启用开关保存失败，已回滚：{enableSave.reason}
+                </div>
+              ) : null}
+              {cardCollapsed ? null : group.entries.map((entry) => {
                 const level = levelRows[entry.model]?.level ?? entry.level
                 const source = levelRows[entry.model]?.source ?? entry.source
                 const levelState = levelRows[entry.model]?.state
@@ -546,6 +737,8 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
                 const weightState = weightRows[weightKeyOfRow]
                 const weight = weightState?.weight ?? weightOf(entry, provider)
                 const providerSuffix = routable ? ` · ${label}` : ''
+                const enableModelKey = weightKey(provider, entry.model)
+                const enableModelState = enableModelStates[enableModelKey]
                 return (
                   <div
                     key={`row-${provider}-${entry.model}`}
@@ -556,6 +749,20 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
                     data-router-model-levels-source={source}
                     style={ROW_STYLE}
                   >
+                    {keyProvider ? (
+                      <input
+                        type="checkbox"
+                        data-router-model-enable-model={entry.model}
+                        data-router-model-enable-model-provider={provider}
+                        aria-label={`启用模型（${entry.modelName}${providerSuffix}）`}
+                        aria-invalid={enableModelState?.state === 'failed'}
+                        title={providerDisabled ? 'provider 已禁用，勾选保留原值' : '该家此模型的启用开关'}
+                        checked={!disabledModels.has(enableModelKey)}
+                        disabled={providerDisabled || enableModelState?.state === 'saving'}
+                        onChange={(event) => { void saveModelEnabled(provider, entry.model, event.currentTarget.checked) }}
+                        style={{ flex: 'none' }}
+                      />
+                    ) : null}
                     <span style={ROW_LABEL_STYLE}>
                       <span style={{ fontWeight: 500 }}>{entry.modelName}</span>
                       <span style={MUTED_STYLE}>（{entry.model}）</span>
@@ -593,6 +800,7 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
                     </select>
                     {levelState === 'failed' ? <span data-router-model-levels-save-failed role="alert" style={{ ...MUTED_STYLE, color: '#b91c1c' }}>保存失败，已回滚</span> : null}
                     {weightState?.state === 'failed' ? <span data-router-model-levels-weight-failed role="alert" style={{ ...MUTED_STYLE, color: '#b91c1c' }}>权重保存失败，已回滚</span> : null}
+                    {enableModelState?.state === 'failed' ? <span data-router-model-enable-save-failed role="alert" style={{ ...MUTED_STYLE, color: '#b91c1c' }}>启用保存失败，已回滚</span> : null}
                   </div>
                 )
               })}

@@ -28,6 +28,9 @@ export const COLLABORATION_API_MODEL_WEIGHTS_PATH = '/router/collaboration/model
 export const COLLABORATION_API_PROVIDER_CONCURRENCY_PATH = '/router/collaboration/provider-concurrency'
 export const COLLABORATION_API_ROLE_PROBLEMS_PATH = '/router/collaboration/role-problems'
 
+/** 宿主 dsh-model-enable 插件的同源接口（GET/POST /model-enable/state；不引它的包，直接走 fetch）。 */
+export const MODEL_ENABLE_STATE_PATH = '/model-enable/state'
+
 /**
  * GET /model-levels 快照（面板数据源；key-type 提供方也在此）。
  *
@@ -81,6 +84,13 @@ export interface CollaborationProviderConcurrencySnapshot {
 export interface CollaborationProviderConcurrencySaved {
   default: number
   limits: Record<string, number>
+}
+
+/** GET /model-enable/state 的视图（宿主 dsh-model-enable 插件；disabled 是禁用清单）。 */
+export interface ModelEnableState {
+  providers: Array<{ id: string; name: string; models: Array<{ id: string; name: string }> }>
+  disabled: { providers: string[]; models: Array<{ provider: string; model: string }> }
+  status: string
 }
 
 /** GET /role-problems 的一个坏角色文件条目。 */
@@ -141,6 +151,12 @@ export interface CollaborationApi {
   saveProviderConcurrencyDefault(value: number): Promise<CollaborationProviderConcurrencySaved>
   /** 设一家的并发上限；limit=null 回到默认。 */
   saveProviderConcurrencyLimit(provider: string, limit: number | null): Promise<CollaborationProviderConcurrencySaved>
+  /** 读宿主 key 型 provider 启用清单（dsh-model-enable 的 /model-enable/state）。 */
+  readModelEnableState(): Promise<ModelEnableState>
+  /** 开关某家 key 型 provider（POST {action:'set-provider'}）；失败抛错。 */
+  saveModelEnableProvider(provider: string, enabled: boolean): Promise<ModelEnableState>
+  /** 开关某家某模型的启用（POST {action:'set-model'}）；失败抛错。 */
+  saveModelEnableModel(provider: string, model: string, enabled: boolean): Promise<ModelEnableState>
   listRoleProblems(): Promise<CollaborationRoleProblem[]>
   readRouterPrompt(): Promise<string>
   saveRouterPrompt(text: string): Promise<string>
@@ -186,6 +202,32 @@ function errorFromBody(body: unknown, status: number): { code?: string; message:
     }
   }
   return { message: `router: HTTP ${status}` }
+}
+
+/** GET/POST /model-enable/state 应答体的校验与收形（GET 顶层即视图；POST 是 { ok, view } 或 { ok:false, code, error }）。 */
+function readModelEnableResponse(body: unknown): ModelEnableState {
+  if (body !== null && typeof body === 'object') {
+    const ok = (body as { ok?: unknown }).ok
+    if (ok === false) {
+      const code = (body as { code?: unknown }).code
+      const error = (body as { error?: unknown }).error
+      throw new CollaborationApiError(
+        typeof error === 'string' && error.length > 0 ? error : 'model-enable: request rejected',
+        typeof code === 'string' ? code : undefined,
+      )
+    }
+    const view = (body as { view?: unknown }).view
+    const candidate = view !== undefined ? view : body
+    if (
+      candidate !== null && typeof candidate === 'object'
+      && Array.isArray((candidate as { providers?: unknown }).providers)
+      && (candidate as { disabled?: unknown }).disabled !== null
+      && typeof (candidate as { disabled?: unknown }).disabled === 'object'
+    ) {
+      return candidate as ModelEnableState
+    }
+  }
+  throw new CollaborationApiError('model-enable: state response missing view')
 }
 
 export function createCollaborationApi(deps: CollaborationApiDeps = {}): CollaborationApi {
@@ -344,6 +386,29 @@ export function createCollaborationApi(deps: CollaborationApiDeps = {}): Collabo
         body: JSON.stringify({ provider, limit }),
       })
       return readConcurrencySaved(body)
+    },
+
+    async readModelEnableState() {
+      const body = await request(MODEL_ENABLE_STATE_PATH, { headers: { accept: 'application/json' } })
+      return readModelEnableResponse(body)
+    },
+
+    async saveModelEnableProvider(provider, enabled) {
+      const body = await request(MODEL_ENABLE_STATE_PATH, {
+        method: 'POST',
+        headers: { accept: 'application/json', 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'set-provider', provider, enabled }),
+      })
+      return readModelEnableResponse(body)
+    },
+
+    async saveModelEnableModel(provider, model, enabled) {
+      const body = await request(MODEL_ENABLE_STATE_PATH, {
+        method: 'POST',
+        headers: { accept: 'application/json', 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'set-model', provider, model, enabled }),
+      })
+      return readModelEnableResponse(body)
     },
 
     async listRoleProblems(): Promise<CollaborationRoleProblem[]> {
