@@ -545,6 +545,34 @@ describe('POST /roles models', () => {
   })
 })
 
+describe('GET model-levels：同一个模型不因大小写分裂成两条', () => {
+  it('目录里的 `glm-5.3` 与显式标签 `GLM-5.3` 归并成一条，档位取显式', async () => {
+    const dataDir = await freshDir()
+    const modelLevels = createModelLevelsStore(dataDir)
+    await modelLevels.set({ provider: 'acp:acp-zcode', model: 'GLM-5.3', level: 'low' })
+    const { invoke } = harness({
+      records: createRecordStore(dataDir),
+      roles: createRoleStore(dataDir),
+      modelLevels,
+      sessionController: () => ({
+        modelCatalog: async () => ({
+          default: { provider: 'deepseek', model: 'deepseek-chat' },
+          routableProviders: ['acp:acp-zcode'],
+          groups: [{ id: 'acp:acp-zcode', name: 'ZCode', models: [{ id: 'glm-5.3', name: 'GLM-5.3' }] }],
+          failures: [],
+        }),
+      }),
+    })
+    const res = await invoke('GET', COLLABORATION_MODEL_LEVELS_PATH)
+    const entries = (JSON.parse(res.body) as { entries: Array<{ provider: string; model: string; level: string; source: string; routable: boolean }> }).entries
+    const matched = entries.filter(entry => entry.provider === 'acp:acp-zcode' && entry.model.toLowerCase() === 'glm-5.3')
+    expect(matched).toHaveLength(1)
+    expect(matched[0]!.level).toBe('low')
+    expect(matched[0]!.source).toBe('explicit')
+    expect(matched[0]!.routable).toBe(true)
+  })
+})
+
 describe('插件侧统一路径 /model-levels/levels（别名）', () => {
   it('GET 与 PUT 都可用，且与 Router 主路径共用同一份存储', async () => {
     const dataDir = await freshDir()

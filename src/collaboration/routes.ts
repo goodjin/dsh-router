@@ -461,7 +461,9 @@ export function registerCollaborationRoutes(
       //   2) 显式标签：覆盖同键的目录条目（保留 routable 标志与名称），其余新增（routable=false）；
       //   3) 已安装 provider 的预填对：只补目录/显式都没有的键，routable 按是否在目录给。
       // 这样同一 (provider, model) 只出一条，不再出现「目录一条 + 显式一条」的重复。
-      const pairKey = (provider: string, model: string): string => `${provider}\0${model}`
+      // model 段按小写归并：目录发布的是上游 id（如 `glm-5.3`），显式标签/预填表里可能写成
+      // `GLM-5.3`。不归一就会出现「同一个模型两条、两处显示不同档」——这正是 2026-12-09 的现场。
+      const pairKey = (provider: string, model: string): string => `${provider}\0${model.trim().toLowerCase()}`
       // 目录键集合（用于判 routable）：目录里出现过的 (provider, model)。
       const catalogKeys = new Set<string>()
       // 已合并条目：key → 条目（带 routable）。
