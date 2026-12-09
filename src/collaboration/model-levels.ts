@@ -256,6 +256,29 @@ export function presetLevel(provider: string, model: string): ModelLevel | undef
   return MODEL_INDEX.get(key)
 }
 
+/** 模型级标签的保留 provider 键：一条记录代表「这个模型」，与哪家 provider 提供它无关。 */
+export const MODEL_WIDE_PROVIDER = '*'
+
+/** 规范化后的模型键（去空白 + 小写）：级别是模型的属性，大小写不该分裂成两条。 */
+export function modelKey(model: string): string {
+  return model.trim().toLowerCase()
+}
+
+/**
+ * 取某个模型的显式档位。先认 (provider, model) 精确项（历史数据、以及按家单独覆盖的场景），
+ * 再认模型级记录（provider = `*`）——后者正是「同一个模型只设一次、对哪家都生效」的载体。
+ */
+export function explicitLevelFor(
+  provider: string,
+  model: string,
+  explicit: ReadonlyMap<string, ModelLevel>,
+): ModelLevel | undefined {
+  const key = modelKey(model)
+  const exact = explicit.get(`${provider}\0${key}`) ?? explicit.get(`${provider}\0${model}`)
+  if (exact !== undefined) return exact
+  return explicit.get(`${MODEL_WIDE_PROVIDER}\0${key}`) ?? explicit.get(`${MODEL_WIDE_PROVIDER}\0${model}`)
+}
+
 /** 只读给测试与面板用：同一模型是否被配了两个档位（数据错误的护栏）。 */
 export function presetConflicts(): readonly string[] {
   const seen = new Map<string, ModelLevel>()

@@ -43,7 +43,7 @@ import {
   type ModelCatalogRead,
   type ModelListedLlm,
 } from './model-catalog.ts'
-import { effectiveLevelOf, presetPairs, type ModelLevel, type ModelLevelsRead } from './model-levels.ts'
+import { effectiveLevelOf, explicitLevelFor, MODEL_WIDE_PROVIDER, modelKey, presetPairs, type ModelLevel, type ModelLevelsRead } from './model-levels.ts'
 import type { QuotaService } from './quota.ts'
 import { shuffleCandidates } from './role-models.ts'
 import { isTripped, type BreakerTable } from './circuit-breaker.ts'
@@ -436,7 +436,8 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       try {
         const labels = await deps.modelLevels?.read()
         if (!labels?.problem && !labels?.problemIo) {
-          for (const entry of labels?.entries ?? []) explicitLevels.set(`${entry.provider}\0${entry.model}`, entry.level)
+          // 键里的 model 段小写归一：目录发布上游小写 id，标签可能写成大写，不归一就对不上。
+          for (const entry of labels?.entries ?? []) explicitLevels.set(`${entry.provider}\0${modelKey(entry.model)}`, entry.level)
         }
       } catch { /* 标签读失败按空表处理。 */ }
       const installed = new Set(catalog.read.routableProviders)
@@ -848,13 +849,16 @@ function levelMembers(
   }
   for (const key of explicitLevels.keys()) {
     const [provider, model] = key.split('\0')
+    // 模型级记录（provider = `*`）不是候选来源，只作为「这个模型该是哪一档」的依据，
+    // 由下面的 effectiveLevelOf 施加到目录里真实存在的模型上。
+    if (provider === MODEL_WIDE_PROVIDER) continue
     add(provider!, model!)
   }
   for (const preset of ['high', 'low'] as const) {
     for (const [provider, model] of presetPairs(preset)) if (installed.has(provider)) add(provider, model)
   }
   return [...pairs.values()].filter((pair) =>
-    effectiveLevelOf(pair.provider, pair.model, explicitLevels.get(`${pair.provider}\0${pair.model}`)).level === level)
+    effectiveLevelOf(pair.provider, pair.model, explicitLevelFor(pair.provider, pair.model, explicitLevels)).level === level)
 }
 
 /** 退让原因。 */
@@ -921,7 +925,7 @@ function buildLevelInfo(
   explicitLevels: ReadonlyMap<string, ModelLevel>,
 ): DispatchLevelResult {
   const first = picked.sequence[0]
-  const source = first === undefined ? 'default' : effectiveLevelOf(first.provider, first.model, explicitLevels.get(`${first.provider}\0${first.model}`)).source
+  const source = first === undefined ? 'default' : effectiveLevelOf(first.provider, first.model, explicitLevelFor(first.provider, first.model, explicitLevels)).source
   const info: DispatchLevelResult = { requested, used, source, note: used === requested ? `按「${fromLabel(used)}」派发` : `已退到「${fromLabel(used)}」派发` }
   if (fallbackView !== undefined) {
     const catalogSkipped = flattenCatalogSkipped(fallbackView.catalogView)
