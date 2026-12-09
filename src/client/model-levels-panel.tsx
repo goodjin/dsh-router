@@ -526,6 +526,9 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
     }
     for (const provider of Object.keys(concurrency?.limits ?? {})) push(provider)
     for (const provider of Object.keys(concurrency?.active ?? {})) push(provider)
+    // key 型 provider 即使此刻不在模型目录里（没配密钥 / 被隐藏 / 刚禁用），也要给它一张卡片：
+    // 否则「启用/隐藏」开关会随它的缺席一起消失，用户再也没法把它打开回来。
+    for (const provider of enableState?.providers ?? []) push(provider.id)
     const unfiltered = terms.length === 0 && levelFilter === 'all'
     return order
       .map((provider) => ({
@@ -538,7 +541,7 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
       }))
       // 有匹配行就画；没有模型条目的「并发专属家」在无筛选时也画（只有标题行，可设上限）。
       .filter((group) => group.entries.length > 0 || (unfiltered && group.provider !== UNROUTABLE_GROUP && !hasRoutable.has(group.provider)))
-  }, [snapshot, concurrency, entryVisible, terms, levelFilter])
+  }, [snapshot, concurrency, enableState, entryVisible, terms, levelFilter])
 
   const visibleRowCount = groups.reduce((total, group) => total + group.entries.length, 0)
 
@@ -649,7 +652,8 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
           const active = routable && concurrency !== undefined ? (concurrency.active[provider] ?? 0) : 0
           const full = limit !== undefined && active >= limit
           // key 型 provider（出现在 /model-enable/state 的 providers 里）才画启用开关与模型勾选。
-          const keyProvider = routable && keyProviders.has(provider)
+          // 这里**不要求它此刻可路由**：模型目录里暂时没有它时，用户反而更需要这个开关把它打开。
+          const keyProvider = keyProviders.has(provider)
           const providerDisabled = disabledProviders.has(provider)
           const enableSave = enableProviderState[provider]
           const cardCollapsed = collapsed.has(provider)

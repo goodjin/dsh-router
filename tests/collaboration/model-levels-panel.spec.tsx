@@ -764,3 +764,30 @@ describe('ModelLevelsPanel — 卡片收起/展开（localStorage 记忆）', ()
     expect(groupOf('deepseek')!.querySelectorAll('[data-router-model-levels-row]')).toHaveLength(2)
   })
 })
+
+describe('ModelLevelsPanel — key 型 provider 缺席模型目录时仍可开关', () => {
+  it('启用清单里的 provider 即使没有模型条目，也画卡片与启用开关（并标注未接入目录）', async () => {
+    // 现场：如果只在「模型目录里有的 provider」上画卡片，一个暂时不在目录里的 key 型 provider
+    // 会连同它的启用开关一起消失，用户再也没法把它打开回来。
+    const SNAPSHOT_WITHOUT_KEY: CollaborationModelLevelsSnapshot = {
+      path: '/tmp/model-levels.json',
+      catalogUnavailable: false,
+      problem: undefined,
+      entries: [
+        { provider: 'deepseek', providers: ['deepseek'], providerName: 'DeepSeek', model: 'deepseek-chat', modelName: 'Chat', level: 'medium', source: 'preset', weight: 5, weights: { deepseek: 5 }, routable: true },
+      ],
+    }
+    const ENABLE = {
+      providers: [{ id: 'iquest', name: 'IQuest', models: [{ id: 'IQuest-Q1', name: 'IQuest-Q1' }] }],
+      disabled: { providers: [] as string[], models: [] as Array<{ provider: string; model: string }> },
+      status: 'ok' as const,
+    }
+    const f = makeFetch({ snapshot: SNAPSHOT_WITHOUT_KEY, concurrency: { path: '/tmp/cc.json', default: 5, limits: {}, active: {} }, modelEnable: ENABLE })
+    await mount(makeApi(f.fetch))
+    const card = container.querySelector('[data-router-model-levels-provider="iquest"]')
+    expect(card).toBeTruthy()
+    const toggle = card!.querySelector('input[data-router-model-enable-provider="iquest"]') as HTMLInputElement
+    expect(toggle).toBeTruthy()
+    expect(toggle.checked).toBe(true)
+  })
+})
