@@ -168,7 +168,7 @@ describe('角色职责进系统提示词', () => {
       }),
       subagents: {
         async startActivation(request) {
-          promptText = (request.request.prompt[0] as { text: string }).text
+          promptText = ((request.request?.prompt ?? request.prompt ?? [])[0] as { text: string }).text
           return { childId: 'child-arch' }
         },
       },

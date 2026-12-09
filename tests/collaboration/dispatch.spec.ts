@@ -486,8 +486,8 @@ describe('dispatch role models', () => {
     const taskId = await makeTask(records)
     const seen: Array<Record<string, unknown>> = []
     const subagents = {
-      async startActivation(input: { request: { agentOptions?: Record<string, unknown> } }) {
-        if (input.request.agentOptions !== undefined) seen.push(input.request.agentOptions)
+      async startActivation(input: { request?: { agentOptions?: Record<string, unknown> } | undefined; provider?: string; label?: string; agentOptions?: Record<string, unknown> }) {
+        if (input.request?.agentOptions !== undefined) seen.push(input.request?.agentOptions)
         return { childId: `child-${seen.length}` }
       },
     }
@@ -519,10 +519,10 @@ describe('dispatch role models', () => {
     })
     const taskId = await makeTask(records)
     const runs = new Map<string, { parentSessionId: string; sequence: Array<{ provider: string; model: string }> }>()
-    let request: { agentOptions?: Record<string, unknown>; prompt: Array<{ text: string }> } | undefined
+    let request: { agentOptions?: Record<string, unknown>; prompt?: Array<{ text: string }>; parent?: unknown; maxDepth?: number } | undefined
     const subagents = {
-      async startActivation(input: { request: { agentOptions?: Record<string, unknown>; prompt: Array<{ text: string }> } }) {
-        request = input.request
+      async startActivation(input: { request?: { agentOptions?: Record<string, unknown>; prompt: Array<{ text: string }> } | undefined; provider?: string }) {
+        request = input.request ?? { agentOptions: (input as { agentOptions?: AgentOptions }).agentOptions, prompt: (input as { prompt?: unknown }).prompt as never, parent: (input as { parent?: unknown }).parent, maxDepth: (input as { maxDepth?: number }).maxDepth }
         return { childId: 'child-model' }
       },
     }
@@ -534,10 +534,10 @@ describe('dispatch role models', () => {
     // 洗牌：random=0 → j=0, 交换 [0] 和 [1] → [openai, deepseek]
     expect(request?.agentOptions).toEqual({ provider: 'openai', model: 'gpt-4.1', reasoningEffort: 'medium' })
     expect(Object.keys(request!.agentOptions!)).toEqual(['provider', 'model', 'reasoningEffort'])
-    expect(request?.prompt[0]!.text).not.toContain('dsh-router:models')
-    expect(request?.prompt[0]!.text).not.toContain('openai')
+    expect(request?.prompt?.[0]?.text).not.toContain('dsh-router:models')
+    expect(request?.prompt?.[0]?.text).not.toContain('openai')
     // 职责不在初始指令里（它进的是子会话的系统提示词）。
-    expect(request?.prompt[0]!.text).not.toContain('只写职责')
+    expect(request?.prompt?.[0]?.text).not.toContain('只写职责')
     expect(result.model).toEqual({ provider: 'openai', model: 'gpt-4.1' })
     expect(runs.get('child-model')?.parentSessionId).toBe('parent-9')
     expect(runs.get('child-model')?.sequence).toEqual([
@@ -576,8 +576,8 @@ describe('dispatch role models', () => {
     const runs = new Map<string, { sequence: Array<{ provider: string; model: string }> }>()
     let agentOptions: AgentOptions | undefined
     const subagents = {
-      async startActivation(input: { request: { agentOptions?: AgentOptions } }) {
-        agentOptions = input.request.agentOptions
+      async startActivation(input: { request?: {  agentOptions?: AgentOptions  } | undefined; provider?: string; label?: string }) {
+        agentOptions = input.request?.agentOptions ?? (input as { agentOptions?: AgentOptions }).agentOptions
         return { childId: 'child-rotated' }
       },
     }
@@ -616,8 +616,8 @@ describe('dispatch role models', () => {
         random: () => value,
         modelCatalog: dispatchableCatalog([['g1', 'm1'], ['g1', 'm2'], ['g1', 'm3']]),
         subagents: {
-          async startActivation(input: { request: { agentOptions?: AgentOptions } }) {
-            agentOptions = input.request.agentOptions
+          async startActivation(input: { request?: {  agentOptions?: AgentOptions  } | undefined; provider?: string; label?: string }) {
+            agentOptions = input.request?.agentOptions ?? (input as { agentOptions?: AgentOptions }).agentOptions
             return { childId: `child-k${k}` }
         },
         },
@@ -653,8 +653,8 @@ describe('dispatch role models', () => {
       roles,
       childModelRuns: runs as never,
       subagents: {
-        async startActivation(input: { request: { agentOptions?: AgentOptions } }) {
-          agentOptions = input.request.agentOptions
+        async startActivation(input: { request?: {  agentOptions?: AgentOptions  } | undefined; provider?: string; label?: string }) {
+          agentOptions = input.request?.agentOptions ?? (input as { agentOptions?: AgentOptions }).agentOptions
           return { childId: 'child-default-random' }
         },
       },
@@ -797,10 +797,10 @@ describe('dispatch circuit breaker — 熔断中的候选被跳过，全熔断�
     await roles.save({ name: '执行者', description: '职责', models })
     const taskId = await makeTask(records)
     const breakers: BreakerTable = new Map()
-    let request: { agentOptions?: Record<string, unknown> } | undefined
+    let request: { agentOptions?: Record<string, unknown>; prompt?: unknown; parent?: unknown; maxDepth?: number } | undefined
     const subagents = {
-      async startActivation(input: { request: { agentOptions?: Record<string, unknown> } }) {
-        request = input.request
+      async startActivation(input: { request?: {  agentOptions?: Record<string, unknown>  } | undefined; provider?: string; label?: string }) {
+        request = input.request ?? { agentOptions: (input as { agentOptions?: AgentOptions }).agentOptions, prompt: (input as { prompt?: unknown }).prompt as never, parent: (input as { parent?: unknown }).parent, maxDepth: (input as { maxDepth?: number }).maxDepth }
         return { childId: 'child-breaker' }
       },
     }
