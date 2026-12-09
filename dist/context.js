@@ -209,6 +209,9 @@ const BARE_ABSOLUTE_RE = new RegExp(String.raw`^\s*(?<value>${ISO_TIMESTAMP_PATT
 *  0.2.1 与 0.2.2 皆然），缺 signal 直接 TypeError。优先用调用方 turn 的 exec.signal；
 *  缺席时兜底插件级 controller（同 agent-kernel D2），保证任何宿主下都传真实 AbortSignal。 */
 const dispatchLifetime = new AbortController();
+/** 目录读取超时（毫秒）：整份目录逐模型 resolveModelInfo 很贵，5 秒上限（D7）。 */
+/** 并发名额看门狗：子会话这么久还没落定就强制释放名额（防永久占用，不是正常判定逻辑）。 */
+const CONCURRENCY_WATCHDOG_MS = 7200 * 1e3;
 
 //#endregion
 //#region src/collaboration/tools.ts

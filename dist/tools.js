@@ -1041,8 +1041,21 @@ function buildDispatchTool(deps) {
 			const childId = startedActivation.childId;
 			if (release !== void 0) {
 				const pending = startedActivation.result;
-				if (pending !== void 0 && typeof pending.then === "function") pending.then(() => release(), () => release());
-				else release();
+				if (pending !== void 0 && typeof pending.then === "function") {
+					let released = false;
+					const releaseOnce = () => {
+						if (released) return;
+						released = true;
+						if (timer !== void 0) clearTimeout(timer);
+						release();
+					};
+					const timer = setTimeout(() => {
+						console.warn(`[dsh-router] 并发名额看门狗触发：${first?.provider}/${first?.model} 的子会话在 ${Math.round(CONCURRENCY_WATCHDOG_MS / 6e4)} 分钟内没有落定，已强制释放该名额`);
+						releaseOnce();
+					}, CONCURRENCY_WATCHDOG_MS);
+					if (typeof timer.unref === "function") timer.unref();
+					pending.then(releaseOnce, releaseOnce);
+				} else release();
 			}
 			if (first !== void 0 && deps.childModelRuns !== void 0) {
 				const parentSessionId = agentId(parent);
@@ -1222,6 +1235,8 @@ function filterByCatalog(sequence, catalog, installed) {
 	};
 }
 /** 目录读取超时（毫秒）：整份目录逐模型 resolveModelInfo 很贵，5 秒上限（D7）。 */
+/** 并发名额看门狗：子会话这么久还没落定就强制释放名额（防永久占用，不是正常判定逻辑）。 */
+const CONCURRENCY_WATCHDOG_MS = 7200 * 1e3;
 const CATALOG_READ_TIMEOUT_MS = 5e3;
 /**
 * 读一次可路由目录（sessionController.modelCatalog()），带 5 秒超时与耗时日志（稳定字段

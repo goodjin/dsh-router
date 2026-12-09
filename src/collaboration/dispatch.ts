@@ -608,8 +608,19 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       if (release !== undefined) {
         const pending = startedActivation.result
         if (pending !== undefined && typeof pending.then === 'function') {
-          void pending.then(() => release(), () => release())
+          // 正常路径：宿主在子会话落定（空闲 + 已 dispose）时 settle 这个承诺 → 释放名额。
+          // 兜底：万一下游一直不 settle（子会话卡死不结束、宿主内部结算漏了），用看门狗强制释放，
+          // 免得这一家被一个名额永久占住、从此再也派不进去。看门狗只负责「别漏」，不参与正常判定。
+          let released = false
+          const releaseOnce = (): void => { if (released) return; released = true; if (timer !== undefined) clearTimeout(timer); release() }
+          const timer = setTimeout(() => {
+            console.warn(`[dsh-router] 并发名额看门狗触发：${first?.provider}/${first?.model} 的子会话在 ${Math.round(CONCURRENCY_WATCHDOG_MS / 60000)} 分钟内没有落定，已强制释放该名额`)
+            releaseOnce()
+          }, CONCURRENCY_WATCHDOG_MS)
+          if (typeof timer.unref === 'function') timer.unref()
+          void pending.then(releaseOnce, releaseOnce)
         } else {
+          // 拿不到结果承诺（老宿主）：按「启动即释放」——宁可少限流，也不让名额漏不回来。
           release()
         }
       }
@@ -802,6 +813,9 @@ function filterByCatalog(
 /* ------------------------------------------------------------------ */
 
 /** 目录读取超时（毫秒）：整份目录逐模型 resolveModelInfo 很贵，5 秒上限（D7）。 */
+/** 并发名额看门狗：子会话这么久还没落定就强制释放名额（防永久占用，不是正常判定逻辑）。 */
+const CONCURRENCY_WATCHDOG_MS = 2 * 60 * 60 * 1000
+
 const CATALOG_READ_TIMEOUT_MS = 5000
 
 /** 一次派发读目录的结果（含问题原因，拒绝时写进消息）。 */
