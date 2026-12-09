@@ -26,12 +26,18 @@ export const COLLABORATION_API_PROMPT_PATH = '/router/collaboration/prompt'
 export const COLLABORATION_API_MODEL_LEVELS_PATH = '/router/collaboration/model-levels'
 export const COLLABORATION_API_ROLE_PROBLEMS_PATH = '/router/collaboration/role-problems'
 
-/** GET /model-levels 快照（面板数据源；key-type 提供方也在此）。 */
+/**
+ * GET /model-levels 快照（面板数据源；key-type 提供方也在此）。
+ *
+ * 一处聚合口径：entries **一行一个模型**（host 按模型 id 归并），provider 只是「第一个提供它的家」，
+ * providers 是全部提供它的家；providerName 是这些家的显示名（多家用「、」拼好）。保存只认 model。
+ */
 export interface CollaborationModelLevelsSnapshot {
   path: string | undefined
   catalogUnavailable: boolean
   entries: Array<{
     provider: string
+    providers: string[]
     providerName: string
     model: string
     modelName: string
@@ -40,6 +46,12 @@ export interface CollaborationModelLevelsSnapshot {
     routable: boolean
   }>
   problem?: string
+}
+
+/** PUT /model-levels 的保存结果（host 回显生效级别）。 */
+export interface CollaborationModelLevel {
+  level: 'high' | 'medium' | 'low'
+  source: 'explicit' | 'preset' | 'default'
 }
 
 /** GET /role-problems 的一个坏角色文件条目。 */
@@ -90,6 +102,8 @@ export interface CollaborationApi {
   saveRole(input: { id?: string; name: string; description: string; models?: RoleModelCandidate[] }): Promise<RoleTemplate>
   listModelCatalog(): Promise<CollaborationModelCatalog>
   readModelLevels(): Promise<CollaborationModelLevelsSnapshot>
+  /** 设一个模型的能力级别（对全 provider 生效）；level=null 恢复预填/默认。 */
+  saveModelLevel(model: string, level: 'high' | 'medium' | 'low' | null): Promise<CollaborationModelLevel>
   listRoleProblems(): Promise<CollaborationRoleProblem[]>
   readRouterPrompt(): Promise<string>
   saveRouterPrompt(text: string): Promise<string>
@@ -206,6 +220,26 @@ export function createCollaborationApi(deps: CollaborationApiDeps = {}): Collabo
         throw new CollaborationApiError('router: model-levels response missing snapshot')
       }
       return body as CollaborationModelLevelsSnapshot
+    },
+
+    async saveModelLevel(model: string, level: 'high' | 'medium' | 'low' | null): Promise<CollaborationModelLevel> {
+      // 只发 { model, level }：provider 不参与（能力级别是模型的属性，一次写入对所有家生效）。
+      const body = await request(COLLABORATION_API_MODEL_LEVELS_PATH, {
+        method: 'PUT',
+        headers: { accept: 'application/json', 'content-type': 'application/json' },
+        body: JSON.stringify({ model, level }),
+      })
+      const entry = (body as { entry?: unknown } | null)?.entry
+      if (entry === null || typeof entry !== 'object') {
+        throw new CollaborationApiError('router: model-levels response missing entry')
+      }
+      const saved = entry as { level?: unknown; source?: unknown }
+      const savedLevel = saved.level === 'high' || saved.level === 'medium' || saved.level === 'low' ? saved.level : undefined
+      if (savedLevel === undefined) {
+        throw new CollaborationApiError('router: model-levels response missing level')
+      }
+      const source = saved.source === 'explicit' || saved.source === 'preset' ? saved.source : 'default'
+      return { level: savedLevel, source }
     },
 
     async listRoleProblems(): Promise<CollaborationRoleProblem[]> {

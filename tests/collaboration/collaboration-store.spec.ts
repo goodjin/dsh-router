@@ -48,6 +48,7 @@ function scriptedApi(): {
     saveRole: async (input) => { calls.saveRole += 1; return saveRoleImpl(input) },
     listModelCatalog: async () => ({ unavailable: true, providers: [] }),
     readModelLevels: async () => ({ path: undefined, catalogUnavailable: true, entries: [], problem: undefined }),
+    saveModelLevel: async (_model, level) => ({ level: level ?? 'medium', source: 'explicit' }),
     listRoleProblems: async () => [],
     readRouterPrompt: async () => { calls.readRouterPrompt += 1; return '' },
     saveRouterPrompt: async (text) => { calls.saveRouterPrompt += 1; return text },

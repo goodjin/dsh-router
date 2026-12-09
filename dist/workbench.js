@@ -149,16 +149,21 @@ function presetLevel(provider, model) {
 	if (hit !== void 0) return hit;
 	return MODEL_INDEX.get(key);
 }
+/** 模型级标签的保留 provider 键：一条记录代表「这个模型」，与哪家 provider 提供它无关。 */
+const MODEL_WIDE_PROVIDER = "*";
+/** 规范化后的模型键（去空白 + 小写）：级别是模型的属性，大小写不该分裂成两条。 */
+function modelKey(model) {
+	return model.trim().toLowerCase();
+}
 /**
-* 某级别的预填对，且只返回 provider 在给定名单内的（派发与面板用：没装的提供方不算数）。
-* @param level 级别
-* @param providers 宿主认识的 provider 名单；省略 = 不限制
+* 取某个模型的显式档位。先认 (provider, model) 精确项（历史数据、以及按家单独覆盖的场景），
+* 再认模型级记录（provider = `*`）——后者正是「同一个模型只设一次、对哪家都生效」的载体。
 */
-function presetPairs(level, providers) {
-	const pairs = PRESET_MODEL_LEVELS[level];
-	if (providers === void 0) return pairs;
-	const allowed = new Set(providers);
-	return pairs.filter(([provider]) => allowed.has(provider));
+function explicitLevelFor(provider, model, explicit) {
+	const key = modelKey(model);
+	const exact = explicit.get(`${provider}\0${key}`) ?? explicit.get(`${provider}\0${model}`);
+	if (exact !== void 0) return exact;
+	return explicit.get(`${MODEL_WIDE_PROVIDER}\0${key}`) ?? explicit.get(`${MODEL_WIDE_PROVIDER}\0${model}`);
 }
 /** 生效级别纯函数：显式标签 > 预填 > 默认 medium。 */
 function effectiveLevelOf(provider, model, explicit) {
@@ -185,17 +190,6 @@ function effectiveLevelOf(provider, model, explicit) {
 
 //#endregion
 //#region src/collaboration/routes.ts
-/** 给生效条目补显示名（缺省回落 id；GET 应答统一形状）。 */
-function withNames(entry, providerName, modelName) {
-	return {
-		provider: entry.provider,
-		model: entry.model,
-		level: entry.level,
-		source: entry.source,
-		providerName: providerName === "" ? entry.provider : providerName,
-		modelName: modelName === "" ? entry.model : modelName
-	};
-}
 /** 三条路由前缀（与客户端 api 一侧逐字对齐）。 */
 const COLLABORATION_RECORDS_PATH = "/router/collaboration/records";
 const COLLABORATION_RECORD_PATH = "/router/collaboration/record";
@@ -504,38 +498,73 @@ function registerCollaborationRoutes(ctx, deps) {
 					for (const provider$1 of providers) if (provider$1 !== null && typeof provider$1 === "object" && typeof provider$1.id === "string") installed.add(provider$1.id);
 				}
 			} catch {}
-			const pairKey = (provider$1, model$1) => `${provider$1}\0${model$1.trim().toLowerCase()}`;
-			const catalogKeys = /* @__PURE__ */ new Set();
+			const explicitByKey = /* @__PURE__ */ new Map();
+			for (const e of read.entries) explicitByKey.set(`${e.provider}\0${e.model.trim().toLowerCase()}`, e.level);
+			const modelKeyOf = (model$1) => model$1.trim().toLowerCase();
 			const merged = /* @__PURE__ */ new Map();
 			for (const group of catalogGroups) {
 				const providerName = typeof group.name === "string" && group.name !== "" ? group.name : group.id;
 				if (!Array.isArray(group.models)) continue;
 				for (const model$1 of group.models) {
 					if (model$1 === null || typeof model$1 !== "object" || typeof model$1.id !== "string" || typeof model$1.name !== "string") continue;
-					catalogKeys.add(pairKey(group.id, model$1.id));
-					merged.set(pairKey(group.id, model$1.id), withNames(effectiveLevelOf(group.id, model$1.id, void 0), providerName, model$1.name));
+					const key = modelKeyOf(model$1.id);
+					const row = merged.get(key);
+					if (row === void 0) merged.set(key, {
+						model: model$1.id,
+						modelName: model$1.name,
+						providers: [group.id],
+						providerNames: [providerName],
+						routable: true
+					});
+					else {
+						if (!row.providers.includes(group.id)) {
+							row.providers.push(group.id);
+							row.providerNames.push(providerName);
+						}
+						row.routable = true;
+					}
 				}
 			}
 			for (const e of read.entries) {
-				const key = pairKey(e.provider, e.model);
-				const existing = merged.get(key);
-				const entry = withNames(e, e.provider, e.model);
-				if (existing !== void 0) merged.set(key, {
-					...entry,
-					providerName: existing.providerName,
-					modelName: existing.modelName
+				if (e.provider === MODEL_WIDE_PROVIDER) {
+					const key$1 = modelKeyOf(e.model);
+					if (merged.get(key$1) === void 0) merged.set(key$1, {
+						model: e.model,
+						modelName: e.model,
+						providers: [],
+						providerNames: [],
+						routable: false
+					});
+					continue;
+				}
+				const key = modelKeyOf(e.model);
+				const row = merged.get(key);
+				if (row === void 0) merged.set(key, {
+					model: e.model,
+					modelName: e.model,
+					providers: [e.provider],
+					providerNames: [e.provider],
+					routable: false
 				});
-				else merged.set(key, entry);
+				else if (!row.providers.includes(e.provider)) {
+					row.providers.push(e.provider);
+					row.providerNames.push(e.provider);
+				}
 			}
-			for (const [provider$1, model$1] of [...presetPairs("high", [...installed]), ...presetPairs("low", [...installed])]) {
-				const key = pairKey(provider$1, model$1);
-				if (merged.has(key)) continue;
-				merged.set(key, withNames(effectiveLevelOf(provider$1, model$1, void 0), provider$1, model$1));
-			}
-			const entries = [...merged.values()].map((entry) => ({
-				...entry,
-				routable: catalogKeys.has(pairKey(entry.provider, entry.model))
-			}));
+			const entries = [...merged.values()].map((row) => {
+				const probe = row.providers[0] ?? "";
+				const resolved = effectiveLevelOf(probe, row.model, explicitLevelFor(probe, row.model, explicitByKey));
+				return {
+					provider: probe,
+					providers: [...row.providers],
+					providerName: row.providerNames.join("、") || row.model,
+					model: row.model,
+					modelName: row.modelName,
+					level: resolved.level,
+					source: resolved.source,
+					routable: row.routable
+				};
+			}).sort((left, right) => left.model.localeCompare(right.model));
 			const body$1 = {
 				path: read.path,
 				catalogUnavailable,
@@ -558,9 +587,9 @@ function registerCollaborationRoutes(ctx, deps) {
 		}
 		if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new CollaborationError("INVALID_INPUT", "请求体须为 JSON 对象");
 		const body = parsed;
-		const provider = typeof body.provider === "string" ? body.provider.trim() : "";
 		const model = typeof body.model === "string" ? body.model.trim() : "";
-		if (provider === "" || model === "") throw new CollaborationError("INVALID_INPUT", "provider 与 model 必填");
+		if (model === "") throw new CollaborationError("INVALID_INPUT", "model 必填");
+		const provider = MODEL_WIDE_PROVIDER;
 		if (body.level !== null && body.level !== "high" && body.level !== "medium" && body.level !== "low") throw new CollaborationError("INVALID_INPUT", "level 须为 high / medium / low 或 null");
 		const level = body.level;
 		const result = await store.set({

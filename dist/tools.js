@@ -312,6 +312,22 @@ function presetLevel(provider, model) {
 	if (hit !== void 0) return hit;
 	return MODEL_INDEX.get(key);
 }
+/** 模型级标签的保留 provider 键：一条记录代表「这个模型」，与哪家 provider 提供它无关。 */
+const MODEL_WIDE_PROVIDER = "*";
+/** 规范化后的模型键（去空白 + 小写）：级别是模型的属性，大小写不该分裂成两条。 */
+function modelKey(model) {
+	return model.trim().toLowerCase();
+}
+/**
+* 取某个模型的显式档位。先认 (provider, model) 精确项（历史数据、以及按家单独覆盖的场景），
+* 再认模型级记录（provider = `*`）——后者正是「同一个模型只设一次、对哪家都生效」的载体。
+*/
+function explicitLevelFor(provider, model, explicit) {
+	const key = modelKey(model);
+	const exact = explicit.get(`${provider}\0${key}`) ?? explicit.get(`${provider}\0${model}`);
+	if (exact !== void 0) return exact;
+	return explicit.get(`${MODEL_WIDE_PROVIDER}\0${key}`) ?? explicit.get(`${MODEL_WIDE_PROVIDER}\0${model}`);
+}
 /**
 * 某级别的预填对，且只返回 provider 在给定名单内的（派发与面板用：没装的提供方不算数）。
 * @param level 级别
@@ -835,7 +851,7 @@ function buildDispatchTool(deps) {
 			const explicitLevels = /* @__PURE__ */ new Map();
 			try {
 				const labels = await deps.modelLevels?.read();
-				if (!labels?.problem && !labels?.problemIo) for (const entry of labels?.entries ?? []) explicitLevels.set(`${entry.provider}\0${entry.model}`, entry.level);
+				if (!labels?.problem && !labels?.problemIo) for (const entry of labels?.entries ?? []) explicitLevels.set(`${entry.provider}\0${modelKey(entry.model)}`, entry.level);
 			} catch {}
 			const installed = new Set(catalog.read.routableProviders);
 			for (const failure of catalog.read.failures) if (failure.id) installed.add(failure.id);
@@ -1202,10 +1218,11 @@ function levelMembers(level, catalog, explicitLevels, installed) {
 	for (const group of catalog.read.groups) for (const model of group.models) if (typeof model.id === "string") add(group.id, model.id);
 	for (const key of explicitLevels.keys()) {
 		const [provider, model] = key.split("\0");
+		if (provider === MODEL_WIDE_PROVIDER) continue;
 		add(provider, model);
 	}
 	for (const preset of ["high", "low"]) for (const [provider, model] of presetPairs(preset)) if (installed.has(provider)) add(provider, model);
-	return [...pairs.values()].filter((pair) => effectiveLevelOf(pair.provider, pair.model, explicitLevels.get(`${pair.provider}\0${pair.model}`)).level === level);
+	return [...pairs.values()].filter((pair) => effectiveLevelOf(pair.provider, pair.model, explicitLevelFor(pair.provider, pair.model, explicitLevels)).level === level);
 }
 /** 构造退让时的 fallback（skipped 合并目录与额度归因）。 */
 function buildFallback(from, reason, catalogSkipped, quotaSkipped) {
@@ -1245,7 +1262,7 @@ function buildLevelInfo(requested, used, picked, views, fallbackView, ignoreQuot
 	const info = {
 		requested,
 		used,
-		source: first === void 0 ? "default" : effectiveLevelOf(first.provider, first.model, explicitLevels.get(`${first.provider}\0${first.model}`)).source,
+		source: first === void 0 ? "default" : effectiveLevelOf(first.provider, first.model, explicitLevelFor(first.provider, first.model, explicitLevels)).source,
 		note: used === requested ? `按「${fromLabel(used)}」派发` : `已退到「${fromLabel(used)}」派发`
 	};
 	if (fallbackView !== void 0) {
