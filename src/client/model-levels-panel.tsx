@@ -453,7 +453,14 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
                 onKeyDown={(event) => { if (event.key === 'Enter') (event.currentTarget as HTMLInputElement).blur() }}
               />
             </div>
-            {Object.keys({ ...concurrency.active, ...concurrency.limits }).sort().map((provider) => {
+            {/* 列出的家 = 配置过的 ∪ 当前有占用的 ∪ 模型清单里出现过的：
+                后一条很重要——没跑过、也没配过的家（比如一直没被选中的 iquest）也要能提前设上限，
+                否则用户只能等它被用过才看得见这一行。 */}
+            {Object.keys({
+              ...concurrency.active,
+              ...concurrency.limits,
+              ...Object.fromEntries((snapshot?.entries ?? []).flatMap((entry) => (entry.providers ?? []).map((provider) => [provider, true]))),
+            }).sort().map((provider) => {
               const limit = concurrency.limits[provider] ?? concurrency.default
               const active = concurrency.active[provider] ?? 0
               const full = active >= limit

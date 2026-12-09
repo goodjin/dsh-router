@@ -510,7 +510,10 @@ describe('ModelLevelsPanel — 每家并发上限区块', () => {
     const block = container.querySelector('[data-router-provider-concurrency]')!
     expect(block.querySelector<HTMLInputElement>('input[data-router-provider-concurrency-default]')!.value).toBe('5')
     const rows = block.querySelectorAll('[data-router-provider-concurrency-row]')
-    expect(rows).toHaveLength(2) // deepseek + acp:zcode（limits ∪ active）
+    // deepseek + acp:zcode（limits ∪ active）∪ 模型清单里出现过的家（acp:qwen-office）——
+    // 没跑过也没配过的家也要能提前设上限。
+    expect(rows).toHaveLength(3)
+    expect(block.querySelector('[data-router-provider-concurrency-provider="acp:qwen-office"]')).toBeTruthy()
     const deepseek = block.querySelector('[data-router-provider-concurrency-provider="deepseek"]')!
     expect(deepseek.querySelector('[data-router-provider-concurrency-usage]')!.textContent).toContain('3/3')
     expect(deepseek.querySelector('[data-router-provider-concurrency-usage]')!.textContent).toContain('满')
