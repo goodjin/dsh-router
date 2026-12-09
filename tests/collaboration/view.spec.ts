@@ -80,6 +80,7 @@ function scriptedApi(overrides: {
     readRouterPrompt: async () => '',
     saveRouterPrompt: async (text) => text,
     readModelLevels: async () => ({ path: undefined, catalogUnavailable: true, entries: [], problem: undefined }),
+    saveModelLevel: async (_model, level) => ({ level: level ?? 'medium', source: 'explicit' }),
     listRoleProblems: async () => [],
   }
   return { api, setRecords: (r) => { records = r } }
@@ -201,6 +202,7 @@ function catalogApi(catalog: CollaborationModelCatalog, overrides?: Partial<Coll
     readRouterPrompt: async () => '',
     saveRouterPrompt: async (text) => text,
     readModelLevels: async () => ({ path: undefined, catalogUnavailable: true, entries: [], problem: undefined }),
+    saveModelLevel: async (_model, level) => ({ level: level ?? 'medium', source: 'explicit' }),
     listRoleProblems: async () => [],
     ...overrides,
   }
@@ -359,6 +361,7 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
       readRouterPrompt: async () => '',
       saveRouterPrompt: async (text) => text,
       readModelLevels: async () => ({ path: undefined, catalogUnavailable: true, entries: [], problem: undefined }),
+    saveModelLevel: async (_model, level) => ({ level: level ?? 'medium', source: 'explicit' }),
       listRoleProblems: async () => [],
     }
     return { api, posts, roles }
@@ -385,6 +388,7 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
       readRouterPrompt: async () => text,
       saveRouterPrompt: async (next) => { text = next; return next },
       readModelLevels: async () => ({ path: undefined, catalogUnavailable: true, entries: [], problem: undefined }),
+    saveModelLevel: async (_model, level) => ({ level: level ?? 'medium', source: 'explicit' }),
       listRoleProblems: async () => [],
     })
     const store = startCollaborationStore({ api })
@@ -1538,6 +1542,7 @@ describe('role edit shared manual/model — 角色编辑区分块独立编辑与
       readRouterPrompt: async () => '',
       saveRouterPrompt: async (text) => text,
       readModelLevels: async () => ({ path: undefined, catalogUnavailable: true, entries: [], problem: undefined }),
+    saveModelLevel: async (_model, level) => ({ level: level ?? 'medium', source: 'explicit' }),
       listRoleProblems: async () => [],
     }
     const store = startCollaborationStore({ api })
@@ -1575,6 +1580,7 @@ describe('staleasyncresultsignored — 切换根后旧响应不落地', () => {
       readRouterPrompt: async () => '',
       saveRouterPrompt: async (text) => text,
       readModelLevels: async () => ({ path: undefined, catalogUnavailable: true, entries: [], problem: undefined }),
+    saveModelLevel: async (_model, level) => ({ level: level ?? 'medium', source: 'explicit' }),
       listRoleProblems: async () => [],
     }
     const store = startCollaborationStore({ api })
