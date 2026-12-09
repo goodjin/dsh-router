@@ -80,6 +80,7 @@ export function apply(ctx: ToolsContext): () => void {
     modelLevels: ctx.routerCollaboration.modelLevels,
     modelWeights: (ctx.routerCollaboration as { modelWeights?: Parameters<typeof buildCollaborationTools>[0]['modelWeights'] }).modelWeights,
     concurrency: (ctx.routerCollaboration as { providerConcurrency?: { gate: Parameters<typeof buildCollaborationTools>[0]['concurrency'] } }).providerConcurrency?.gate,
+    slotKeeper: (ctx.routerCollaboration as { slotKeeper?: Parameters<typeof buildCollaborationTools>[0]['slotKeeper'] }).slotKeeper,
     modelQuotas: ctx.routerCollaboration.modelQuotas,
     // 派发起点随机源：混入实例级单调计数 + 时间戳 + Math.random，让连续多次派发落到
     // 不同起点（默认 Math.random 只是兜底；测试注入自己的 random 钉死起点）。

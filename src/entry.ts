@@ -37,6 +37,7 @@ import type { BreakerTable } from './collaboration/circuit-breaker.ts'
 import type { ModelCatalogFace, ModelCatalogLookup } from './collaboration/reasoning-effort.ts'
 import { buildCatalogFromLlm, type ModelCatalogReaderFace, type ModelListedLlm } from './collaboration/model-catalog.ts'
 import { createModelWeightsStore } from './collaboration/model-weights.ts'
+import { createSlotKeeper, SLOT_SWEEP_INTERVAL_MS } from './collaboration/slot-keeper.ts'
 import { createProviderConcurrencyStore, createProviderConcurrencyGate, DEFAULT_PROVIDER_CONCURRENCY } from './collaboration/provider-concurrency.ts'
 import { createModelLevelsStore } from './collaboration/model-levels.ts'
 import { createQuotaService, startQuotaRefresher, type QuotaService } from './collaboration/quota.ts'
@@ -134,6 +135,8 @@ export interface RouterCollaborationFace {
   modelWeights: ReturnType<typeof createModelWeightsStore>
   /** 每家并发上限：存储（面板读写）+ 内存门（派发实时判定）。 */
   providerConcurrency: { store: ReturnType<typeof createProviderConcurrencyStore>; gate: ReturnType<typeof createProviderConcurrencyGate> }
+  /** 名额看护（派发登记、投递记活动、定时回收）。 */
+  slotKeeper: ReturnType<typeof createSlotKeeper>
   /**
    * 宿主模型目录（可选，机会式注入 llm）：判定候选支持哪几档推理强度。
    * 取用器形式——调用时取值，llm 晚注入也能取到；缺席/读不到就不传强度
@@ -170,6 +173,18 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
   // 宿主 llm 面（机会式注入，可能晚于本行到达）：取用器形式，用时取值。
   let llmFace: EntryLlmFace | undefined
   let scFace: SessionControllerFace | undefined
+  // 名额看护：每 30 分钟扫一次，子会话不在注册表或空闲超 5 分钟就回收名额。
+  // agentOf 走公开的 ctx.agents.get(id)（Agent.status: 'idle' | 'running'）。
+  const slotKeeper = createSlotKeeper({
+    agentOf: (childId) => {
+      const registry = (ctx as { get?: (name: string) => unknown }).get?.('agents') as { get?: (id: string) => { status?: string } | undefined } | undefined
+      const agent = registry?.get?.(childId)
+      if (agent === undefined || (agent.status !== 'idle' && agent.status !== 'running')) return undefined
+      return { status: agent.status }
+    },
+  })
+  const slotSweepTimer = setInterval(() => { try { slotKeeper.sweep() } catch (error) { console.warn('[dsh-router] 名额扫描失败（不影响派发）:', error instanceof Error ? error.message : String(error)) } }, SLOT_SWEEP_INTERVAL_MS)
+  if (typeof slotSweepTimer.unref === 'function') slotSweepTimer.unref()
   const face: RouterCollaborationFace = {
     records: runtime.records,
     roles: runtime.roles,
@@ -232,6 +247,7 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
       void store.read(gate).catch(() => undefined)
       return { store, gate }
     })(),
+    slotKeeper,
   }
   // 服务必须发布到根作用域：预设内部插件（tools/context 行）经 isolate 符号解析服务，
   // 只有根级 provide 才能让所有子上下文（含预设 realm）看见。ctx.provide 只发布到
@@ -366,6 +382,10 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
       void switcher.onSessionEvent(session, event).catch(warnSwitch)
     })
     const offStatus = host.on('agent/status', (payload: unknown) => {
+      // 同一条订阅上顺带记一次「名额活动」：状态变成 running 就说明这个子会话还在动，
+      // 看护据此把它的空闲计时清零（避免把正在跑的会话当成闲着的回收掉）。
+      const record = payload as { agent?: { id?: string; status?: string } }
+      if (record?.agent?.status === 'running' && typeof record.agent.id === 'string') slotKeeper.markActive(record.agent.id)
       void switcher.onAgentStatus(payload).catch(warnSwitch)
     })
     if (typeof offEvent === 'function') offs.push(() => { offEvent() })
@@ -380,6 +400,8 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
     // 撤销旧服务引用：scFace/llmFace 置空，face 上的取用器随即返回 undefined，不再残留旧引用。
     scFace = undefined
     llmFace = undefined
+    clearInterval(slotSweepTimer)
+    slotKeeper.dispose()
     for (const off of offs) {
       try {
         off()

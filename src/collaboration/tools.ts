@@ -233,6 +233,8 @@ export function buildCollaborationTools(deps: {
   modelWeights?: { read(): Promise<{ entries: ReadonlyArray<{ model: string; weight: number }> }> }
   /** 每家并发门（可选）：跑满的家跳过。 */
   concurrency?: import('./provider-concurrency.ts').ProviderConcurrencyGate
+  /** 名额看护（可选）：派发登记、投递记活动、定时回收。 */
+  slotKeeper?: { track(slot: { childId: string; provider: string; model: string; release(): void }): void; markActive(childId: string): void; forget(childId: string): void }
   /** 额度快照服务（共享单实例，可选）：派发时把「额度不足」的候选剔掉；缺席就不做额度过滤。 */
   modelQuotas?: QuotaService
 }): ToolDefinition[] {
@@ -261,6 +263,7 @@ export function buildCollaborationTools(deps: {
       modelLevels: deps.modelLevels,
       modelWeights: deps.modelWeights,
       concurrency: deps.concurrency,
+      slotKeeper: deps.slotKeeper,
       modelQuotas: deps.modelQuotas,
     })),
     {

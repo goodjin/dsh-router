@@ -118,6 +118,8 @@ export interface DispatchDeps {
   modelWeights?: { read(): Promise<{ entries: ReadonlyArray<{ model: string; weight: number }> }> }
   /** 每家 provider 的并发门（可选）：某家跑满就跳过它换别家；缺席不做并发限制。 */
   concurrency?: ProviderConcurrencyGate
+  /** 名额看护（可选）：登记名额并在子会话消失/长时间空闲时回收（每 30 分钟扫一次、闲 5 分钟即回收）。 */
+  slotKeeper?: { track(slot: { childId: string; provider: string; model: string; release(): void }): void; markActive(childId: string): void; forget(childId: string): void }
   /**
    * 额度快照服务（可选，根服务共享单实例）：派发时把「额度不足」的候选剔掉（不作为起点、
    * 不进回退链）。缺席 → 不做额度过滤（行为与没有本功能时完全一致）。判定只有一份：
@@ -417,6 +419,8 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         try {
           if (!deps.subagents.sendMessage) throw new Error('宿主缺少向子会话投递的能力')
           const messageId = await deps.subagents.sendMessage(parent, childId, [{ type: 'text', text }], { signal })
+          // 给它发消息也算一次活动：名额看护据此判断「这个子会话还在动」。
+          deps.slotKeeper?.markActive(childId)
           if (typeof messageId !== 'string' || !messageId.trim()) throw new Error('宿主未返回消息编号')
           return { childId, taskId, messageId }
         } catch (error) {
@@ -607,21 +611,21 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       const childId = startedActivation.childId
       if (release !== undefined) {
         const pending = startedActivation.result
+        let released = false
+        const releaseOnce = (): void => {
+          if (released) return
+          released = true
+          deps.slotKeeper?.forget(childId)
+          release()
+        }
         if (pending !== undefined && typeof pending.then === 'function') {
-          // 正常路径：宿主在子会话落定（空闲 + 已 dispose）时 settle 这个承诺 → 释放名额。
-          // 兜底：万一下游一直不 settle（子会话卡死不结束、宿主内部结算漏了），用看门狗强制释放，
-          // 免得这一家被一个名额永久占住、从此再也派不进去。看门狗只负责「别漏」，不参与正常判定。
-          let released = false
-          const releaseOnce = (): void => { if (released) return; released = true; if (timer !== undefined) clearTimeout(timer); release() }
-          const timer = setTimeout(() => {
-            console.warn(`[dsh-router] 并发名额看门狗触发：${first?.provider}/${first?.model} 的子会话在 ${Math.round(CONCURRENCY_WATCHDOG_MS / 60000)} 分钟内没有落定，已强制释放该名额`)
-            releaseOnce()
-          }, CONCURRENCY_WATCHDOG_MS)
-          if (typeof timer.unref === 'function') timer.unref()
+          // 正常路径：宿主在子会话落定（空闲 + 已 dispose）时 settle → 立刻释放。
           void pending.then(releaseOnce, releaseOnce)
+          // 兜底一：登记给名额看护（每 30 分钟扫一次：子会话不在注册表 / 空闲超 5 分钟 → 释放）。
+          deps.slotKeeper?.track({ childId, provider: first!.provider, model: first!.model, release: releaseOnce })
         } else {
           // 拿不到结果承诺（老宿主）：按「启动即释放」——宁可少限流，也不让名额漏不回来。
-          release()
+          releaseOnce()
         }
       }
       if (first !== undefined && deps.childModelRuns !== undefined) {
@@ -813,9 +817,6 @@ function filterByCatalog(
 /* ------------------------------------------------------------------ */
 
 /** 目录读取超时（毫秒）：整份目录逐模型 resolveModelInfo 很贵，5 秒上限（D7）。 */
-/** 并发名额看门狗：子会话这么久还没落定就强制释放名额（防永久占用，不是正常判定逻辑）。 */
-const CONCURRENCY_WATCHDOG_MS = 2 * 60 * 60 * 1000
-
 const CATALOG_READ_TIMEOUT_MS = 5000
 
 /** 一次派发读目录的结果（含问题原因，拒绝时写进消息）。 */

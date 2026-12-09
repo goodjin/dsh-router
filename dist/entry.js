@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { lstatSync, readFileSync } from "node:fs";
-import { clearInterval, clearTimeout as clearTimeout$1, setInterval, setTimeout as setTimeout$1 } from "node:timers";
+import { clearInterval as clearInterval$1, clearTimeout as clearTimeout$1, setInterval as setInterval$1, setTimeout as setTimeout$1 } from "node:timers";
 
 //#region src/collaboration/types.ts
 /** 协作域统一错误。 */
@@ -4150,6 +4150,89 @@ function createModelWeightsStore(dataDir) {
 }
 
 //#endregion
+//#region src/collaboration/slot-keeper.ts
+/**
+* 并发名额的看护：按用户口径（2026-12-09）定期回收「已经不在了 / 闲了太久」的名额。
+*
+* 规则：
+* - 每 30 分钟扫一次；
+* - 子会话在宿主注册表里已经找不到 → 立刻释放（它不在了）；
+* - 子会话状态 idle 且「最后一次活动」超过 5 分钟 → 释放（它闲着，不该继续占着并发）；
+* - 正常路径仍然是宿主那份结果承诺落定时立刻释放（这条只是兜底与补充）。
+*
+* 「最后一次活动」= 我们派发它的时刻 ∪ 每次观察到它 status=running 的时刻 ∪ 我们给它发消息的时刻。
+* 只依赖公开契约：ctx.agents.get(id) 返回带 status（'idle' | 'running'）的 Agent；事件 agent/status 带同样的信息。
+*/
+const SLOT_SWEEP_INTERVAL_MS = 1800 * 1e3;
+const SLOT_IDLE_RELEASE_MS = 300 * 1e3;
+function createSlotKeeper(deps) {
+	const slots = /* @__PURE__ */ new Map();
+	const clock = deps.now ?? (() => Date.now());
+	const warn$1 = deps.warn ?? ((message) => {
+		console.warn(message);
+	});
+	const forget = (childId) => {
+		const slot = slots.get(childId);
+		if (slot === void 0) return;
+		slots.delete(childId);
+		slot.release();
+	};
+	return {
+		track(slot) {
+			const at = clock();
+			slots.set(slot.childId, {
+				childId: slot.childId,
+				provider: slot.provider,
+				model: slot.model,
+				startedAt: at,
+				lastActiveAt: at,
+				release: slot.release
+			});
+		},
+		markActive(childId) {
+			const slot = slots.get(childId);
+			if (slot !== void 0) slot.lastActiveAt = clock();
+		},
+		forget,
+		sweep() {
+			const now = clock();
+			const released = [];
+			for (const [childId, slot] of [...slots.entries()]) {
+				const agent = deps.agentOf(childId);
+				if (agent === void 0) {
+					warn$1(`[dsh-router] 并发名额回收：子会话 ${childId}（${slot.provider}/${slot.model}）已不在宿主注册表，释放名额`);
+					forget(childId);
+					released.push(childId);
+					continue;
+				}
+				if (agent.status === "running") {
+					slot.lastActiveAt = now;
+					continue;
+				}
+				const idleFor = now - slot.lastActiveAt;
+				if (idleFor >= SLOT_IDLE_RELEASE_MS) {
+					warn$1(`[dsh-router] 并发名额回收：子会话 ${childId}（${slot.provider}/${slot.model}）已空闲 ${Math.round(idleFor / 1e3)} 秒超过阈值，释放名额`);
+					forget(childId);
+					released.push(childId);
+				}
+			}
+			return released;
+		},
+		snapshot: () => [...slots.values()].map(({ childId, provider, model, startedAt, lastActiveAt }) => ({
+			childId,
+			provider,
+			model,
+			startedAt,
+			lastActiveAt
+		})),
+		size: () => slots.size,
+		dispose() {
+			slots.clear();
+		}
+	};
+}
+
+//#endregion
 //#region src/collaboration/provider-concurrency.ts
 const DEFAULT_PROVIDER_CONCURRENCY = 5;
 const MIN_PROVIDER_CONCURRENCY = 1;
@@ -4644,12 +4727,12 @@ const QUOTA_NEGATIVE_TTL_MS = 3e4;
 const defaultReader = ({ home }) => readQuotaSnapshots({ home });
 const defaultTimers = {
 	setInterval(callback, ms) {
-		const handle = setInterval(callback, ms);
+		const handle = setInterval$1(callback, ms);
 		handle.unref?.();
 		return handle;
 	},
 	clearInterval(handle) {
-		clearInterval(handle);
+		clearInterval$1(handle);
 	},
 	setTimeout(callback, ms) {
 		const handle = setTimeout$1(callback, ms);
@@ -4898,6 +4981,19 @@ function apply(ctx, rawConfig) {
 	const routerPrompt$1 = createRouterPromptService({ dataDir: runtime.dataDir });
 	let llmFace;
 	let scFace;
+	const slotKeeper = createSlotKeeper({ agentOf: (childId) => {
+		const agent = (ctx.get?.("agents"))?.get?.(childId);
+		if (agent === void 0 || agent.status !== "idle" && agent.status !== "running") return void 0;
+		return { status: agent.status };
+	} });
+	const slotSweepTimer = setInterval(() => {
+		try {
+			slotKeeper.sweep();
+		} catch (error) {
+			console.warn("[dsh-router] 名额扫描失败（不影响派发）:", error instanceof Error ? error.message : String(error));
+		}
+	}, SLOT_SWEEP_INTERVAL_MS);
+	if (typeof slotSweepTimer.unref === "function") slotSweepTimer.unref();
 	const face = {
 		records: runtime.records,
 		roles: runtime.roles,
@@ -4947,7 +5043,8 @@ function apply(ctx, rawConfig) {
 				store,
 				gate
 			};
-		})()
+		})(),
+		slotKeeper
 	};
 	const released = (!!ctx.root?.provide ? ctx.root.provide.bind(ctx.root) : ctx.provide.bind(ctx))("routerCollaboration", face);
 	const disposeService = typeof released === "function" ? released : () => {};
@@ -5025,6 +5122,8 @@ function apply(ctx, rawConfig) {
 			switcher.onSessionEvent(session, event).catch(warnSwitch);
 		});
 		const offStatus = host.on("agent/status", (payload) => {
+			const record = payload;
+			if (record?.agent?.status === "running" && typeof record.agent.id === "string") slotKeeper.markActive(record.agent.id);
 			switcher.onAgentStatus(payload).catch(warnSwitch);
 		});
 		if (typeof offEvent === "function") offs.push(() => {
@@ -5041,6 +5140,8 @@ function apply(ctx, rawConfig) {
 		watcher.abort();
 		scFace = void 0;
 		llmFace = void 0;
+		clearInterval(slotSweepTimer);
+		slotKeeper.dispose();
 		for (const off of offs) try {
 			off();
 		} catch (error) {
