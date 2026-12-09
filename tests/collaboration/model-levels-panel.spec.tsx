@@ -289,9 +289,14 @@ function modelCheckbox(provider: string, model: string): HTMLInputElement | null
   return rowOf(provider, model)?.querySelector<HTMLInputElement>(`input[data-router-model-enable-model="${model}"][data-router-model-enable-model-provider="${provider}"]`) ?? null
 }
 
-/** 某个 provider 卡片的收起/展开按钮。 */
+/** 某个 provider 卡片收起/展开按钮。 */
 function collapseButton(provider: string): HTMLButtonElement | null {
   return groupOf(provider)?.querySelector<HTMLButtonElement>(`button[data-router-model-levels-collapse="${provider}"]`) ?? null
+}
+
+/** 某个 provider 卡片的表头行（展开且有模型行才有）。 */
+function headerOf(provider: string): HTMLElement | null {
+  return groupOf(provider)?.querySelector<HTMLElement>('[data-router-model-levels-header]') ?? null
 }
 
 /** 点复选框（React 对 checkbox 的 onChange 走 click）。 */
@@ -395,6 +400,38 @@ describe('ModelLevelsPanel — 按 provider 分组', () => {
     expect(levelSelect('acp:qwen-office', 'glm-4.6')!.value).toBe('low')
     // deepseek 的 0 权重照实显示。
     expect(weightInput('deepseek', 'deepseek-reasoner')!.value).toBe('0')
+  })
+})
+
+describe('ModelLevelsPanel — 模型行表头', () => {
+  it('key 型卡片有「启用」列表头；非 key 型没有；权重表头文字含 0–10', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC, modelEnable: ENABLE })
+    await mount(makeApi(f.fetch))
+    // key 型（deepseek）：表头带「启用」列。
+    const ds = headerOf('deepseek')!
+    expect(ds).not.toBeNull()
+    expect(ds.textContent).toContain('启用')
+    expect(ds.textContent).toContain('模型')
+    expect(ds.textContent).toContain('权重 0–10')
+    expect(ds.textContent).toContain('级别')
+    // 非 key 型（acp:zcode / acp:qwen-office）：有表头但没有「启用」列。
+    const zc = headerOf('acp:zcode')!
+    expect(zc).not.toBeNull()
+    expect(zc.textContent).not.toContain('启用')
+    expect(zc.textContent).toContain('模型')
+    expect(headerOf('acp:qwen-office')!.textContent).not.toContain('启用')
+    // 未接入可路由目录组也有表头（有模型行），无启用列。
+    expect(headerOf('')).not.toBeNull()
+  })
+
+  it('卡片收起后不渲染表头，展开后恢复', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC, modelEnable: ENABLE })
+    await mount(makeApi(f.fetch))
+    expect(headerOf('deepseek')).not.toBeNull()
+    await clickButton(collapseButton('deepseek')!)
+    expect(headerOf('deepseek')).toBeNull()
+    await clickButton(collapseButton('deepseek')!)
+    expect(headerOf('deepseek')).not.toBeNull()
   })
 })
 

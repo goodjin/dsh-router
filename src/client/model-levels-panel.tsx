@@ -176,6 +176,16 @@ const ROW_LABEL_STYLE: CSSProperties = {
   overflowWrap: 'anywhere',
 }
 
+/** 模型行上方的表头行（小号弱化文字，列对齐下方控件）。 */
+const HEADER_ROW_STYLE: CSSProperties = {
+  display: 'flex',
+  alignItems: 'center',
+  gap: 8,
+  padding: '4px 0 0',
+  fontSize: 11,
+  color: '#6b7078',
+}
+
 const MUTED_STYLE: CSSProperties = {
   color: '#6b7078',
   fontSize: 11,
@@ -616,7 +626,7 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
 
       {concurrency !== undefined ? (
         <div data-router-model-levels-default-row style={{ ...ROW_STYLE, marginTop: 8 }}>
-          <span style={ROW_LABEL_STYLE}>默认并发上限（未单独设置的家）</span>
+          <span style={ROW_LABEL_STYLE}>默认并发上限 1–64（未单独设置的家）</span>
           <input
             type="number"
             data-router-provider-concurrency-default
@@ -707,7 +717,7 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
                       data-router-provider-concurrency-usage
                       style={{ ...MUTED_STYLE, ...(full ? { color: '#b91c1c' } : {}) }}
                     >
-                      {active}/{limit}{full ? '（满）' : ''}
+                      并发 {active}/{limit}{full ? '（满）' : ''}
                     </span>
                     <input
                       type="number"
@@ -751,6 +761,14 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
               {keyProvider && enableSave?.state === 'failed' ? (
                 <div data-router-model-enable-provider-failed role="alert" style={{ ...MUTED_STYLE, color: '#b91c1c', paddingBottom: 2 }}>
                   启用开关保存失败，已回滚：{enableSave.reason}
+                </div>
+              ) : null}
+              {!cardCollapsed && cardRows.length > 0 ? (
+                <div data-router-model-levels-header style={HEADER_ROW_STYLE}>
+                  {keyProvider ? <span style={{ flex: 'none', width: 16 }}>启用</span> : null}
+                  <span style={{ flex: 1, minWidth: 0 }}>模型</span>
+                  <span style={{ flex: 'none', width: 64, textAlign: 'right' }}>权重 0–10</span>
+                  <span style={{ flex: 'none' }}>级别</span>
                 </div>
               ) : null}
               {cardCollapsed ? null : cardRows.map((entry) => {
