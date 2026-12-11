@@ -12,9 +12,8 @@
  *    启用勾选框（每家都画）+ provider 名（flex:1）+ 并发占用「并发 a/b（满）」+ 并发上限输入
  *    （{ provider, limit }）+ 收起/展开按钮。横条底色两种：key 型淡蓝、插件家淡黄
  *    （KEY_PROVIDER_BAR_COLOR / PLUGIN_PROVIDER_BAR_COLOR）。
- *  - **启用勾选框每家都画**：key 型照旧走 /model-enable/state；插件家本轮只摆结构、勾选框禁用，
- *    接缝是模块内 ProviderEnableAdapter 注册表（provider → { load, save }），key 型现有逻辑
- *    经注册表走，插件家第二批接入只补注册表条目；
+ *  - **启用勾选框每家都画**：key 型走 /model-enable/state；插件家走注册表里的适配器
+ *    （provider → { load, save }），注册与否只看这一张表；
  *  - 卡片体内每个模型一行：模型勾选（仅 key 型 provider 有）+ 模型名/模型 id +
  *    该家权重输入 + 能力级别下拉；表头与数据行共用同一套 CSS grid 列（rowGridStyle，
  *    key 型多一列启用），表头带第三种更浅的中性底色（HEADER_BAR_COLOR）；
@@ -25,9 +24,11 @@
  * key 型 provider 启用清单来自宿主 dsh-model-enable 插件（同源 GET/POST /model-enable/state，
  * 不引它的包）：disabled 是禁用清单；provider 出现在它的 providers 里 = key 型，启用开关可用、
  * 模型行有勾选。插件家（acp:）勾选框第二轮（2026-12-11）已点亮：统一「主动勾选才可用」语义
- * （勾上 = 显式全选、取消 = 全不选、部分 = 半选），12 家路由/语义映射与特例见 provider-enable-sync.ts；
- * 读不到的家（404 等）禁用并注明「该插件未安装或接口不可用」；保存成功后经 props.onRefreshCatalog
- * 失效重载全局模型目录快照。
+ * （勾上 = 显式全选、取消 = 全不选、部分 = 半选），12 家路由/语义映射与特例见 provider-enable-sync.ts。
+ * 清单为空时勾选框禁用并注明拿不到清单，避免点「启用」写成空名单把这家关掉；
+ * 整家关掉、目录里不再出现时，仍留一张只有横条的卡片，方便再打开。
+ * 接口 404 时勾选框禁用并注明「该插件未安装或接口不可用」；保存失败回滚并在横条下写出原因。
+ * 保存成功后经 props.onRefreshCatalog 失效重载全局模型目录快照。
  * provider 被禁用时其模型行勾选置灰但保留原值。该接口失败只影响这部分控件（卡片上提示），
  * 不拖垮 Router 自己的数据。
  *
@@ -39,9 +40,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 
 import type { CollaborationApi, CollaborationModelLevelsSnapshot, CollaborationProviderConcurrencySnapshot, ModelEnableState } from './collaboration-api.ts'
-import { PLUGIN_ENABLE_ROUTES, providerEnableAdapters, refreshGlobalCatalog, seedPluginEnableAdapters, type ProviderEnableAdapter } from './provider-enable-sync.ts'
-
-export type { ProviderEnableAdapter }
+import { providerEnableAdapters, registeredPluginProviders, seedPluginEnableAdapters } from './provider-enable-sync.ts'
 
 /** 第二轮起把 12 家插件家的启用适配器种进注册表（幂等；key 型条目不受影响）。 */
 seedPluginEnableAdapters()
@@ -597,6 +596,8 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
     // key 型 provider 即使此刻不在模型目录里（没配密钥 / 被隐藏 / 刚禁用），也要给它一张卡片：
     // 否则「启用/隐藏」开关会随它的缺席一起消失，用户再也没法把它打开回来。
     for (const provider of enableState?.providers ?? []) push(provider.id)
+    // 已注册适配器的插件家同样留一张卡：整家关掉后会退出可路由目录，不能连勾选框一起消失。
+    for (const provider of registeredPluginProviders()) push(provider)
     const unfiltered = terms.length === 0 && levelFilter === 'all'
     return order
       .map((provider) => ({
@@ -610,14 +611,15 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
       // 有匹配行就画；没有模型条目的「并发专属家」在无筛选时也画（只有标题行，可设上限）。
       .filter((group) => group.entries.length > 0
         || (unfiltered && group.provider !== UNROUTABLE_GROUP && !hasRoutable.has(group.provider))
-        || (keyProviders.has(group.provider) && unfiltered))
+        || (keyProviders.has(group.provider) && unfiltered)
+        || (unfiltered && registeredPluginProviders().includes(group.provider) && !keyProviders.has(group.provider)))
   }, [snapshot, concurrency, enableState, keyProviders, entryVisible, terms, levelFilter])
 
   const visibleRowCount = groups.reduce((total, group) => total + group.entries.length, 0)
 
-  // 插件家启用三态加载（第二轮）：只问路由表里、且不是 key 型的在场的家；失败 = 按家禁用。
+  // 插件家启用三态：只问注册表里、且不是 key 型的在场的家。抛错 = 按家禁用；清单为空 = 不可用（不是未勾选）。
   const pluginProviderKey = useMemo(
-    () => groups.map((group) => group.provider).filter((provider) => (PLUGIN_ENABLE_ROUTES[provider] !== undefined || providerEnableAdapters.has(provider)) && !keyProviders.has(provider)).join('\u0000'),
+    () => groups.map((group) => group.provider).filter((provider) => providerEnableAdapters.has(provider) && !keyProviders.has(provider)).join('\u0000'),
     [groups, keyProviders],
   )
   useEffect(() => {
@@ -628,12 +630,18 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
         const adapter = providerEnableAdapters.get(provider)
         if (adapter === undefined) continue
         try {
-          const state = await adapter.load()
+          const loaded = await adapter.load()
           if (!alive) return
-          setPluginEnableRows((prev) => ({ ...prev, [provider]: { ...prev[provider], state, unavailable: false } }))
-        } catch {
+          if (typeof loaded === 'object') {
+            setPluginEnableRows((prev) => ({ ...prev, [provider]: { ...prev[provider], state: undefined, unavailable: true, reason: loaded.reason, saving: false } }))
+          } else {
+            setPluginEnableRows((prev) => ({ ...prev, [provider]: { ...prev[provider], state: loaded, unavailable: false, reason: undefined } }))
+          }
+        } catch (error) {
           if (!alive) return
-          setPluginEnableRows((prev) => ({ ...prev, [provider]: { ...prev[provider], unavailable: true } }))
+          const message = error instanceof Error ? error.message : String(error)
+          const reason = message === 'not-installed' ? '该插件未安装或接口不可用' : message
+          setPluginEnableRows((prev) => ({ ...prev, [provider]: { ...prev[provider], unavailable: true, reason, saving: false } }))
         }
       }
     })()
@@ -648,13 +656,17 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
     setPluginEnableRows((prev) => ({ ...prev, [provider]: { ...prev[provider], state: enabled, saving: true, reason: undefined } }))
     try {
       await adapter.save(enabled)
-      const state = await adapter.load()
-      setPluginEnableRows((prev) => ({ ...prev, [provider]: { state, saving: false } }))
+      const loaded = await adapter.load()
+      if (typeof loaded === 'object') {
+        setPluginEnableRows((prev) => ({ ...prev, [provider]: { state: undefined, saving: false, unavailable: true, reason: loaded.reason } }))
+      } else {
+        setPluginEnableRows((prev) => ({ ...prev, [provider]: { state: loaded, saving: false } }))
+      }
       if (props.onRefreshCatalog !== undefined) props.onRefreshCatalog()
     } catch (error) {
       setPluginEnableRows((prev) => ({
         ...prev,
-        [provider]: { state: previous, saving: false, reason: error instanceof Error ? error.message : String(error) },
+        [provider]: { state: previous, saving: false, unavailable: false, reason: error instanceof Error ? error.message : String(error) },
       }))
     }
   }, [pluginEnableRows, props.onRefreshCatalog])
@@ -816,16 +828,17 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
                   />
                 ) : provider === UNROUTABLE_GROUP ? null : (() => {
                   const pluginRow = pluginEnableRows[provider]
-                  const hasAdapter = providerEnableAdapters.has(provider) || PLUGIN_ENABLE_ROUTES[provider] !== undefined
+                  const hasAdapter = providerEnableAdapters.has(provider)
+                  const blocked = !hasAdapter || pluginRow?.unavailable === true
                   return (
                     <input
                       type="checkbox"
                       data-router-model-enable-provider={provider}
                       aria-label={`启用（${label}）`}
                       checked={pluginRow?.state === true}
-                      disabled={!hasAdapter || pluginRow?.unavailable === true || pluginRow?.saving === true}
-                      title={!hasAdapter || pluginRow?.unavailable === true
-                        ? '该插件未安装或接口不可用'
+                      disabled={blocked || pluginRow?.saving === true}
+                      title={blocked
+                        ? (pluginRow?.reason ?? '该插件未安装或接口不可用')
                         : `该家全部模型的启用开关：勾上 = 全选、取消 = 全不选（${label}）`}
                       ref={(el) => { if (el !== null) el.indeterminate = pluginRow?.state === 'partial' }}
                       onChange={(event) => { void savePluginEnabled(provider, event.currentTarget.checked) }}
@@ -885,6 +898,11 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
               {keyProvider && enableSave?.state === 'failed' ? (
                 <div data-router-model-enable-provider-failed role="alert" style={{ ...MUTED_STYLE, color: '#b91c1c', paddingBottom: 2 }}>
                   启用开关保存失败，已回滚：{enableSave.reason}
+                </div>
+              ) : null}
+              {!keyProvider && pluginEnableRows[provider]?.reason !== undefined && pluginEnableRows[provider]?.unavailable !== true ? (
+                <div data-router-model-enable-provider-failed role="alert" style={{ ...MUTED_STYLE, color: '#b91c1c', paddingBottom: 2 }}>
+                  启用开关保存失败，已回滚：{pluginEnableRows[provider]?.reason}
                 </div>
               ) : null}
               {!cardCollapsed && cardRows.length > 0 ? (                <div

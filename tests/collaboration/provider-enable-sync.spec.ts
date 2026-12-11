@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from 'vitest'
 
-import { PLUGIN_ENABLE_ROUTES, pluginEnableAdapter } from '../../src/client/provider-enable-sync.ts'
+import { EMPTY_CATALOG_REASON, PLUGIN_ENABLE_ROUTES, pluginEnableAdapter } from '../../src/client/provider-enable-sync.ts'
 
 type RecordedCall = { readonly path: string; readonly method?: string; readonly body?: string }
 
@@ -74,15 +74,54 @@ describe('provider-enable-sync — 插件家适配器', () => {
     expect(bodies[2]).toEqual({ ids: ['a', 'b'] })
   })
 
-  it('hidden 派（qoder 系）：一条 POST 同时给死 {ids, hidden}', async () => {
+  it('qoder 系发 {ids, visible}，不发 hidden', async () => {
+    // dsh-qoder/src/qoder-login.ts readSelectionBody 只读 record['visible']；
+    // typeof visible === 'boolean' 才返回 { ids, hidden: visible === false }，否则只返回 { ids }，
+    // POST handler 在 body.hidden === undefined 时沿用盘上现状。
+    // dsh-qodercn/src/qoder-login.ts readSelectionBody 同样只取 record['visible']。
+    // 插件自家客户端 dsh-qoder/src/client/model-checklist.tsx setShowInPicker 发的就是 { ids, visible }。
     const { fetch, calls } = makeFetch({
       '/acp-agent/qoder-global/models': { ok: true, models: [{ id: 'a' }, { id: 'b' }], selected: ['a'], hidden: false },
+      '/acp-agent/qodercn/models': { ok: true, models: [{ id: 'a' }, { id: 'b' }], selected: ['a', 'b'], hidden: true },
+    })
+    const global = pluginEnableAdapter(fetch, PLUGIN_ENABLE_ROUTES['acp:acp-qoder-global']!)
+    expect(await global.load()).toBe('partial')
+    await global.save(true)
+    await global.save(false)
+    const cn = pluginEnableAdapter(fetch, PLUGIN_ENABLE_ROUTES['acp:acp-qodercn']!)
+    expect(await cn.load()).toBe(false)
+    const posts = calls.filter((call) => call.method === 'POST').map((call) => JSON.parse(call.body!) as Record<string, unknown>)
+    // 改回 hidden 字段时这里必须红：插件不读 hidden。
+    expect(posts[0]).toEqual({ ids: ['a', 'b'], visible: true })
+    expect(posts[1]).toEqual({ ids: [], visible: false })
+    expect(Object.keys(posts[0]!).sort()).toEqual(['ids', 'visible'])
+    expect(posts.some((body) => Object.prototype.hasOwnProperty.call(body, 'hidden'))).toBe(false)
+  })
+
+  it('清单为空：load 返回不可用，save(true) 不发 POST', async () => {
+    // dsh-qoder/src/qoder-login.ts GET：未登录时 models 为空，注释写明没有声明清单可兜底。
+    // 空名单 POST 会被当成撤路由（同文件 POST 后 reconcileProviderRoute）。
+    const { fetch, calls } = makeFetch({
+      '/acp-agent/qoder-global/models': { ok: true, models: [], selected: [] },
     })
     const adapter = pluginEnableAdapter(fetch, PLUGIN_ENABLE_ROUTES['acp:acp-qoder-global']!)
+    expect(await adapter.load()).toEqual({ unavailable: true, reason: EMPTY_CATALOG_REASON })
+    await expect(adapter.save(true)).rejects.toThrow(EMPTY_CATALOG_REASON)
+    expect(calls.filter((call) => call.method === 'POST')).toHaveLength(0)
+  })
+
+  it('workbuddy 全量并上 default：站点清单为空时仍用声明清单', async () => {
+    // dsh-workbuddy/src/workbuddy-login.ts checklistAnswer：models 是站点清单，
+    // default 是 workBuddyDeclaredModelIds()。运行时 modelsFor = runtimeModelsOf ?? declaredModels
+    // （model-row-adapter.ts），未登录时站点清单为空，发布集是声明清单。
+    const { fetch, calls } = makeFetch({
+      '/acp-agent/workbuddy/models': { ok: true, models: [], default: ['declared-a', 'declared-b'], selected: ['declared-a'] },
+    })
+    const adapter = pluginEnableAdapter(fetch, PLUGIN_ENABLE_ROUTES['acp:acp-workbuddy']!)
     expect(await adapter.load()).toBe('partial')
     await adapter.save(true)
-    const posts = calls.filter((call) => call.method === 'POST')
-    expect(JSON.parse(posts[0]!.body!)).toEqual({ ids: ['a', 'b'], hidden: false })
+    const post = calls.find((call) => call.method === 'POST')!
+    expect(JSON.parse(post.body!)).toEqual({ ids: ['declared-a', 'declared-b'] })
   })
 
   it('opencode 黑名单派：groupOff = 全不选；取消 = POST {ids:[]}（groupOff 全隐藏）', async () => {

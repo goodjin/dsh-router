@@ -20,7 +20,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ModelLevelsPanel } from '../../src/client/model-levels-panel.tsx'
 import type { CollaborationApi, CollaborationModelLevelsSnapshot, ModelEnableState } from '../../src/client/collaboration-api.ts'
-import { providerEnableAdapters } from '../../src/client/provider-enable-sync.ts'
+import { EMPTY_CATALOG_REASON, PLUGIN_ENABLE_ROUTES, providerEnableAdapters, resetPluginEnableAdapters } from '../../src/client/provider-enable-sync.ts'
 
 const COLLAPSED_STORAGE_KEY = 'router:model-levels:collapsed'
 
@@ -33,6 +33,9 @@ beforeEach(() => {
   container = document.createElement('div')
   document.body.append(container)
   root = createRoot(container)
+  // 面板测试不打真路由：12 家适配器重种成 404，缺席目录时仍画横条、勾选框禁用。
+  providerEnableAdapters.clear()
+  resetPluginEnableAdapters(async () => ({ ok: false, status: 404, json: async () => ({ ok: false }) }))
 })
 
 afterEach(() => {
@@ -46,7 +49,10 @@ afterEach(() => {
 
 /** 等微任务落定（让 useEffect 里的异步 reload 完成并 flush 渲染）。 */
 async function flush(): Promise<void> {
-  await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); await Promise.resolve() })
+  // 12 家插件适配器按顺序读状态，每家至少两跳；把微任务排空再断言。
+  for (let i = 0; i < 40; i += 1) {
+    await act(async () => { await Promise.resolve() })
+  }
 }
 
 /** 挂载面板并等首次快照到位。 */
@@ -369,7 +375,10 @@ describe('ModelLevelsPanel — 按 provider 分组', () => {
     const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC })
     await mount(makeApi(f.fetch))
     const groups = [...container.querySelectorAll<HTMLElement>('[data-router-model-levels-group]')]
-    expect(groups.map((group) => group.getAttribute('data-router-model-levels-provider'))).toEqual(['deepseek', 'acp:zcode', 'acp:qwen-office', ''])
+    const ids = groups.map((group) => group.getAttribute('data-router-model-levels-provider'))
+    // 目录里的家在前；已注册、但这份快照里没有的插件家接在后面（只有横条）。
+    expect(ids.slice(0, 4)).toEqual(['deepseek', 'acp:zcode', 'acp:qwen-office', ''])
+    expect(ids.slice(4)).toEqual(Object.keys(PLUGIN_ENABLE_ROUTES))
     expect(groupOf('deepseek')!.querySelectorAll('[data-router-model-levels-row]')).toHaveLength(2)
     expect(groupOf('acp:zcode')!.querySelectorAll('[data-router-model-levels-row]')).toHaveLength(1)
     expect(groupOf('acp:qwen-office')!.querySelectorAll('[data-router-model-levels-row]')).toHaveLength(1)
@@ -573,7 +582,7 @@ describe('ModelLevelsPanel — 并发保存', () => {
     await mount(makeApi(failingCcFetch))
     expect(container.querySelector('[data-router-provider-concurrency-error]')).not.toBeNull()
     expect(container.textContent).toContain('cc boom')
-    expect(container.querySelectorAll('[data-router-model-levels-group]')).toHaveLength(4)
+    expect(container.querySelectorAll('[data-router-model-levels-group]')).toHaveLength(4 + Object.keys(PLUGIN_ENABLE_ROUTES).length)
     // 并发不可用时标题行只显示 provider，不画输入。
     expect(groupOf('deepseek')!.querySelector('input[data-router-model-levels-limit]')).toBeNull()
   })
@@ -742,7 +751,7 @@ describe('ModelLevelsPanel — key 型 provider 的启用开关与模型勾选',
     expect(providerToggle('deepseek')!.disabled).toBe(true)
     expect(modelCheckbox('deepseek', 'deepseek-chat')).toBeNull()
     // Router 自己的数据不受影响：分组与行照常。
-    expect(container.querySelectorAll('[data-router-model-levels-group]')).toHaveLength(4)
+    expect(container.querySelectorAll('[data-router-model-levels-group]')).toHaveLength(4 + Object.keys(PLUGIN_ENABLE_ROUTES).length)
     expect(rowOf('deepseek', 'deepseek-chat')).not.toBeNull()
     expect(rowOf('acp:zcode', 'glm-4.6')).not.toBeNull()
   })
@@ -929,7 +938,7 @@ describe('ModelLevelsPanel — 插件家启用同步（第二轮）', () => {
     }
   })
 
-  it('插件家保存失败：勾选回滚、其他家不受影响', async () => {
+  it('插件家保存失败：勾选回滚，横条下写出原因', async () => {
     providerEnableAdapters.set('acp:zcode', {
       load: async () => false,
       save: async () => { throw new Error('boom') },
@@ -941,8 +950,43 @@ describe('ModelLevelsPanel — 插件家启用同步（第二轮）', () => {
       expect(toggle.disabled).toBe(false)
       await clickCheckbox(toggle)
       expect(providerToggle('acp:zcode')!.checked).toBe(false)
+      const failed = groupOf('acp:zcode')!.querySelector('[data-router-model-enable-provider-failed]')
+      expect(failed).not.toBeNull()
+      expect(failed!.textContent).toContain('boom')
+      expect(failed!.textContent).toContain('已回滚')
       // 别的插件家照常（qwen-office 无条目 → 路由读不到 → 按家禁用）。
       expect(providerToggle('acp:qwen-office')!.disabled).toBe(true)
+    } finally {
+      providerEnableAdapters.delete('acp:zcode')
+    }
+  })
+
+  it('目录里没有的插件家仍画横条；接口 404 时勾选框禁用', async () => {
+    // beforeEach 把 12 家重种成 404。快照里没有 acp:acp-trae-cn，卡片仍应在。
+    const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC, modelEnable: ENABLE })
+    await mount(makeApi(f.fetch))
+    const card = groupOf('acp:acp-trae-cn')
+    expect(card).not.toBeNull()
+    expect(card!.querySelectorAll('[data-router-model-levels-row]')).toHaveLength(0)
+    const toggle = providerToggle('acp:acp-trae-cn')!
+    expect(toggle.disabled).toBe(true)
+    expect(toggle.title).toContain('该插件未安装或接口不可用')
+    expect(card!.querySelector('[data-router-model-levels-provider-name]')).not.toBeNull()
+    expect(card!.querySelector('button[data-router-model-levels-collapse="acp:acp-trae-cn"]')).not.toBeNull()
+  })
+
+  it('清单为空时勾选框禁用，并注明拿不到清单', async () => {
+    providerEnableAdapters.set('acp:zcode', {
+      load: async () => ({ unavailable: true, reason: EMPTY_CATALOG_REASON }),
+      save: async () => { throw new Error('should not save') },
+    })
+    try {
+      const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC })
+      await mount(makeApi(f.fetch))
+      const toggle = providerToggle('acp:zcode')!
+      expect(toggle.disabled).toBe(true)
+      expect(toggle.checked).toBe(false)
+      expect(toggle.title).toContain(EMPTY_CATALOG_REASON)
     } finally {
       providerEnableAdapters.delete('acp:zcode')
     }
