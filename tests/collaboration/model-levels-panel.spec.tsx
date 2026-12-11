@@ -279,7 +279,12 @@ function groupOf(provider: string): HTMLElement | null {
   return container.querySelector<HTMLElement>(`[data-router-model-levels-group][data-router-model-levels-provider="${provider}"]`)
 }
 
-/** 某个 provider 卡片上的启用开关（仅 key 型 provider 才有）。 */
+/** 某个 provider 卡片横条（每家一条，key 型与插件家底色不同）。 */
+function providerBar(provider: string): HTMLElement | null {
+  return groupOf(provider)?.querySelector<HTMLElement>('[data-router-model-levels-provider-bar]') ?? null
+}
+
+/** 某个 provider 卡片上的启用开关（每家都画；插件家禁用）。 */
 function providerToggle(provider: string): HTMLInputElement | null {
   return groupOf(provider)?.querySelector<HTMLInputElement>(`input[data-router-model-enable-provider="${provider}"]`) ?? null
 }
@@ -632,24 +637,60 @@ describe('ModelLevelsPanel — 搜索、筛选与降级提示', () => {
 })
 
 describe('ModelLevelsPanel — key 型 provider 的启用开关与模型勾选', () => {
-  it('key 型卡片画启用开关与模型勾选（按禁用清单显示）；非 key 型 provider 一样都不画', async () => {
+  it('key 型卡片启用开关可用且带模型勾选（按禁用清单显示）；插件家勾选框画出来但禁用（第二批接入）', async () => {
     const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC, modelEnable: ENABLE })
     await mount(makeApi(f.fetch))
     // key 型（deepseek）：有开关、有模型勾选；模型按 disabled.models 显示。
     expect(providerToggle('deepseek')).not.toBeNull()
     expect(providerToggle('deepseek')!.checked).toBe(true)
+    expect(providerToggle('deepseek')!.disabled).toBe(false)
     expect(modelCheckbox('deepseek', 'deepseek-chat')!.checked).toBe(true)
     expect(modelCheckbox('deepseek', 'deepseek-reasoner')!.checked).toBe(false)
-    // 模型行插件家（acp:zcode / acp:qwen-office）：不画启用开关，也不画模型勾选；其余控件照常。
-    expect(providerToggle('acp:zcode')).toBeNull()
-    expect(providerToggle('acp:qwen-office')).toBeNull()
+    // 插件家（acp:zcode / acp:qwen-office）：横条勾选框画出来但禁用；模型行勾选仍不画。
+    expect(providerToggle('acp:zcode')!.disabled).toBe(true)
+    expect(providerToggle('acp:zcode')!.title).toContain('第二批接入')
+    expect(providerToggle('acp:qwen-office')!.disabled).toBe(true)
     expect(modelCheckbox('acp:zcode', 'glm-4.6')).toBeNull()
     expect(modelCheckbox('acp:qwen-office', 'glm-4.6')).toBeNull()
     expect(weightInput('acp:zcode', 'glm-4.6')).not.toBeNull()
     expect(levelSelect('acp:zcode', 'glm-4.6')).not.toBeNull()
     expect(collapseButton('acp:zcode')).not.toBeNull()
-    // 未接入可路由目录的组不画启用开关。
-    expect(providerToggle('')).toBeNull()
+    // 未接入可路由目录的组：勾选框同样画出来但禁用。
+    expect(providerToggle('')!.disabled).toBe(true)
+  })
+
+  it('provider 横条：每家一条，key 型淡蓝与插件家淡黄两种底色不同', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC, modelEnable: ENABLE })
+    await mount(makeApi(f.fetch))
+    expect(providerBar('deepseek')).not.toBeNull()
+    expect(providerBar('acp:zcode')).not.toBeNull()
+    const keyColor = providerBar('deepseek')!.style.background
+    const pluginColor = providerBar('acp:zcode')!.style.background
+    expect(keyColor).not.toBe(pluginColor)
+    expect(keyColor).not.toBe('')
+    // 横条上内容齐：勾选框 + 名称 + 并发占用 + 并发输入 + 收起按钮。
+    const bar = providerBar('deepseek')!
+    expect(bar.querySelector('input[data-router-model-enable-provider="deepseek"]')).not.toBeNull()
+    expect(bar.querySelector('[data-router-model-levels-provider-name]')).not.toBeNull()
+    expect(bar.querySelector('[data-router-provider-concurrency-usage]')).not.toBeNull()
+    expect(bar.querySelector('input[data-router-model-levels-limit]')).not.toBeNull()
+    expect(bar.querySelector('button[data-router-model-levels-collapse="deepseek"]')).not.toBeNull()
+  })
+
+  it('模型列表表头与数据行共用同一套 grid 列，表头带浅背景色', async () => {
+    const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC, modelEnable: ENABLE })
+    await mount(makeApi(f.fetch))
+    const header = headerOf('deepseek')!
+    expect(header.style.background).not.toBe('')
+    const grid = header.style.gridTemplateColumns
+    expect(grid).not.toBe('')
+    for (const model of ['deepseek-chat', 'deepseek-reasoner']) {
+      expect(rowOf('deepseek', model)!.style.gridTemplateColumns).toBe(grid)
+    }
+    // 非 key 型（acp:zcode）的表头与行也对齐（少一列启用）。
+    const zcGrid = headerOf('acp:zcode')!.style.gridTemplateColumns
+    expect(zcGrid).not.toBe(grid)
+    expect(rowOf('acp:zcode', 'glm-4.6')!.style.gridTemplateColumns).toBe(zcGrid)
   })
 
   it('点 provider 启用开关 → POST 体 { action:"set-provider", provider, enabled:false }', async () => {
@@ -694,7 +735,8 @@ describe('ModelLevelsPanel — key 型 provider 的启用开关与模型勾选',
     await mount(makeApi(f.fetch))
     expect(container.querySelector('[data-router-model-enable-error]')).not.toBeNull()
     expect(container.textContent).toContain('启用状态读取失败')
-    expect(providerToggle('deepseek')).toBeNull()
+    // 状态读不到时 key 型无从判定：deepseek 按插件家口径画禁用勾选框。
+    expect(providerToggle('deepseek')!.disabled).toBe(true)
     expect(modelCheckbox('deepseek', 'deepseek-chat')).toBeNull()
     // Router 自己的数据不受影响：分组与行照常。
     expect(container.querySelectorAll('[data-router-model-levels-group]')).toHaveLength(4)

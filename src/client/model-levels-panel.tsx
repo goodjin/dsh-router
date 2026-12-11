@@ -7,19 +7,26 @@
  *  - 权重是 **provider + model** 的属性：同一模型在不同家可以不同；保存发
  *    `{ provider, model, weight }`。
  *
- * 界面结构（用户口径 2026-12-09 起：一屏 provider 卡片，不再拆上下两个面板）：
- *  - 每个 provider 一张卡片；标题行 = provider 名 + 启用开关（仅 key 型）+ 当前占用/上限
- *    （满了标红注「满」）+ 该家并发数输入（{ provider, limit }）+ 收起/展开按钮；
+ * 界面结构（用户口径 2026-12-09 起：一屏 provider 卡片；2026-12-11 起样式先行第一轮）：
+ *  - 每个 provider 一张卡片；卡片顶部是一条**浅色背景横条**（独占一行、贴卡片上缘、圆角随卡片）：
+ *    启用勾选框（每家都画）+ provider 名（flex:1）+ 并发占用「并发 a/b（满）」+ 并发上限输入
+ *    （{ provider, limit }）+ 收起/展开按钮。横条底色两种：key 型淡蓝、插件家淡黄
+ *    （KEY_PROVIDER_BAR_COLOR / PLUGIN_PROVIDER_BAR_COLOR）。
+ *  - **启用勾选框每家都画**：key 型照旧走 /model-enable/state；插件家本轮只摆结构、勾选框禁用，
+ *    接缝是模块内 ProviderEnableAdapter 注册表（provider → { load, save }），key 型现有逻辑
+ *    经注册表走，插件家第二批接入只补注册表条目；
  *  - 卡片体内每个模型一行：模型勾选（仅 key 型 provider 有）+ 模型名/模型 id +
- *    该家权重输入 + 能力级别下拉；
+ *    该家权重输入 + 能力级别下拉；表头与数据行共用同一套 CSS grid 列（rowGridStyle，
+ *    key 型多一列启用），表头带第三种更浅的中性底色（HEADER_BAR_COLOR）；
  *  - 顶部保留一处默认并发上限（{ default }）。
  *  - 卡片收起状态记在 localStorage（router 前缀键），打开时按记忆恢复，没记忆默认展开；
  *    收起时不渲染模型行、不发任何请求。
  *
  * key 型 provider 启用清单来自宿主 dsh-model-enable 插件（同源 GET/POST /model-enable/state，
- * 不引它的包）：disabled 是禁用清单；provider 出现在它的 providers 里 = key 型，才画启用开关
- * 与模型勾选；十二家模型行插件的 provider 不画这两样，其余控件照常。provider 被禁用时其模型行
- * 勾选置灰但保留原值。该接口失败只影响这部分控件（卡片上提示），不拖垮 Router 自己的数据。
+ * 不引它的包）：disabled 是禁用清单；provider 出现在它的 providers 里 = key 型，启用开关可用、
+ * 模型行有勾选。插件家横条上的勾选框禁用并提示去对应插件设置页勾选（第二批接入）。
+ * provider 被禁用时其模型行勾选置灰但保留原值。该接口失败只影响这部分控件（卡片上提示），
+ * 不拖垮 Router 自己的数据。
  *
  * 数据源 = GET /router/collaboration/model-levels 快照（每行带 providers 与 weights），
  * 并发数据来自 GET /router/collaboration/provider-concurrency。乐观更新，失败回滚并标 failed。
@@ -108,6 +115,21 @@ function writeCollapsed(collapsed: ReadonlySet<string>): void {
 const LEVEL_FILTERS = ['all', 'high', 'medium', 'low'] as const
 type LevelFilter = (typeof LEVEL_FILTERS)[number]
 
+/**
+ * provider 启用适配器（第二轮接缝）：每家一个条目，勾选框能不能用看注册表里有没有它。
+ * - load：读该家当前的启用状态，三态 boolean | 'partial'（partial = 部分启用，留给整家开关语义用）；
+ * - save：把启用状态写回该家自己的通道。
+ * key 型 provider（宿主 dsh-model-enable）的现有逻辑经这个注册表走；插件家（acp: 等模型行插件）
+ * 第二批接入时只往注册表里补条目，界面结构本轮已就位（勾选框画出来但禁用）。
+ */
+export interface ProviderEnableAdapter {
+  load(): Promise<boolean | 'partial'>
+  save(enabled: boolean): Promise<void>
+}
+
+/** 模块内注册表：provider id → 适配器；本轮只种 key 型，插件家第二批补。 */
+const providerEnableAdapters = new Map<string, ProviderEnableAdapter>()
+
 const PANEL_STYLE: CSSProperties = {
   border: '1px solid var(--dsw-alias-border-l2, #e4e7ec)',
   borderRadius: 8,
@@ -162,28 +184,44 @@ const GROUP_STYLE: CSSProperties = {
   padding: '0 8px 4px',
 }
 
-const PROVIDER_ROW_STYLE: CSSProperties = {
+/**
+ * provider 横条底色（本轮定，用户确认「一条横条放全部」）：
+ * - key 型 provider（宿主 dsh-model-enable 管的）淡蓝；
+ * - 插件家（acp: 等模型行插件的 provider）淡黄。
+ * 两种浅色互斥可辨，token 不存在时退 hex 兜底，浅色下都可读。
+ */
+const KEY_PROVIDER_BAR_COLOR = 'var(--dsw-alias-bg-info-soft, #e8f0fe)'
+const PLUGIN_PROVIDER_BAR_COLOR = 'var(--dsw-alias-bg-warn-soft, #fdf6e3)'
+/** 模型列表表头底色：第三种更浅的中性色，与横条区分。 */
+const HEADER_BAR_COLOR = 'var(--dsw-alias-bg-layer-1, #f7f8fa)'
+
+/** provider 横条：贴卡片上缘独占一行（负 margin 抵消卡片 padding，圆角随卡片）。 */
+const PROVIDER_BAR_STYLE: CSSProperties = {
   display: 'flex',
   alignItems: 'center',
   gap: 8,
-  padding: '6px 0 4px',
+  padding: '6px 8px',
+  margin: '0 -8px 6px',
+  borderRadius: '6px 6px 0 0',
   fontSize: 12,
 }
 
-const ROW_LABEL_STYLE: CSSProperties = {
-  flex: 1,
-  minWidth: 0,
-  overflowWrap: 'anywhere',
+/** 模型行 / 表头行共用的网格列：表头与数据列严格对齐（key 型多一列启用勾选）。 */
+function rowGridStyle(keyProvider: boolean): CSSProperties {
+  return {
+    display: 'grid',
+    gridTemplateColumns: keyProvider ? '22px minmax(0, 1fr) 64px auto' : 'minmax(0, 1fr) 64px auto',
+    columnGap: 8,
+    alignItems: 'center',
+    padding: '5px 0',
+    borderTop: '1px solid var(--dsw-alias-border-l2, #eef0f4)',
+    fontSize: 12,
+  }
 }
 
-/** 模型行上方的表头行（小号弱化文字，列对齐下方控件）。 */
-const HEADER_ROW_STYLE: CSSProperties = {
-  display: 'flex',
-  alignItems: 'center',
-  gap: 8,
-  padding: '4px 0 0',
-  fontSize: 11,
-  color: '#6b7078',
+const ROW_LABEL_STYLE: CSSProperties = {
+  minWidth: 0,
+  overflowWrap: 'anywhere',
 }
 
 const MUTED_STYLE: CSSProperties = {
@@ -332,6 +370,21 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
       return next
     })
   }, [])
+
+  // key 型 provider 的启用适配器种进注册表（接缝就位）：load 走 /model-enable/state，save 走现有 POST。
+  // 插件家（acp: 等模型行插件）第二批接入时往同一个注册表补条目即可，界面不用再改。
+  useEffect(() => {
+    for (const item of enableState?.providers ?? []) {
+      if (providerEnableAdapters.has(item.id)) continue
+      providerEnableAdapters.set(item.id, {
+        load: async () => {
+          const state = await props.api.readModelEnableState()
+          return !state.disabled.providers.includes(item.id)
+        },
+        save: async (enabled) => { await props.api.saveModelEnableProvider(item.id, enabled) },
+      })
+    }
+  }, [enableState, props.api])
 
   /** 开关某家 key 型 provider：乐观更新 → POST { action:'set-provider', provider, enabled } → 失败回滚 + 标 failed。 */
   const saveProviderEnabled = useCallback(async (provider: string, enabled: boolean): Promise<void> => {
@@ -695,8 +748,11 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
               data-router-model-levels-provider={provider}
               style={GROUP_STYLE}
             >
-              <div data-router-model-levels-provider-row style={PROVIDER_ROW_STYLE}>
-                <span data-router-model-levels-provider-name style={{ flex: 1, fontWeight: 600 }}>{label}</span>
+              <div
+                data-router-model-levels-provider-row
+                data-router-model-levels-provider-bar
+                style={{ ...PROVIDER_BAR_STYLE, background: keyProvider ? KEY_PROVIDER_BAR_COLOR : PLUGIN_PROVIDER_BAR_COLOR }}
+              >
                 {keyProvider ? (
                   <input
                     type="checkbox"
@@ -709,7 +765,17 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
                     onChange={(event) => { void saveProviderEnabled(provider, event.currentTarget.checked) }}
                     style={{ flex: 'none' }}
                   />
-                ) : null}
+                ) : (
+                  <input
+                    type="checkbox"
+                    data-router-model-enable-provider={provider}
+                    aria-label={`启用（${label}）`}
+                    disabled
+                    title="该家的启用同步第二批接入，当前请在对应插件的设置页里勾选"
+                    style={{ flex: 'none' }}
+                  />
+                )}
+                <span data-router-model-levels-provider-name style={{ flex: 1, minWidth: 0, fontWeight: 600 }}>{label}</span>
                 {limit !== undefined ? (
                   <>
                     <span
@@ -764,11 +830,14 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
                 </div>
               ) : null}
               {!cardCollapsed && cardRows.length > 0 ? (
-                <div data-router-model-levels-header style={HEADER_ROW_STYLE}>
-                  {keyProvider ? <span style={{ flex: 'none', width: 16 }}>启用</span> : null}
-                  <span style={{ flex: 1, minWidth: 0 }}>模型</span>
-                  <span style={{ flex: 'none', width: 64, textAlign: 'right' }}>权重 0–10</span>
-                  <span style={{ flex: 'none' }}>级别</span>
+                <div
+                  data-router-model-levels-header
+                  style={{ ...rowGridStyle(keyProvider), background: HEADER_BAR_COLOR, fontSize: 11, color: '#6b7078', borderTop: 'none', padding: '4px 0' }}
+                >
+                  {keyProvider ? <span>启用</span> : null}
+                  <span>模型</span>
+                  <span style={{ textAlign: 'right' }}>权重 0–10</span>
+                  <span>级别</span>
                 </div>
               ) : null}
               {cardCollapsed ? null : cardRows.map((entry) => {
@@ -790,7 +859,7 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
                     data-router-model-levels-model={entry.model}
                     data-router-model-levels-level={level}
                     data-router-model-levels-source={source}
-                    style={ROW_STYLE}
+                    style={rowGridStyle(keyProvider)}
                   >
                     {keyProvider ? (
                       <input
@@ -841,9 +910,9 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
                       <option value="medium">中</option>
                       <option value="low">低</option>
                     </select>
-                    {levelState === 'failed' ? <span data-router-model-levels-save-failed role="alert" style={{ ...MUTED_STYLE, color: '#b91c1c' }}>保存失败，已回滚</span> : null}
-                    {weightState?.state === 'failed' ? <span data-router-model-levels-weight-failed role="alert" style={{ ...MUTED_STYLE, color: '#b91c1c' }}>权重保存失败，已回滚</span> : null}
-                    {enableModelState?.state === 'failed' ? <span data-router-model-enable-save-failed role="alert" style={{ ...MUTED_STYLE, color: '#b91c1c' }}>启用保存失败，已回滚</span> : null}
+                    {levelState === 'failed' ? <span data-router-model-levels-save-failed role="alert" style={{ ...MUTED_STYLE, color: '#b91c1c', gridColumn: '1 / -1' }}>保存失败，已回滚</span> : null}
+                    {weightState?.state === 'failed' ? <span data-router-model-levels-weight-failed role="alert" style={{ ...MUTED_STYLE, color: '#b91c1c', gridColumn: '1 / -1' }}>权重保存失败，已回滚</span> : null}
+                    {enableModelState?.state === 'failed' ? <span data-router-model-enable-save-failed role="alert" style={{ ...MUTED_STYLE, color: '#b91c1c', gridColumn: '1 / -1' }}>启用保存失败，已回滚</span> : null}
                   </div>
                 )
               })}
