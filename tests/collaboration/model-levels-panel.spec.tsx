@@ -20,6 +20,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ModelLevelsPanel } from '../../src/client/model-levels-panel.tsx'
 import type { CollaborationApi, CollaborationModelLevelsSnapshot, ModelEnableState } from '../../src/client/collaboration-api.ts'
+import { providerEnableAdapters } from '../../src/client/provider-enable-sync.ts'
 
 const COLLAPSED_STORAGE_KEY = 'router:model-levels:collapsed'
 
@@ -38,6 +39,8 @@ afterEach(() => {
   act(() => { root.unmount() })
   container.remove()
   localStorage.clear()
+  // 注册表是模块级共享状态：面板的 key 型种入会跨测试残留，这里清掉保持用例独立。
+  providerEnableAdapters.clear()
   vi.restoreAllMocks()
 })
 
@@ -646,17 +649,17 @@ describe('ModelLevelsPanel — key 型 provider 的启用开关与模型勾选',
     expect(providerToggle('deepseek')!.disabled).toBe(false)
     expect(modelCheckbox('deepseek', 'deepseek-chat')!.checked).toBe(true)
     expect(modelCheckbox('deepseek', 'deepseek-reasoner')!.checked).toBe(false)
-    // 插件家（acp:zcode / acp:qwen-office）：横条勾选框画出来但禁用；模型行勾选仍不画。
+    // 插件家（acp:zcode / acp:qwen-office）：路由读不到（测试环境未装）→ 勾选框按家禁用。
     expect(providerToggle('acp:zcode')!.disabled).toBe(true)
-    expect(providerToggle('acp:zcode')!.title).toContain('第二批接入')
+    expect(providerToggle('acp:zcode')!.title).toContain('该插件未安装或接口不可用')
     expect(providerToggle('acp:qwen-office')!.disabled).toBe(true)
     expect(modelCheckbox('acp:zcode', 'glm-4.6')).toBeNull()
     expect(modelCheckbox('acp:qwen-office', 'glm-4.6')).toBeNull()
     expect(weightInput('acp:zcode', 'glm-4.6')).not.toBeNull()
     expect(levelSelect('acp:zcode', 'glm-4.6')).not.toBeNull()
     expect(collapseButton('acp:zcode')).not.toBeNull()
-    // 未接入可路由目录的组：勾选框同样画出来但禁用。
-    expect(providerToggle('')!.disabled).toBe(true)
+    // 未接入可路由目录的兜底组不画启用勾选框（现状保持）。
+    expect(providerToggle('')).toBeNull()
   })
 
   it('provider 横条：每家一条，key 型淡蓝与插件家淡黄两种底色不同', async () => {
@@ -897,5 +900,51 @@ describe('ModelLevelsPanel — key 型 provider 缺席目录时也能设并发�
     const weight = card.querySelector<HTMLInputElement>('input[data-router-model-levels-weight]')
     expect(weight).toBeTruthy()
     expect(weight!.value).toBe('5')
+  })
+})
+
+describe('ModelLevelsPanel — 插件家启用同步（第二轮）', () => {
+  it('注册表有条目的插件家：勾选框可用、半选渲染、保存走适配器并触发目录刷新', async () => {
+    const saves: boolean[] = []
+    let state: boolean | 'partial' = 'partial'
+    providerEnableAdapters.set('acp:zcode', {
+      load: async () => state,
+      save: async (enabled) => { saves.push(enabled); state = enabled },
+    })
+    try {
+      const refreshes: number[] = []
+      const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC })
+      await act(async () => { root.render(createElement(ModelLevelsPanel, { api: makeApi(f.fetch), onRefreshCatalog: () => { refreshes.push(1) } })) })
+      await flush()
+      const toggle = providerToggle('acp:zcode')!
+      expect(toggle.disabled).toBe(false)
+      expect(toggle.indeterminate).toBe(true)
+      await clickCheckbox(toggle)
+      expect(saves).toEqual([true])
+      expect(providerToggle('acp:zcode')!.checked).toBe(true)
+      expect(providerToggle('acp:zcode')!.indeterminate).toBe(false)
+      expect(refreshes).toHaveLength(1)
+    } finally {
+      providerEnableAdapters.delete('acp:zcode')
+    }
+  })
+
+  it('插件家保存失败：勾选回滚、其他家不受影响', async () => {
+    providerEnableAdapters.set('acp:zcode', {
+      load: async () => false,
+      save: async () => { throw new Error('boom') },
+    })
+    try {
+      const f = makeFetch({ snapshot: SNAPSHOT, concurrency: CC })
+      await mount(makeApi(f.fetch))
+      const toggle = providerToggle('acp:zcode')!
+      expect(toggle.disabled).toBe(false)
+      await clickCheckbox(toggle)
+      expect(providerToggle('acp:zcode')!.checked).toBe(false)
+      // 别的插件家照常（qwen-office 无条目 → 路由读不到 → 按家禁用）。
+      expect(providerToggle('acp:qwen-office')!.disabled).toBe(true)
+    } finally {
+      providerEnableAdapters.delete('acp:zcode')
+    }
   })
 })

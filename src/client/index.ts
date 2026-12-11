@@ -16,6 +16,7 @@
  */
 
 import { createCollaborationApi } from './collaboration-api.ts'
+import { refreshGlobalCatalog } from './provider-enable-sync.ts'
 import type { CollaborationStore } from './collaboration-store.ts'
 import { startCollaborationStore } from './collaboration-store.ts'
 import { registerCollaborationView } from './collaboration-view.tsx'
@@ -40,6 +41,8 @@ export interface SlotsHost {
 export interface PluginContext {
   logger?(name: string): { info(message: string): void; warn(message: string): void }
   effect?(callback: () => unknown): unknown
+  /** Cordis 取服务：插件家启用保存后经它取 modelDirectories 刷新目录快照（缺失时降级）。 */
+  get?(key: string): unknown
   slots?: SlotsHost
   sessions?: { refreshProjections?(sessionId: string): unknown }
   uiSession?: {
@@ -283,8 +286,12 @@ function applyWorkbench(ctx?: PluginContext): void {
 
   // 模型能力级别统一面板（settings.models.footer 插槽，order=200，跨 provider 配置）。
   // 面板自己用共享包 controller + 同源 fetch 取数，失败可见、不挡设置页其余部分。
+  // 插件家启用保存成功后失效重载全局模型目录快照（modelDirectories 服务缺失时守卫降级）。
   try {
-    registerModelLevelsPanel(slots!, { api: createCollaborationApi() })
+    registerModelLevelsPanel(slots!, {
+      api: createCollaborationApi(),
+      onRefreshCatalog: () => refreshGlobalCatalog(() => safeGet(() => (safeCtx as { get?(key: string): unknown }).get?.('modelDirectories'))),
+    })
   } catch (error) {
     log.warn(`model-levels panel failed to register: ${errorMessageOf(error)}`)
   }
