@@ -666,7 +666,7 @@ describe('dispatch role models', () => {
     expect(sequence[0]!.model).toBe(agentOptions!.model)
   })
 
-  it('派发不能指定模型：带 provider/model 一律 INVALID_INPUT，且在建任务和读角色之前拒绝', async () => {
+  it('派发可显式指定模型（provider + model 成对提供）：成对校验生效，指定模型为首项，回退链去重续接', async () => {
     const { records, roles } = await makeDeps()
     await roles.save({
       name: '执行者',
@@ -699,16 +699,13 @@ describe('dispatch role models', () => {
         },
       },
     })
+    // 只传 provider 报错。
     await expect(run(tool, { ...BASE_ARGS, provider: 'only-provider' })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    // 只传 model 报错。
     await expect(run(tool, { ...BASE_ARGS, model: 'only-model' })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
-    await expect(run(tool, { ...BASE_ARGS, provider: 'deepseek', model: 'deepseek-chat' })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
-    expect(reads).toBe(0)
-    expect(await records.list('root-1', { kind: 'task' })).toEqual([])
-    expect(runs.size).toBe(0)
-    expect(agentOptions).toBeUndefined()
-
-    // 不带模型参数正常派发：random=0 → 2 元素洗牌后 [deepseek, openai]，第一项 deepseek。
-    await run(tool, { ...BASE_ARGS })
+    // 成对传参且模型可路由：成功派发，指定模型为首项，回退链去重续接。
+    const result = await run(tool, { ...BASE_ARGS, provider: 'deepseek', model: 'deepseek-chat' }) as { explicitModel?: { provider: string; model: string } }
+    expect(result.explicitModel).toEqual({ provider: 'deepseek', model: 'deepseek-chat' })
     expect(agentOptions).toEqual({ provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'medium' })
     expect(runs.get('child-override')?.sequence).toEqual([
       { provider: 'deepseek', model: 'deepseek-chat' },
@@ -716,14 +713,14 @@ describe('dispatch role models', () => {
     ])
   })
 
-  it('工具参数里没有 provider/model；工具说明写明模型由角色自己决定', async () => {
+  it('工具参数包含 provider/model；工具说明写明可显式指定模型', async () => {
     const { records, roles } = await makeDeps()
     const tool = buildDispatchTool({ records, roles, modelCatalog: dispatchableCatalog() })
     const properties = (tool.parameters as { properties: Record<string, unknown> }).properties
-    expect(properties).not.toHaveProperty('provider')
-    expect(properties).not.toHaveProperty('model')
-    expect(tool.description).toContain('不能指定模型')
-    expect(tool.description).not.toContain('仅这一次')
+    expect(properties).toHaveProperty('provider')
+    expect(properties).toHaveProperty('model')
+    expect(tool.description).toContain('显式指定')
+    expect(tool.description).toContain('provider + model')
   })
 
   it('continue 带 provider 或 model 时 INVALID_INPUT，不投递也不改任务正文', async () => {

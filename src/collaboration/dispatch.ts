@@ -192,12 +192,12 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       'parentTaskId 可选，新任务作为它的子任务，通常传主任务）。' +
       'spawn=轻装新建（默认，材料自足，子会话不继承你的对话历史）；' +
       'continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述）。' +
-      '子会话用哪个模型由能力级别决定（level 参数，高/中/低，不传默认中）：从宿主可路由目录里该级别的模型' +
-      '（显式标签 > 内置预填 > 默认中）均匀随机选一个，排成回退链；熔断中的模型会被跳过（按提供方+模型逐个记，出错后一段时间内不参与回退），' +
+      '子会话模型可按能力级别自动选（level 参数，高/中/低，不传默认中），或显式指定 provider + model（必须成对提供）；' +
+      '自动选：从宿主可路由目录里该级别的模型（显式标签 > 内置预填 > 默认中）均匀随机选一个，排成回退链；熔断中的模型会被跳过（按提供方+模型逐个记，出错后一段时间内不参与回退），' +
       '全部熔断时仍照常派；目录里已不存在的模型与额度不足的模型自动跳过（都不作为起点、不进回退链，目录/额度说明块写明）；' +
-      '所选级别没有可路由模型时退到「中」再派（level.fallback 写明原因）；「中」也没有可路由模型时拒绝派发并说明' +
-      '（建任务前拒绝，不留孤儿任务）。' +
-      '派发时不能指定模型（要换档位请传 level，本工具不接受 provider/model）；' +
+      '所选级别没有可路由模型时退到「中」再派（level.fallback 写明原因）；「中」也没有可路由模型时拒绝派发并说明（建任务前拒绝，不留孤儿任务）。' +
+      '显式指定：传 provider + model（提供方 id + 模型 id，取值来自宿主模型目录），校验目录可路由后作为派发首项；' +
+      '失败后回退链去重续接既有按 level 得到的候选；不传则完全按 level 自动选。' +
       '推理强度按换过去那个模型自己的中间档给：目录能查到它声明的档位时取中间一档，查不到就不带这一项（按模型/通道自己的默认）。' +
       'rootSessionId 必须显式传入。',
     parameters: {
@@ -212,7 +212,9 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           enum: [...DISPATCH_MODES],
           description: 'spawn 新建子会话；continue 向 expectedChildId 指定的既有子会话追加要求，失败不换模式',
         },
-        level: { type: 'string', enum: [...DISPATCH_LEVELS], description: '能力级别：high/medium/low（界面显示 高/中/低），不传默认 medium；只对 spawn 生效。子会话模型从该级别的候选里均匀随机选一个并自动排成回退链；要换档位传 level，不要传 provider/model（工具不接受）' },
+        provider: { type: 'string', description: '模型提供方 id（宿主模型目录里的提供方）；与 model 必须成对提供，只在 spawn 生效；不传则按 level 自动选' },
+        model: { type: 'string', description: '模型 id（该提供方下的模型）；与 provider 必须成对提供，只在 spawn 生效；不传则按 level 自动选' },
+        level: { type: 'string', enum: [...DISPATCH_LEVELS], description: '能力级别：high/medium/low（界面显示 高/中/低），不传默认 medium；只对 spawn 生效。不传 provider/model 时从该级别的候选里均匀随机选一个并自动排成回退链' },
         taskId: { type: 'string', description: '归属任务的记录 ID（给了就在该任务下派发；省略则自动新建任务）' },
         taskTitle: { type: 'string', description: '省略 taskId 时必填：自动新建的任务标题' },
         parentTaskId: { type: 'string', description: '省略 taskId 时可选：新任务挂在这个父任务下（通常传主任务）' },
@@ -239,6 +241,16 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
             type: 'object',
             additionalProperties: false,
             description: '实际传给子会话的第一个候选（洗牌后的第一项）；候选为空时不出现',
+            properties: {
+              provider: { type: 'string' },
+              model: { type: 'string' },
+            },
+            required: ['provider', 'model'],
+          },
+          explicitModel: {
+            type: 'object',
+            additionalProperties: false,
+            description: '显式指定的模型（传了 provider + model 时才出现）：首项为指定模型，回退链去重续接按 level 选出的候选',
             properties: {
               provider: { type: 'string' },
               model: { type: 'string' },
@@ -370,9 +382,8 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       if (mode !== 'continue' && a.expectedChildId !== undefined) {
         throw new CollaborationError('INVALID_INPUT', 'expectedChildId 只能配合 continue 使用，新建不需要')
       }
-      // 派发不能指定模型：子会话用什么模型由角色自己的候选决定。参数里出现 provider/model 一律拒绝
-      // （在读角色、建任务、投递之前拒绝，什么都不留下）。
-      rejectDispatchModelOverride(a)
+      // 显式指定模型：provider + model 必须成对，只在 spawn 生效（continue 携带则拒绝）。
+      const explicitModel = validateExplicitModel(a, mode)
       if (deps.subagents === undefined) {
         throw new CollaborationError('IO_ERROR', 'subagents 服务不可用：无法创建子会话（检查宿主装载）')
       }
@@ -439,6 +450,22 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       // 读目录（候选全集的唯一来源）：读不到（sessionController 缺席/抛错/形状不对/超时）→ 拒绝派发，
       // 建任务之前拒绝，不留孤儿任务。超时 5 秒并打一行耗时日志（稳定字段 ms/providers/models）。
       const catalog = await readDispatchCatalog(deps.modelCatalog, signal)
+      // 显式指定模型：校验 provider + model 在目录里可路由；合法则作为首项（不因熔断/额度被跳过），
+      // 失败后回退链去重续接既有按 level 得到的候选；不合法则拒绝派发（建任务之前，不留孤儿任务）。
+      let explicitFirst: RoleModelCandidate | undefined
+      if (explicitModel !== undefined) {
+        const verdict = judgeRoutable(
+          catalog.read.routableProviders.map((id) => ({ id })),
+          catalog.read.groups.find((g) => g.id === explicitModel.provider)?.models,
+          explicitModel.provider,
+          explicitModel.model,
+        )
+        if (verdict !== 'present') {
+          const reason = verdict === 'missing' ? '模型不在目录里' : '提供方当前无可用模型（可能已被隐藏）'
+          throw new CollaborationError('INVALID_INPUT', `派发已拒绝：显式指定的模型 ${explicitModel.provider}/${explicitModel.model} ${reason}。请核对模型设置或模型目录。`)
+        }
+        explicitFirst = { provider: explicitModel.provider, model: explicitModel.model }
+      }
       // 级别成员：目录中生效级别为 L 的对 ∪ 显式标签为 L 的对 ∪ 预填为 L 的对（预填对只在 provider
       // 出现在宿主 provider 名单里时才算——没装的提供方不算数）。角色围栏不再参与派发。
       // 权重（可选）：同等可用的候选里按权重抽起点；读失败按空表（默认 5）继续。
@@ -477,8 +504,8 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         }
       } catch { /* 额外名单只为归因，绝不扩大可路由集合。 */ }
       const members = levelMembers(level, catalog, explicitLevels, installed)
-      // 级别退让：chain = [L] 或 [L, 中]（L 本身是中时只有一级）。
-      const chain: DispatchLevel[] = level === 'medium' ? ['medium'] : [level, 'medium']
+      // 级别退让：chain = [L] 或 [L, 中]（L 本身是中时只有一级）。显式指定模型时不走级别退让（chain 只含请求级）。
+      const chain: DispatchLevel[] = explicitModel !== undefined ? [level] : (level === 'medium' ? ['medium'] : [level, 'medium'])
       // 逐级走：目录归因 → 熔断 → 额度；记录每一级的过滤视图，退让时被放弃级的归因进 level.fallback。
       const views: LevelView[] = []
       const fullProviders: string[] = []
@@ -530,7 +557,14 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         break
       }
       const picked = chosen!
-      const used = chain[views.indexOf(picked.view)]!
+      // 显式指定模型时 chain 为空（不退让），used 直接取请求的 level；否则按原逻辑计算。
+      const used = explicitFirst !== undefined ? level : chain[views.indexOf(picked.view)]!
+      // 显式指定模型：首项为指定的模型，回退链为原序列去重（去掉与首项重复的项）。
+      // level 退让信息不适用（显式指定时不退让）。
+      let finalSequence = picked.sequence
+      if (explicitFirst !== undefined) {
+        finalSequence = [explicitFirst, ...picked.sequence.filter((c) => !(c.provider === explicitFirst.provider && c.model === explicitFirst.model))]
+      }
       // 熔断过滤情况随返回值带出去：跳过了哪些、是不是全部熔断（全部熔断也照常派，别让人以为没派）。
       // 熔断信息来自 filterLevel 内部的 breakerView（在洗牌前、目录过滤后的候选上做的过滤），
       // 不用 picked.sequence 再过滤一次（picked.sequence 已不含熔断候选，会丢失 skipped 信息）。
@@ -568,7 +602,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         maxDepth: number
         agentOptions?: { provider: string; model: string; reasoningEffort?: ChildReasoningEffort }
       } = { prompt: [{ type: 'text', text: instruction }], parent, maxDepth: 2 }
-      const first = picked.sequence[0]
+      const first = finalSequence[0]
       // 推理强度：换过去的候选取它自己声明的中间档；目录读不到就不出现该键——硬传一档
       // 模型不认的强度会让子会话第一轮就死（UNSUPPORTED_REASONING_EFFORT）。没候选时不补强度。
       if (first !== undefined) {
@@ -631,7 +665,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       if (first !== undefined && deps.childModelRuns !== undefined) {
         const parentSessionId = agentId(parent)
         deps.childModelRuns.set(childId, {
-          sequence: picked.sequence,
+          sequence: finalSequence,
           index: 0,
           phase: 'armed',
           rootSessionId,
@@ -680,8 +714,12 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       }
       // 级别结果：跨级退让时顶层说明块只描述实际派出那一级；被放弃那一级的原因
       // （含隐藏提供方归因）结构化放进 level.fallback。分工记录正文首行同样写明。
-      const fallbackView = used !== level ? views[0] : undefined
+      const fallbackView = explicitFirst === undefined && used !== level ? views[0] : undefined
       const levelInfo = buildLevelInfo(level, used, picked, views, fallbackView, ignoreQuota, explicitLevels)
+      // 显式指定模型的标识（返回值与分工记录正文）。
+      const explicitNote = explicitFirst !== undefined
+        ? `【显式指定模型】派发使用 ${explicitFirst.provider}/${explicitFirst.model}，失败后回退到按级别选出的候选。`
+        : ''
       // 登记分工记录；失败不丢 childId（返回 recordError，让模型补记）。
       // 级别退让时正文首行写明（记录是用户真正读的地方，不能只靠返回值转述）。
       // 降级派发时正文首行写明（记录是用户真正读的地方，不能只靠返回值转述）。
@@ -690,20 +728,23 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           kind: 'assignment',
           taskId,
           title: `${role.name}：${task.slice(0, 40)}`,
-          body: levelInfo.fallback === undefined ? instruction : `${levelFallbackLine(levelInfo)}\n\n${instruction}`,
+          body: explicitNote || levelInfo.fallback === undefined ? `${explicitNote}${explicitNote && levelInfo.fallback !== undefined ? '\n\n' : ''}${levelInfo.fallback === undefined ? instruction : `${levelFallbackLine(levelInfo)}\n\n${instruction}`}` : `${levelFallbackLine(levelInfo)}\n\n${instruction}`,
           workLabel: '待处理',
           sessions: [{ sessionId: childId, label: role.name }],
         })
         await afterWrite()
-        return { childId, taskId, createdTask, record: { taskId: saved.record.taskId, recordId: saved.record.id, path: saved.path }, ...sentModel, level: levelInfo, ...breakerInfo, ...catalogInfo, ...quotaInfo }
+        const explicitModelInfo = explicitFirst !== undefined ? { explicitModel: { provider: explicitFirst.provider, model: explicitFirst.model } } : {}
+        return { childId, taskId, createdTask, record: { taskId: saved.record.taskId, recordId: saved.record.id, path: saved.path }, ...sentModel, ...explicitModelInfo, level: levelInfo, ...breakerInfo, ...catalogInfo, ...quotaInfo }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
+        const explicitModelInfo = explicitFirst !== undefined ? { explicitModel: { provider: explicitFirst.provider, model: explicitFirst.model } } : {}
         return {
           childId,
           taskId,
           createdTask,
           recordError: `子会话已创建（${childId}），但分工记录登记失败：${message}——请用 router_record_create 补记并关联该子会话`,
           ...sentModel,
+          ...explicitModelInfo,
           level: levelInfo,
           ...breakerInfo,
           ...catalogInfo,
@@ -1152,9 +1193,18 @@ async function bindRoleDuty(deps: DispatchDeps, childId: string, rootSessionId: 
   }
 }
 
-/** 派发不能指定模型：出现 provider/model 一律拒绝（模型由角色自己的候选决定）。 */
-function rejectDispatchModelOverride(args: Record<string, unknown>): void {
-  if (args.provider !== undefined || args.model !== undefined) {
-    throw new CollaborationError('INVALID_INPUT', '派发不能指定模型：子会话模型由能力级别决定（工具不接受 provider/model；要换档位请传 level）')
+/** 校验显式指定的模型：provider + model 必须成对，只在 spawn 生效；不传则按 level 自动选。 */
+function validateExplicitModel(args: Record<string, unknown>, mode: string): { provider: string; model: string } | undefined {
+  const hasProvider = args.provider !== undefined
+  const hasModel = args.model !== undefined
+  if (!hasProvider && !hasModel) return undefined
+  if (mode === 'continue') {
+    throw new CollaborationError('INVALID_INPUT', 'provider/model 只在 spawn 模式生效，continue 模式不接受（向既有子会话追加要求不能改模型）')
   }
+  if (!hasProvider || !hasModel) {
+    throw new CollaborationError('INVALID_INPUT', 'provider 和 model 必须成对提供（都传或都不传）')
+  }
+  const provider = nonEmpty(args.provider, 'provider')
+  const model = nonEmpty(args.model, 'model')
+  return { provider, model }
 }
