@@ -265,6 +265,16 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
               requested: { type: 'string', enum: [...DISPATCH_LEVELS], description: '请求级别' },
               used: { type: 'string', enum: [...DISPATCH_LEVELS], description: '实际派出的级别' },
               source: { type: 'string', enum: ['explicit', 'preset', 'default'], description: '派出模型生效级别的来源' },
+              explicit: {
+                type: 'object',
+                additionalProperties: false,
+                description: '显式指定的模型（传了 provider + model 时才出现）：标识本次使用了指定模型',
+                properties: {
+                  provider: { type: 'string' },
+                  model: { type: 'string' },
+                },
+                required: ['provider', 'model'],
+              },
               fallback: {
                 type: 'object',
                 additionalProperties: false,
@@ -440,15 +450,14 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       }
 
       // ── spawn：新建子会话 ───────────────────────────────────────────────────
-      // 先读角色（无副作用）：角色不存在就什么都不写，不会留下自动建的孤儿任务。
-      const role = await deps.roles.read(roleName)
       // 级别参数：只对 spawn 生效（continue 在上面已直接返回），缺省 medium。
       const level = a.level === undefined ? 'medium' : a.level
       if (level !== 'high' && level !== 'medium' && level !== 'low') {
-        throw new CollaborationError('INVALID_INPUT', `level 必须是 ${DISPATCH_LEVELS.join(' / ')}（要换档位请传 level，不能传 provider/model）`)
+        throw new CollaborationError('INVALID_INPUT', `level 必须是 ${DISPATCH_LEVELS.join(' / ')}`)
       }
       // 读目录（候选全集的唯一来源）：读不到（sessionController 缺席/抛错/形状不对/超时）→ 拒绝派发，
       // 建任务之前拒绝，不留孤儿任务。超时 5 秒并打一行耗时日志（稳定字段 ms/providers/models）。
+      // **必须在读角色之前**：显式指定模型的目录校验依赖它（不留副作用）。
       const catalog = await readDispatchCatalog(deps.modelCatalog, signal)
       // 显式指定模型：校验 provider + model 在目录里可路由；合法则作为首项（不因熔断/额度被跳过），
       // 失败后回退链去重续接既有按 level 得到的候选；不合法则拒绝派发（建任务之前，不留孤儿任务）。
@@ -466,6 +475,8 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         }
         explicitFirst = { provider: explicitModel.provider, model: explicitModel.model }
       }
+      // 先读角色（无副作用）：角色不存在就什么都不写，不会留下自动建的孤儿任务。
+      const role = await deps.roles.read(roleName)
       // 级别成员：目录中生效级别为 L 的对 ∪ 显式标签为 L 的对 ∪ 预填为 L 的对（预填对只在 provider
       // 出现在宿主 provider 名单里时才算——没装的提供方不算数）。角色围栏不再参与派发。
       // 权重（可选）：同等可用的候选里按权重抽起点；读失败按空表（默认 5）继续。
@@ -504,8 +515,8 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         }
       } catch { /* 额外名单只为归因，绝不扩大可路由集合。 */ }
       const members = levelMembers(level, catalog, explicitLevels, installed)
-      // 级别退让：chain = [L] 或 [L, 中]（L 本身是中时只有一级）。显式指定模型时不走级别退让（chain 只含请求级）。
-      const chain: DispatchLevel[] = explicitModel !== undefined ? [level] : (level === 'medium' ? ['medium'] : [level, 'medium'])
+      // 级别退让：chain = [L] 或 [L, 中]（L 本身是中时只有一级）。显式指定模型时保留退让逻辑（用于计算回退链）。
+      const chain: DispatchLevel[] = level === 'medium' ? ['medium'] : [level, 'medium']
       // 逐级走：目录归因 → 熔断 → 额度；记录每一级的过滤视图，退让时被放弃级的归因进 level.fallback。
       const views: LevelView[] = []
       const fullProviders: string[] = []
@@ -514,8 +525,16 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       for (let i = 0; i < chain.length; i++) {
         const step = chain[i]!
         const candidates = i === 0 ? members : levelMembers(step, catalog, explicitLevels, installed)
+        // 显式指定模型时，即使该级无候选也不拒绝，继续计算回退链（可能为空）。
         const view = await filterLevel(candidates, deps, signal, catalog, installed)
         views.push(view)
+        // 显式指定模型：跳过空候选的拒绝逻辑，只在有候选时正常处理。
+        if (explicitFirst !== undefined && view.routable.length === 0) {
+          if (i < chain.length - 1) continue
+          // 末级也无候选：显式指定模型的情况下，回退链就是 [显式首项]，chosen 用空视图。
+          chosen = { view, sequence: [] }
+          break
+        }
         if (view.routable.length === 0) {
           // 这一级没有可路由候选：末级 → 拒绝派发（两级都没有可路由模型）；否则退让。
           if (i === chain.length - 1) {
@@ -557,10 +576,9 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         break
       }
       const picked = chosen!
-      // 显式指定模型时 chain 为空（不退让），used 直接取请求的 level；否则按原逻辑计算。
+      // used 取请求 level（显式指定模型时不退让，level 信息仅用于标识请求级别）。
       const used = explicitFirst !== undefined ? level : chain[views.indexOf(picked.view)]!
       // 显式指定模型：首项为指定的模型，回退链为原序列去重（去掉与首项重复的项）。
-      // level 退让信息不适用（显式指定时不退让）。
       let finalSequence = picked.sequence
       if (explicitFirst !== undefined) {
         finalSequence = [explicitFirst, ...picked.sequence.filter((c) => !(c.provider === explicitFirst.provider && c.model === explicitFirst.model))]
@@ -715,10 +733,13 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       // 级别结果：跨级退让时顶层说明块只描述实际派出那一级；被放弃那一级的原因
       // （含隐藏提供方归因）结构化放进 level.fallback。分工记录正文首行同样写明。
       const fallbackView = explicitFirst === undefined && used !== level ? views[0] : undefined
-      const levelInfo = buildLevelInfo(level, used, picked, views, fallbackView, ignoreQuota, explicitLevels)
-      // 显式指定模型的标识（返回值与分工记录正文）。
+      const levelInfo = buildLevelInfo(level, used, picked, views, fallbackView, ignoreQuota, explicitLevels, finalSequence, explicitFirst)
+      // 显式指定模型的标识（返回值与分工记录正文）：回退链长度决定文案。
+      const explicitModelInfo = explicitFirst !== undefined ? { explicitModel: { provider: explicitFirst.provider, model: explicitFirst.model } } : {}
       const explicitNote = explicitFirst !== undefined
-        ? `【显式指定模型】派发使用 ${explicitFirst.provider}/${explicitFirst.model}，失败后回退到按级别选出的候选。`
+        ? (finalSequence.length > 1
+          ? `【显式指定模型】派发使用 ${explicitFirst.provider}/${explicitFirst.model}，失败后回退到按级别选出的候选。`
+          : `【显式指定模型】派发使用 ${explicitFirst.provider}/${explicitFirst.model}（无其他回退候选）。`)
         : ''
       // 登记分工记录；失败不丢 childId（返回 recordError，让模型补记）。
       // 级别退让时正文首行写明（记录是用户真正读的地方，不能只靠返回值转述）。
@@ -733,11 +754,9 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           sessions: [{ sessionId: childId, label: role.name }],
         })
         await afterWrite()
-        const explicitModelInfo = explicitFirst !== undefined ? { explicitModel: { provider: explicitFirst.provider, model: explicitFirst.model } } : {}
         return { childId, taskId, createdTask, record: { taskId: saved.record.taskId, recordId: saved.record.id, path: saved.path }, ...sentModel, ...explicitModelInfo, level: levelInfo, ...breakerInfo, ...catalogInfo, ...quotaInfo }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
-        const explicitModelInfo = explicitFirst !== undefined ? { explicitModel: { provider: explicitFirst.provider, model: explicitFirst.model } } : {}
         return {
           childId,
           taskId,
@@ -992,6 +1011,8 @@ interface DispatchLevelResult {
   requested: DispatchLevel
   used: DispatchLevel
   source: 'explicit' | 'preset' | 'default'
+  /** 显式指定模型标记（只在传了 provider+model 时出现）。 */
+  explicit?: { provider: string; model: string }
   fallback?: DispatchLevelFallback
   note: string
 }
@@ -1038,10 +1059,23 @@ function buildLevelInfo(
   fallbackView: LevelView | undefined,
   ignoreQuota: boolean,
   explicitLevels: ReadonlyMap<string, ModelLevel>,
+  finalSequence: readonly RoleModelCandidate[],
+  explicitFirst: RoleModelCandidate | undefined,
 ): DispatchLevelResult {
-  const first = picked.sequence[0]
+  // 按实际派出的首项 finalSequence[0] 计算（显式指定时即 explicitFirst），而非 picked.sequence[0]。
+  const first = finalSequence[0]
   const source = first === undefined ? 'default' : effectiveLevelOf(first.provider, first.model, explicitLevelFor(first.provider, first.model, explicitLevels)).source
-  const info: DispatchLevelResult = { requested, used, source, note: used === requested ? `按「${fromLabel(used)}」派发` : `已退到「${fromLabel(used)}」派发` }
+  const info: DispatchLevelResult = {
+    requested,
+    used,
+    source,
+    ...(explicitFirst !== undefined ? { explicit: { provider: explicitFirst.provider, model: explicitFirst.model } } : {}),
+    note: used === requested ? `按「${fromLabel(used)}」派发` : `已退到「${fromLabel(used)}」派发`,
+  }
+  // 显式指定模型时，note 说明使用指定模型。
+  if (explicitFirst !== undefined) {
+    info.note = `使用显式指定的模型 ${explicitFirst.provider}/${explicitFirst.model}`
+  }
   if (fallbackView !== undefined) {
     const catalogSkipped = flattenCatalogSkipped(fallbackView.catalogView)
     const quotaSkipped = fallbackView.quotaView.skipped

@@ -668,6 +668,16 @@ function buildDispatchTool(deps) {
 								],
 								description: "派出模型生效级别的来源"
 							},
+							explicit: {
+								type: "object",
+								additionalProperties: false,
+								description: "显式指定的模型（传了 provider + model 时才出现）：标识本次使用了指定模型",
+								properties: {
+									provider: { type: "string" },
+									model: { type: "string" }
+								},
+								required: ["provider", "model"]
+							},
 							fallback: {
 								type: "object",
 								additionalProperties: false,
@@ -903,9 +913,8 @@ function buildDispatchTool(deps) {
 					throw new CollaborationError("IO_ERROR", `向子会话 ${childId$1} 投递未获回执：${String(error)}。核对状态，确实无法继续时请用户确认交接。`);
 				}
 			}
-			const role = await deps.roles.read(roleName);
 			const level = a.level === void 0 ? "medium" : a.level;
-			if (level !== "high" && level !== "medium" && level !== "low") throw new CollaborationError("INVALID_INPUT", `level 必须是 ${DISPATCH_LEVELS.join(" / ")}（要换档位请传 level，不能传 provider/model）`);
+			if (level !== "high" && level !== "medium" && level !== "low") throw new CollaborationError("INVALID_INPUT", `level 必须是 ${DISPATCH_LEVELS.join(" / ")}`);
 			const catalog = await readDispatchCatalog(deps.modelCatalog, signal);
 			let explicitFirst;
 			if (explicitModel !== void 0) {
@@ -919,6 +928,7 @@ function buildDispatchTool(deps) {
 					model: explicitModel.model
 				};
 			}
+			const role = await deps.roles.read(roleName);
 			const weightMap = /* @__PURE__ */ new Map();
 			try {
 				const saved = await deps.modelWeights?.read();
@@ -955,7 +965,7 @@ function buildDispatchTool(deps) {
 				}
 			} catch {}
 			const members = levelMembers(level, catalog, explicitLevels, installed);
-			const chain = explicitModel !== void 0 ? [level] : level === "medium" ? ["medium"] : [level, "medium"];
+			const chain = level === "medium" ? ["medium"] : [level, "medium"];
 			const views = [];
 			const fullProviders = [];
 			let chosen;
@@ -964,6 +974,14 @@ function buildDispatchTool(deps) {
 				const step = chain[i];
 				const view = await filterLevel(i === 0 ? members : levelMembers(step, catalog, explicitLevels, installed), deps, signal, catalog, installed);
 				views.push(view);
+				if (explicitFirst !== void 0 && view.routable.length === 0) {
+					if (i < chain.length - 1) continue;
+					chosen = {
+						view,
+						sequence: []
+					};
+					break;
+				}
 				if (view.routable.length === 0) {
 					if (i === chain.length - 1) {
 						const original = views[0];
@@ -1131,8 +1149,12 @@ function buildDispatchTool(deps) {
 				...quotaView.allSkipped ? { allSkipped: true } : {},
 				note: quotaView.allSkipped ? "全部候选额度不足，已忽略额度预判、照常派" : `额度预判跳过了 ${quotaView.skipped.length} 个额度不足的候选`
 			} };
-			const levelInfo = buildLevelInfo(level, used, picked, views, explicitFirst === void 0 && used !== level ? views[0] : void 0, ignoreQuota, explicitLevels);
-			const explicitNote = explicitFirst !== void 0 ? `【显式指定模型】派发使用 ${explicitFirst.provider}/${explicitFirst.model}，失败后回退到按级别选出的候选。` : "";
+			const levelInfo = buildLevelInfo(level, used, picked, views, explicitFirst === void 0 && used !== level ? views[0] : void 0, ignoreQuota, explicitLevels, finalSequence, explicitFirst);
+			const explicitModelInfo = explicitFirst !== void 0 ? { explicitModel: {
+				provider: explicitFirst.provider,
+				model: explicitFirst.model
+			} } : {};
+			const explicitNote = explicitFirst !== void 0 ? finalSequence.length > 1 ? `【显式指定模型】派发使用 ${explicitFirst.provider}/${explicitFirst.model}，失败后回退到按级别选出的候选。` : `【显式指定模型】派发使用 ${explicitFirst.provider}/${explicitFirst.model}（无其他回退候选）。` : "";
 			try {
 				const saved = await deps.records.create(rootSessionId, {
 					kind: "assignment",
@@ -1146,10 +1168,6 @@ function buildDispatchTool(deps) {
 					}]
 				});
 				await afterWrite();
-				const explicitModelInfo = explicitFirst !== void 0 ? { explicitModel: {
-					provider: explicitFirst.provider,
-					model: explicitFirst.model
-				} } : {};
 				return {
 					childId,
 					taskId,
@@ -1168,10 +1186,6 @@ function buildDispatchTool(deps) {
 				};
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
-				const explicitModelInfo = explicitFirst !== void 0 ? { explicitModel: {
-					provider: explicitFirst.provider,
-					model: explicitFirst.model
-				} } : {};
 				return {
 					childId,
 					taskId,
@@ -1400,14 +1414,19 @@ function levelFallbackLine(info) {
 	return `${LEVEL_FALLBACK_MARKER}${info.fallback.note}。`;
 }
 /** 构造 level 返回值块。 */
-function buildLevelInfo(requested, used, picked, views, fallbackView, ignoreQuota, explicitLevels) {
-	const first = picked.sequence[0];
+function buildLevelInfo(requested, used, picked, views, fallbackView, ignoreQuota, explicitLevels, finalSequence, explicitFirst) {
+	const first = finalSequence[0];
 	const info = {
 		requested,
 		used,
 		source: first === void 0 ? "default" : effectiveLevelOf(first.provider, first.model, explicitLevelFor(first.provider, first.model, explicitLevels)).source,
+		...explicitFirst !== void 0 ? { explicit: {
+			provider: explicitFirst.provider,
+			model: explicitFirst.model
+		} } : {},
 		note: used === requested ? `按「${fromLabel(used)}」派发` : `已退到「${fromLabel(used)}」派发`
 	};
+	if (explicitFirst !== void 0) info.note = `使用显式指定的模型 ${explicitFirst.provider}/${explicitFirst.model}`;
 	if (fallbackView !== void 0) {
 		const catalogSkipped = flattenCatalogSkipped(fallbackView.catalogView);
 		const quotaSkipped = fallbackView.quotaView.skipped;
