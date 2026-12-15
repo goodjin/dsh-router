@@ -915,9 +915,11 @@ function buildDispatchTool(deps) {
 			}
 			const level = a.level === void 0 ? "medium" : a.level;
 			if (level !== "high" && level !== "medium" && level !== "low") throw new CollaborationError("INVALID_INPUT", `level 必须是 ${DISPATCH_LEVELS.join(" / ")}`);
-			const catalog = await readDispatchCatalog(deps.modelCatalog, signal);
+			let catalog;
+			let role;
 			let explicitFirst;
 			if (explicitModel !== void 0) {
+				catalog = await readDispatchCatalog(deps.modelCatalog, signal);
 				const verdict = judgeRoutable(catalog.read.routableProviders.map((id) => ({ id })), catalog.read.groups.find((g) => g.id === explicitModel.provider)?.models, explicitModel.provider, explicitModel.model);
 				if (verdict !== "present") {
 					const reason = verdict === "missing" ? "模型不在目录里" : "提供方当前无可用模型（可能已被隐藏）";
@@ -927,8 +929,11 @@ function buildDispatchTool(deps) {
 					provider: explicitModel.provider,
 					model: explicitModel.model
 				};
+				role = await deps.roles.read(roleName);
+			} else {
+				role = await deps.roles.read(roleName);
+				catalog = await readDispatchCatalog(deps.modelCatalog, signal);
 			}
-			const role = await deps.roles.read(roleName);
 			const weightMap = /* @__PURE__ */ new Map();
 			try {
 				const saved = await deps.modelWeights?.read();
@@ -988,7 +993,16 @@ function buildDispatchTool(deps) {
 						if (original.routable.length > 0) {
 							ignoreQuota = true;
 							const relaxedOriginal = withRoom(original.routable);
-							if (relaxedOriginal.usable.length === 0) throw new CollaborationError("INVALID_INPUT", `派发已拒绝：可用的模型所在提供方都已跑满并发上限（${[...new Set(relaxedOriginal.full)].join("、")}）。请等已有子会话结束后重试，或在模型能力级别面板里调高该家的并发数。`);
+							if (relaxedOriginal.usable.length === 0) {
+								if (explicitFirst !== void 0) {
+									chosen = {
+										view: original,
+										sequence: []
+									};
+									break;
+								}
+								throw new CollaborationError("INVALID_INPUT", `派发已拒绝：可用的模型所在提供方都已跑满并发上限（${[...new Set(relaxedOriginal.full)].join("、")}）。请等已有子会话结束后重试，或在模型能力级别面板里调高该家的并发数。`);
+							}
 							chosen = {
 								view: original,
 								sequence: order(relaxedOriginal.usable)
@@ -1012,12 +1026,29 @@ function buildDispatchTool(deps) {
 						fullProviders.push(...room.full);
 						continue;
 					}
+					if (explicitFirst !== void 0) {
+						ignoreQuota = true;
+						chosen = {
+							view,
+							sequence: []
+						};
+						break;
+					}
 					throw new CollaborationError("INVALID_INPUT", `派发已拒绝：可用的模型所在提供方都已跑满并发上限（${[...new Set(room.full)].join("、")}）。请等已有子会话结束后重试，或在模型能力级别面板里调高该家的并发数。`);
 				}
 				if (i < chain.length - 1) continue;
 				ignoreQuota = true;
 				const relaxed = withRoom(view.routable);
-				if (relaxed.usable.length === 0) throw new CollaborationError("INVALID_INPUT", `派发已拒绝：可用的模型所在提供方都已跑满并发上限（${[...new Set(relaxed.full)].join("、")}）。请等已有子会话结束后重试，或在模型能力级别面板里调高该家的并发数。`);
+				if (relaxed.usable.length === 0) {
+					if (explicitFirst !== void 0) {
+						chosen = {
+							view,
+							sequence: []
+						};
+						break;
+					}
+					throw new CollaborationError("INVALID_INPUT", `派发已拒绝：可用的模型所在提供方都已跑满并发上限（${[...new Set(relaxed.full)].join("、")}）。请等已有子会话结束后重试，或在模型能力级别面板里调高该家的并发数。`);
+				}
 				chosen = {
 					view,
 					sequence: order(relaxed.usable)
@@ -1025,12 +1056,27 @@ function buildDispatchTool(deps) {
 				break;
 			}
 			const picked = chosen;
-			const used = explicitFirst !== void 0 ? level : chain[views.indexOf(picked.view)];
+			const used = chain[views.indexOf(picked.view)];
 			let finalSequence = picked.sequence;
 			if (explicitFirst !== void 0) finalSequence = [explicitFirst, ...picked.sequence.filter((c) => !(c.provider === explicitFirst.provider && c.model === explicitFirst.model))];
-			const breakerView = picked.view.breakerView;
-			const catalogView = picked.view.catalogView;
-			const quotaView = picked.view.quotaView;
+			const isExplicit = (c) => explicitFirst !== void 0 && c.provider === explicitFirst.provider && c.model === explicitFirst.model;
+			const rawBreakerView = picked.view.breakerView;
+			const breakerView = explicitFirst === void 0 ? rawBreakerView : {
+				...rawBreakerView,
+				skipped: rawBreakerView.skipped.filter((row) => !isExplicit(row)),
+				allTripped: rawBreakerView.allTripped && rawBreakerView.skipped.every(isExplicit) ? false : rawBreakerView.allTripped
+			};
+			const rawCatalogView = picked.view.catalogView;
+			const catalogView = explicitFirst === void 0 ? rawCatalogView : {
+				...rawCatalogView,
+				skipped: rawCatalogView.skipped.filter((row) => !isExplicit(row))
+			};
+			const rawQuotaView = picked.view.quotaView;
+			const quotaView = explicitFirst === void 0 ? rawQuotaView : {
+				...rawQuotaView,
+				skipped: rawQuotaView.skipped.filter((row) => !isExplicit(row)),
+				allSkipped: rawQuotaView.allSkipped && rawQuotaView.skipped.every(isExplicit) ? false : rawQuotaView.allSkipped
+			};
 			let taskId;
 			let createdTask = false;
 			if (a.taskId !== void 0) {
@@ -1149,7 +1195,7 @@ function buildDispatchTool(deps) {
 				...quotaView.allSkipped ? { allSkipped: true } : {},
 				note: quotaView.allSkipped ? "全部候选额度不足，已忽略额度预判、照常派" : `额度预判跳过了 ${quotaView.skipped.length} 个额度不足的候选`
 			} };
-			const levelInfo = buildLevelInfo(level, used, picked, views, explicitFirst === void 0 && used !== level ? views[0] : void 0, ignoreQuota, explicitLevels, finalSequence, explicitFirst);
+			const levelInfo = buildLevelInfo(level, picked, views, explicitFirst === void 0 && used !== level ? views[0] : void 0, ignoreQuota, explicitLevels, finalSequence, explicitFirst);
 			const explicitModelInfo = explicitFirst !== void 0 ? { explicitModel: {
 				provider: explicitFirst.provider,
 				model: explicitFirst.model
@@ -1414,12 +1460,15 @@ function levelFallbackLine(info) {
 	return `${LEVEL_FALLBACK_MARKER}${info.fallback.note}。`;
 }
 /** 构造 level 返回值块。 */
-function buildLevelInfo(requested, used, picked, views, fallbackView, ignoreQuota, explicitLevels, finalSequence, explicitFirst) {
+function buildLevelInfo(requested, picked, views, fallbackView, ignoreQuota, explicitLevels, finalSequence, explicitFirst) {
 	const first = finalSequence[0];
+	const effective = first === void 0 ? void 0 : effectiveLevelOf(first.provider, first.model, explicitLevelFor(first.provider, first.model, explicitLevels));
+	const source = effective === void 0 ? "default" : effective.source;
+	const used = effective === void 0 ? requested : effective.level;
 	const info = {
 		requested,
 		used,
-		source: first === void 0 ? "default" : effectiveLevelOf(first.provider, first.model, explicitLevelFor(first.provider, first.model, explicitLevels)).source,
+		source,
 		...explicitFirst !== void 0 ? { explicit: {
 			provider: explicitFirst.provider,
 			model: explicitFirst.model

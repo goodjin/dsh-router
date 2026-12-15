@@ -1335,11 +1335,57 @@ describe('dispatch explicit model — B4 边界覆盖', () => {
     const result = (await run(tool, { ...BASE_ARGS, provider: 'g1', model: 'm1' })) as {
       explicitModel?: { provider: string; model: string }
       model?: { provider: string; model: string }
+      level: { requested: string; used: string; source: string; note?: string; fallback?: unknown }
     }
     // 首项是显式指定的熔断模型，照常派出。
     expect(agentOptions).toMatchObject({ provider: 'g1', model: 'm1' })
     expect(result.model).toEqual({ provider: 'g1', model: 'm1' })
     expect(result.explicitModel).toEqual({ provider: 'g1', model: 'm1' })
+    // R1：level.used/source 按实际派出的首项（显式模型）生效级别算，不按请求 level。
+    // g1/m1 无显式标签、目录无级别信息 → 默认 medium；请求也是 medium → source=default、无 fallback。
+    expect(result.level.used).toBe('medium')
+    expect(result.level.source).toBe('default')
+    expect(result.level).not.toHaveProperty('fallback')
+  })
+
+  it('(b-r2) 显式模型同时被熔断且额度不足：breaker/quota skipped 不含显式首项，照常派出', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '职责' })
+    const runs = new Map<string, { sequence: Array<{ provider: string; model: string }> }>()
+    let agentOptions: AgentOptions | undefined
+    const breakers: BreakerTable = new Map()
+    // 显式指定的 g1/m1 同时被熔断 + 额度不足——它已作为首项照常派出，不能又被列为「跳过」。
+    tripBreaker(breakers, 'g1', 'm1', { code: 'AUTH' })
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      childModelRuns: runs as never,
+      breakers,
+      random: () => 0,
+      modelQuotas: {
+        judge: async (provider: string, model: string) =>
+          provider === 'g1' && model === 'm1' ? { insufficient: 'ratio', observed: 0.01 } : 'sufficient',
+      } as never,
+      subagents: {
+        async startActivation(input) {
+          agentOptions = (input.request as { agentOptions?: AgentOptions }).agentOptions
+          return { childId: 'child-r2' }
+        },
+      },
+      // 目录里 g1/m1（显式，被熔断+额度不足）与 g1/m2（回退候选）。
+      modelCatalog: dispatchableCatalog([['g1', 'm1'], ['g1', 'm2']]),
+    })
+    const result = (await run(tool, { ...BASE_ARGS, provider: 'g1', model: 'm1' })) as {
+      model?: { provider: string; model: string }
+      breaker?: { skipped: Array<{ provider: string; model: string }>; allTripped: boolean; note: string }
+      quota?: { skipped: Array<{ provider: string; model: string }>; note: string }
+    }
+    // 首项是显式模型，照常派出（不因熔断或额度跳过）。
+    expect(agentOptions).toMatchObject({ provider: 'g1', model: 'm1' })
+    expect(result.model).toEqual({ provider: 'g1', model: 'm1' })
+    // 显式首项不出现在 breaker.skipped / quota.skipped 里（它已作为首项派出，不算被跳过）。
+    expect(result.breaker?.skipped ?? []).not.toContainEqual({ provider: 'g1', model: 'm1' })
+    expect(result.quota?.skipped ?? []).not.toContainEqual({ provider: 'g1', model: 'm1' })
   })
 
   it('(b2) 显式模型生效级别无其他候选（请求 medium 但显式模型只属 high）也成功，回退链仅显式首项', async () => {
@@ -1408,21 +1454,16 @@ describe('dispatch explicit model — B4 边界覆盖', () => {
     ])
   })
 
-  it('(d) 指定模型运行失败后沿 childModelRuns 回退链继续换下一个候选', async () => {
+  it('(d) 显式指定模型运行失败后沿回退链换下一个候选（end-to-end）', async () => {
     const { records, roles } = await makeDeps()
     await roles.save({ name: '执行者', description: '职责' })
     const runs = new Map<string, import('../../src/collaboration/model-switch.ts').ChildModelRun>()
-    const sendMessage = vi.fn(async () => 'msg-1')
-    const selectModel = vi.fn()
-    const child = { id: 'child-sw', status: 'idle', model: { select: vi.fn(async () => undefined) }, selectModel }
+    const select = vi.fn(async (opts: { provider: string; model: string; reasoningEffort?: string }) => undefined)
+    // 子会话：首轮 running → 报可切换错误（RATE_LIMIT）；idle 后 onAgentStatus 触发切换。
+    // proceed 调的是 agent.model.select，不是 agent.selectModel。
+    const child = { id: 'child-sw', status: 'idle', model: { select } }
     const parent = { id: 'parent-1', status: 'idle' }
-    const controller = new AbortController()
-    const resolveModelInfo = vi.fn(async () => ({ reasoning: { efforts: [{ id: 'medium', name: 'medium' }] } }))
-    const llm = {
-      listProviders: async () => [{ id: 'g1' }],
-      listModels: async () => [],
-      resolveModelInfo,
-    }
+    const sendMessage = vi.fn(async () => 'msg-1')
     const tool = buildDispatchTool({
       records,
       roles,
@@ -1434,15 +1475,46 @@ describe('dispatch explicit model — B4 边界覆盖', () => {
       },
       modelCatalog: dispatchableCatalog([['g1', 'm1'], ['g1', 'm2']]),
     })
-    await run(tool, { ...BASE_ARGS, provider: 'g1', model: 'm1' })
-    // 派发时登记的游标：首项为显式模型，回退链去重续接 m2。
+    await run(tool, { ...BASE_ARGS, provider: 'g1', model: 'm1' }, { agent: { id: 'parent-1', session: 'parent-1' } })
+    // 派发时登记的游标：首项为显式指定的 m1，回退链去重续接 m2。
     const run0 = runs.get('child-sw')!
     expect(run0.sequence[0]).toEqual({ provider: 'g1', model: 'm1' })
-    expect(run0.sequence).toContainEqual({ provider: 'g1', model: 'm2' })
+    expect(run0.sequence[1]).toEqual({ provider: 'g1', model: 'm2' })
     expect(run0.phase).toBe('armed')
     expect(run0.index).toBe(0)
-    // 验证回退链结构正确：首项是显式指定的 m1，后续包含 m2。
-    // （完整的切换逻辑由 model-switch.spec.ts 覆盖，此处只验证派发时登记的回退链结构。）
+    // 模拟子会话首轮 running 报 RATE_LIMIT → 进入 switching；idle 后切换（用真实 createModelSwitch 驱动）。
+    const { createModelSwitch } = await import('../../src/collaboration/model-switch.ts')
+    const switcher = createModelSwitch({
+      runs,
+      records,
+      activeTasks: { refresh: async () => undefined },
+      signal: new AbortController().signal,
+      getAgents: () => ({ get: (id: string) => (id === 'child-sw' ? child : id === 'parent-1' ? parent : undefined) }),
+      getSubagents: () => ({ sendMessage }),
+      getLlm: () => ({
+        listProviders: async () => [{ id: 'g1' }],
+        listModels: async () => [],
+        resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'medium', name: 'medium' }] } }),
+      }),
+      breakers: new Map(),
+      waitPolicy: { pollMs: 1, timeoutMs: 5_000 },
+    })
+    child.status = 'running'
+    await switcher.onSessionEvent(
+      { id: 'child-sw' },
+      { type: 'turn/end', turn: 3, data: { turn: 3, reason: { kind: 'error', error: { code: 'RATE_LIMIT', status: 429, message: '限流' } } } },
+    )
+    // 子会话还没空闲 → 不立即切。
+    expect(select).not.toHaveBeenCalled()
+    child.status = 'idle'
+    await switcher.onAgentStatus({ agent: { id: 'child-sw' }, status: 'idle' })
+    // 等重试链跑完（retryAfterWait 用 pollMs=1 快速重试）。
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    // 切到回退链下一项 m2（不是显式首项 m1）。
+    expect(select).toHaveBeenCalledTimes(1)
+    expect(select).toHaveBeenCalledWith({ provider: 'g1', model: 'm2', reasoningEffort: 'medium' })
+    expect(runs.get('child-sw')?.index).toBe(1)
+    expect(runs.get('child-sw')?.phase).toBe('armed')
   })
 
   it('(e) 不传 provider/model 时既有行为不变：按 level 随机选首项并登记回退链', async () => {
@@ -1472,6 +1544,11 @@ describe('dispatch explicit model — B4 边界覆盖', () => {
     expect(result).not.toHaveProperty('explicitModel')
     expect(result.level).not.toHaveProperty('explicit')
     expect(agentOptions).toBeDefined()
+    // R1/R5：不传模型时 level 块全部字段与改造前一致——requested=used=medium（无退让）、source=default、无 fallback。
+    expect(result.level.requested).toBe('medium')
+    expect(result.level.used).toBe('medium')
+    expect(result.level.source).toBe('default')
+    expect(result.level).not.toHaveProperty('fallback')
     // 回退链包含两个候选（顺序可能因洗牌而异，用集合断言）。
     const seq = runs.get('child-nodefault')?.sequence ?? []
     expect(seq).toHaveLength(2)

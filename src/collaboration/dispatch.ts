@@ -455,14 +455,16 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       if (level !== 'high' && level !== 'medium' && level !== 'low') {
         throw new CollaborationError('INVALID_INPUT', `level 必须是 ${DISPATCH_LEVELS.join(' / ')}`)
       }
-      // 读目录（候选全集的唯一来源）：读不到（sessionController 缺席/抛错/形状不对/超时）→ 拒绝派发，
-      // 建任务之前拒绝，不留孤儿任务。超时 5 秒并打一行耗时日志（稳定字段 ms/providers/models）。
-      // **必须在读角色之前**：显式指定模型的目录校验依赖它（不留副作用）。
-      const catalog = await readDispatchCatalog(deps.modelCatalog, signal)
-      // 显式指定模型：校验 provider + model 在目录里可路由；合法则作为首项（不因熔断/额度被跳过），
-      // 失败后回退链去重续接既有按 level 得到的候选；不合法则拒绝派发（建任务之前，不留孤儿任务）。
+      // 读角色（无副作用）：角色不存在就什么都不写，不会留下自动建的孤儿任务。
+      // S5 的顺序要求：**不传模型时先读角色再读目录**（避免角色不存在时先白等目录读取 5s），
+      // 但与「显式模型在读角色前校验」冲突——调和点：显式模型先读目录校验（不留副作用），
+      // 非显式模型把角色读取放在目录读取之前。二者都不能省目录（候选全集唯一来源）。
+      let catalog: Awaited<ReturnType<typeof readDispatchCatalog>>
+      let role: Awaited<ReturnType<NonNullable<DispatchDeps['roles']>['read']>>
       let explicitFirst: RoleModelCandidate | undefined
       if (explicitModel !== undefined) {
+        // 显式场景：先读目录（候选全集唯一来源），校验模型（在读角色前，不留副作用）。
+        catalog = await readDispatchCatalog(deps.modelCatalog, signal)
         const verdict = judgeRoutable(
           catalog.read.routableProviders.map((id) => ({ id })),
           catalog.read.groups.find((g) => g.id === explicitModel.provider)?.models,
@@ -474,9 +476,12 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           throw new CollaborationError('INVALID_INPUT', `派发已拒绝：显式指定的模型 ${explicitModel.provider}/${explicitModel.model} ${reason}。请核对模型设置或模型目录。`)
         }
         explicitFirst = { provider: explicitModel.provider, model: explicitModel.model }
+        role = await deps.roles.read(roleName)
+        // 非显式场景：先读角色再读目录（S5：角色不存在时不白等目录读取 5s）。
+      } else {
+        role = await deps.roles.read(roleName)
+        catalog = await readDispatchCatalog(deps.modelCatalog, signal)
       }
-      // 先读角色（无副作用）：角色不存在就什么都不写，不会留下自动建的孤儿任务。
-      const role = await deps.roles.read(roleName)
       // 级别成员：目录中生效级别为 L 的对 ∪ 显式标签为 L 的对 ∪ 预填为 L 的对（预填对只在 provider
       // 出现在宿主 provider 名单里时才算——没装的提供方不算数）。角色围栏不再参与派发。
       // 权重（可选）：同等可用的候选里按权重抽起点；读失败按空表（默认 5）继续。
@@ -543,6 +548,11 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
               ignoreQuota = true
               const relaxedOriginal = withRoom(original.routable)
               if (relaxedOriginal.usable.length === 0) {
+                // 显式指定模型：回退候选全满并发不拒绝（显式首项照常派，回退链可为空，S4）。
+                if (explicitFirst !== undefined) {
+                  chosen = { view: original, sequence: [] }
+                  break
+                }
                 throw new CollaborationError('INVALID_INPUT',
                   `派发已拒绝：可用的模型所在提供方都已跑满并发上限（${[...new Set(relaxedOriginal.full)].join('、')}）。请等已有子会话结束后重试，或在模型能力级别面板里调高该家的并发数。`)
               }
@@ -560,6 +570,12 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           }
           // 额度够但每家都跑满：链上还有下一级就退让，末级则拒绝并点名满的家。
           if (i < chain.length - 1) { fullProviders.push(...room.full); continue }
+          // 显式指定模型：回退候选全满并发不拒绝（显式首项照常派，回退链可为空，S4）。
+          if (explicitFirst !== undefined) {
+            ignoreQuota = true
+            chosen = { view, sequence: [] }
+            break
+          }
           throw new CollaborationError('INVALID_INPUT',
             `派发已拒绝：可用的模型所在提供方都已跑满并发上限（${[...new Set(room.full)].join('、')}）。请等已有子会话结束后重试，或在模型能力级别面板里调高该家的并发数。`)
         }
@@ -569,6 +585,11 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         ignoreQuota = true
         const relaxed = withRoom(view.routable)
         if (relaxed.usable.length === 0) {
+          // 显式指定模型：回退候选全满并发不拒绝（显式首项照常派，回退链可为空，S4）。
+          if (explicitFirst !== undefined) {
+            chosen = { view, sequence: [] }
+            break
+          }
           throw new CollaborationError('INVALID_INPUT',
             `派发已拒绝：可用的模型所在提供方都已跑满并发上限（${[...new Set(relaxed.full)].join('、')}）。请等已有子会话结束后重试，或在模型能力级别面板里调高该家的并发数。`)
         }
@@ -576,8 +597,9 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         break
       }
       const picked = chosen!
-      // used 取请求 level（显式指定模型时不退让，level 信息仅用于标识请求级别）。
-      const used = explicitFirst !== undefined ? level : chain[views.indexOf(picked.view)]!
+      // 非显式场景的 used：按退让链实际选中的级别（用于 fallbackView 归因判断）。
+      // 显式场景不用它——level.used/source 由 buildLevelInfo 按显式首项实际生效级别计算（R1）。
+      const used = chain[views.indexOf(picked.view)]!
       // 显式指定模型：首项为指定的模型，回退链为原序列去重（去掉与首项重复的项）。
       let finalSequence = picked.sequence
       if (explicitFirst !== undefined) {
@@ -586,11 +608,31 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       // 熔断过滤情况随返回值带出去：跳过了哪些、是不是全部熔断（全部熔断也照常派，别让人以为没派）。
       // 熔断信息来自 filterLevel 内部的 breakerView（在洗牌前、目录过滤后的候选上做的过滤），
       // 不用 picked.sequence 再过滤一次（picked.sequence 已不含熔断候选，会丢失 skipped 信息）。
-      const breakerView = picked.view.breakerView
+      // 显式指定模型若与熔断/额度/目录候选重复：它已作为首项照常派出，不能又被列为「跳过」（R2）。
+      const isExplicit = (c: { provider: string; model: string }): boolean =>
+        explicitFirst !== undefined && c.provider === explicitFirst.provider && c.model === explicitFirst.model
+      const rawBreakerView = picked.view.breakerView
+      const breakerView = explicitFirst === undefined
+        ? rawBreakerView
+        : {
+            ...rawBreakerView,
+            skipped: rawBreakerView.skipped.filter((row) => !isExplicit(row)),
+            allTripped: rawBreakerView.allTripped && rawBreakerView.skipped.every(isExplicit) ? false : rawBreakerView.allTripped,
+          }
       // 目录过滤视图（用于返回值与归因）：picked.view 里的目录跳过清单。
-      const catalogView = picked.view.catalogView
+      const rawCatalogView = picked.view.catalogView
+      const catalogView = explicitFirst === undefined
+        ? rawCatalogView
+        : { ...rawCatalogView, skipped: rawCatalogView.skipped.filter((row) => !isExplicit(row)) }
       // 额度过滤视图：忽略额度预判时也保留被跳过条目的原因与观测值。
-      const quotaView = picked.view.quotaView
+      const rawQuotaView = picked.view.quotaView
+      const quotaView = explicitFirst === undefined
+        ? rawQuotaView
+        : {
+            ...rawQuotaView,
+            skipped: rawQuotaView.skipped.filter((row) => !isExplicit(row)),
+            allSkipped: rawQuotaView.allSkipped && rawQuotaView.skipped.every(isExplicit) ? false : rawQuotaView.allSkipped,
+          }
       // 解析归属任务：给了 taskId 用它；省略则自动新建（taskTitle 必填，parentTaskId 可选）。
       let taskId: string
       let createdTask = false
@@ -733,7 +775,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       // 级别结果：跨级退让时顶层说明块只描述实际派出那一级；被放弃那一级的原因
       // （含隐藏提供方归因）结构化放进 level.fallback。分工记录正文首行同样写明。
       const fallbackView = explicitFirst === undefined && used !== level ? views[0] : undefined
-      const levelInfo = buildLevelInfo(level, used, picked, views, fallbackView, ignoreQuota, explicitLevels, finalSequence, explicitFirst)
+      const levelInfo = buildLevelInfo(level, picked, views, fallbackView, ignoreQuota, explicitLevels, finalSequence, explicitFirst)
       // 显式指定模型的标识（返回值与分工记录正文）：回退链长度决定文案。
       const explicitModelInfo = explicitFirst !== undefined ? { explicitModel: { provider: explicitFirst.provider, model: explicitFirst.model } } : {}
       const explicitNote = explicitFirst !== undefined
@@ -1053,7 +1095,6 @@ export function levelFallbackLine(info: DispatchLevelResult): string {
 /** 构造 level 返回值块。 */
 function buildLevelInfo(
   requested: DispatchLevel,
-  used: DispatchLevel,
   picked: { view: LevelView; sequence: RoleModelCandidate[] },
   views: LevelView[],
   fallbackView: LevelView | undefined,
@@ -1062,9 +1103,15 @@ function buildLevelInfo(
   finalSequence: readonly RoleModelCandidate[],
   explicitFirst: RoleModelCandidate | undefined,
 ): DispatchLevelResult {
-  // 按实际派出的首项 finalSequence[0] 计算（显式指定时即 explicitFirst），而非 picked.sequence[0]。
+  // source 与 used 都按实际派出的首项 finalSequence[0] 算（显式指定时即 explicitFirst），
+  // 而非请求 level 或 picked.sequence[0]——显式模型的生效级别可能与请求 level 不同（R1）。
   const first = finalSequence[0]
-  const source = first === undefined ? 'default' : effectiveLevelOf(first.provider, first.model, explicitLevelFor(first.provider, first.model, explicitLevels)).source
+  const effective = first === undefined
+    ? undefined
+    : effectiveLevelOf(first.provider, first.model, explicitLevelFor(first.provider, first.model, explicitLevels))
+  const source = effective === undefined ? 'default' : effective.source
+  // used = 实际首项生效级别；无首项时退回请求 level（不派发，仅用于占位）。
+  const used: DispatchLevel = effective === undefined ? requested : effective.level
   const info: DispatchLevelResult = {
     requested,
     used,
