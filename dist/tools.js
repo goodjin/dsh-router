@@ -537,7 +537,7 @@ function composeDispatchInstruction(input) {
 function buildDispatchTool(deps) {
 	return {
 		name: "router_dispatch",
-		description: "按角色派发子会话（职责由代码注入子会话的系统提示词，不在初始指令里）。传入角色名（须已存在于角色库）、任务内容与派发方式；创建成功自动登记一条分工记录（关联子会话、待处理标签）。归属任务两种给法：给 taskId → 在该任务下派发；省略 taskId → 自动新建一条任务（taskTitle 必填；parentTaskId 可选，新任务作为它的子任务，通常传主任务）。spawn=轻装新建（默认，材料自足，子会话不继承你的对话历史）；continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述）。子会话用哪个模型由能力级别决定（level 参数，高/中/低，不传默认中）：从宿主可路由目录里该级别的模型（显式标签 > 内置预填 > 默认中）均匀随机选一个，排成回退链；熔断中的模型会被跳过（按提供方+模型逐个记，出错后一段时间内不参与回退），全部熔断时仍照常派；目录里已不存在的模型与额度不足的模型自动跳过（都不作为起点、不进回退链，目录/额度说明块写明）；所选级别没有可路由模型时退到「中」再派（level.fallback 写明原因）；「中」也没有可路由模型时拒绝派发并说明（建任务前拒绝，不留孤儿任务）。派发时不能指定模型（要换档位请传 level，本工具不接受 provider/model）；推理强度按换过去那个模型自己的中间档给：目录能查到它声明的档位时取中间一档，查不到就不带这一项（按模型/通道自己的默认）。rootSessionId 必须显式传入。",
+		description: "按角色派发子会话（职责由代码注入子会话的系统提示词，不在初始指令里）。传入角色名（须已存在于角色库）、任务内容与派发方式；创建成功自动登记一条分工记录（关联子会话、待处理标签）。归属任务两种给法：给 taskId → 在该任务下派发；省略 taskId → 自动新建一条任务（taskTitle 必填；parentTaskId 可选，新任务作为它的子任务，通常传主任务）。spawn=轻装新建（默认，材料自足，子会话不继承你的对话历史）；continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述）。子会话模型可按能力级别自动选（level 参数，高/中/低，不传默认中），或显式指定 provider + model（必须成对提供）；自动选：从宿主可路由目录里该级别的模型（显式标签 > 内置预填 > 默认中）均匀随机选一个，排成回退链；熔断中的模型会被跳过（按提供方+模型逐个记，出错后一段时间内不参与回退），全部熔断时仍照常派；目录里已不存在的模型与额度不足的模型自动跳过（都不作为起点、不进回退链，目录/额度说明块写明）；所选级别没有可路由模型时退到「中」再派（level.fallback 写明原因）；「中」也没有可路由模型时拒绝派发并说明（建任务前拒绝，不留孤儿任务）。显式指定：传 provider + model（提供方 id + 模型 id，取值来自宿主模型目录），校验目录可路由后作为派发首项；失败后回退链去重续接既有按 level 得到的候选；不传则完全按 level 自动选。推理强度按换过去那个模型自己的中间档给：目录能查到它声明的档位时取中间一档，查不到就不带这一项（按模型/通道自己的默认）。rootSessionId 必须显式传入。",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
@@ -559,10 +559,18 @@ function buildDispatchTool(deps) {
 					enum: [...DISPATCH_MODES],
 					description: "spawn 新建子会话；continue 向 expectedChildId 指定的既有子会话追加要求，失败不换模式"
 				},
+				provider: {
+					type: "string",
+					description: "模型提供方 id（宿主模型目录里的提供方）；与 model 必须成对提供，只在 spawn 生效；不传则按 level 自动选"
+				},
+				model: {
+					type: "string",
+					description: "模型 id（该提供方下的模型）；与 provider 必须成对提供，只在 spawn 生效；不传则按 level 自动选"
+				},
 				level: {
 					type: "string",
 					enum: [...DISPATCH_LEVELS],
-					description: "能力级别：high/medium/low（界面显示 高/中/低），不传默认 medium；只对 spawn 生效。子会话模型从该级别的候选里均匀随机选一个并自动排成回退链；要换档位传 level，不要传 provider/model（工具不接受）"
+					description: "能力级别：high/medium/low（界面显示 高/中/低），不传默认 medium；只对 spawn 生效。不传 provider/model 时从该级别的候选里均匀随机选一个并自动排成回退链"
 				},
 				taskId: {
 					type: "string",
@@ -626,6 +634,16 @@ function buildDispatchTool(deps) {
 						},
 						required: ["provider", "model"]
 					},
+					explicitModel: {
+						type: "object",
+						additionalProperties: false,
+						description: "显式指定的模型（传了 provider + model 时才出现）：首项为指定模型，回退链去重续接按 level 选出的候选",
+						properties: {
+							provider: { type: "string" },
+							model: { type: "string" }
+						},
+						required: ["provider", "model"]
+					},
 					level: {
 						type: "object",
 						additionalProperties: false,
@@ -649,6 +667,16 @@ function buildDispatchTool(deps) {
 									"default"
 								],
 								description: "派出模型生效级别的来源"
+							},
+							explicit: {
+								type: "object",
+								additionalProperties: false,
+								description: "显式指定的模型（传了 provider + model 时才出现）：标识本次使用了指定模型",
+								properties: {
+									provider: { type: "string" },
+									model: { type: "string" }
+								},
+								required: ["provider", "model"]
 							},
 							fallback: {
 								type: "object",
@@ -840,7 +868,7 @@ function buildDispatchTool(deps) {
 			const mode = a.mode;
 			if (mode !== "spawn" && mode !== "continue") throw new CollaborationError("INVALID_INPUT", `mode 必须是 ${DISPATCH_MODES.join(" 或 ")}`);
 			if (mode !== "continue" && a.expectedChildId !== void 0) throw new CollaborationError("INVALID_INPUT", "expectedChildId 只能配合 continue 使用，新建不需要");
-			rejectDispatchModelOverride(a);
+			const explicitModel = validateExplicitModel(a, mode);
 			if (deps.subagents === void 0) throw new CollaborationError("IO_ERROR", "subagents 服务不可用：无法创建子会话（检查宿主装载）");
 			const parent = exec?.agent;
 			if (parent === void 0) throw new CollaborationError("INVALID_INPUT", "router_dispatch 需要调用方 agent（exec.agent 缺失）");
@@ -885,10 +913,27 @@ function buildDispatchTool(deps) {
 					throw new CollaborationError("IO_ERROR", `向子会话 ${childId$1} 投递未获回执：${String(error)}。核对状态，确实无法继续时请用户确认交接。`);
 				}
 			}
-			const role = await deps.roles.read(roleName);
 			const level = a.level === void 0 ? "medium" : a.level;
-			if (level !== "high" && level !== "medium" && level !== "low") throw new CollaborationError("INVALID_INPUT", `level 必须是 ${DISPATCH_LEVELS.join(" / ")}（要换档位请传 level，不能传 provider/model）`);
-			const catalog = await readDispatchCatalog(deps.modelCatalog, signal);
+			if (level !== "high" && level !== "medium" && level !== "low") throw new CollaborationError("INVALID_INPUT", `level 必须是 ${DISPATCH_LEVELS.join(" / ")}`);
+			let catalog;
+			let role;
+			let explicitFirst;
+			if (explicitModel !== void 0) {
+				catalog = await readDispatchCatalog(deps.modelCatalog, signal);
+				const verdict = judgeRoutable(catalog.read.routableProviders.map((id) => ({ id })), catalog.read.groups.find((g) => g.id === explicitModel.provider)?.models, explicitModel.provider, explicitModel.model);
+				if (verdict !== "present") {
+					const reason = verdict === "missing" ? "模型不在目录里" : "提供方当前无可用模型（可能已被隐藏）";
+					throw new CollaborationError("INVALID_INPUT", `派发已拒绝：显式指定的模型 ${explicitModel.provider}/${explicitModel.model} ${reason}。请核对模型设置或模型目录。`);
+				}
+				explicitFirst = {
+					provider: explicitModel.provider,
+					model: explicitModel.model
+				};
+				role = await deps.roles.read(roleName);
+			} else {
+				role = await deps.roles.read(roleName);
+				catalog = await readDispatchCatalog(deps.modelCatalog, signal);
+			}
 			const weightMap = /* @__PURE__ */ new Map();
 			try {
 				const saved = await deps.modelWeights?.read();
@@ -934,13 +979,30 @@ function buildDispatchTool(deps) {
 				const step = chain[i];
 				const view = await filterLevel(i === 0 ? members : levelMembers(step, catalog, explicitLevels, installed), deps, signal, catalog, installed);
 				views.push(view);
+				if (explicitFirst !== void 0 && view.routable.length === 0) {
+					if (i < chain.length - 1) continue;
+					chosen = {
+						view,
+						sequence: []
+					};
+					break;
+				}
 				if (view.routable.length === 0) {
 					if (i === chain.length - 1) {
 						const original = views[0];
 						if (original.routable.length > 0) {
 							ignoreQuota = true;
 							const relaxedOriginal = withRoom(original.routable);
-							if (relaxedOriginal.usable.length === 0) throw new CollaborationError("INVALID_INPUT", `派发已拒绝：可用的模型所在提供方都已跑满并发上限（${[...new Set(relaxedOriginal.full)].join("、")}）。请等已有子会话结束后重试，或在模型能力级别面板里调高该家的并发数。`);
+							if (relaxedOriginal.usable.length === 0) {
+								if (explicitFirst !== void 0) {
+									chosen = {
+										view: original,
+										sequence: []
+									};
+									break;
+								}
+								throw new CollaborationError("INVALID_INPUT", `派发已拒绝：可用的模型所在提供方都已跑满并发上限（${[...new Set(relaxedOriginal.full)].join("、")}）。请等已有子会话结束后重试，或在模型能力级别面板里调高该家的并发数。`);
+							}
 							chosen = {
 								view: original,
 								sequence: order(relaxedOriginal.usable)
@@ -964,12 +1026,29 @@ function buildDispatchTool(deps) {
 						fullProviders.push(...room.full);
 						continue;
 					}
+					if (explicitFirst !== void 0) {
+						ignoreQuota = true;
+						chosen = {
+							view,
+							sequence: []
+						};
+						break;
+					}
 					throw new CollaborationError("INVALID_INPUT", `派发已拒绝：可用的模型所在提供方都已跑满并发上限（${[...new Set(room.full)].join("、")}）。请等已有子会话结束后重试，或在模型能力级别面板里调高该家的并发数。`);
 				}
 				if (i < chain.length - 1) continue;
 				ignoreQuota = true;
 				const relaxed = withRoom(view.routable);
-				if (relaxed.usable.length === 0) throw new CollaborationError("INVALID_INPUT", `派发已拒绝：可用的模型所在提供方都已跑满并发上限（${[...new Set(relaxed.full)].join("、")}）。请等已有子会话结束后重试，或在模型能力级别面板里调高该家的并发数。`);
+				if (relaxed.usable.length === 0) {
+					if (explicitFirst !== void 0) {
+						chosen = {
+							view,
+							sequence: []
+						};
+						break;
+					}
+					throw new CollaborationError("INVALID_INPUT", `派发已拒绝：可用的模型所在提供方都已跑满并发上限（${[...new Set(relaxed.full)].join("、")}）。请等已有子会话结束后重试，或在模型能力级别面板里调高该家的并发数。`);
+				}
 				chosen = {
 					view,
 					sequence: order(relaxed.usable)
@@ -978,9 +1057,26 @@ function buildDispatchTool(deps) {
 			}
 			const picked = chosen;
 			const used = chain[views.indexOf(picked.view)];
-			const breakerView = picked.view.breakerView;
-			const catalogView = picked.view.catalogView;
-			const quotaView = picked.view.quotaView;
+			let finalSequence = picked.sequence;
+			if (explicitFirst !== void 0) finalSequence = [explicitFirst, ...picked.sequence.filter((c) => !(c.provider === explicitFirst.provider && c.model === explicitFirst.model))];
+			const isExplicit = (c) => explicitFirst !== void 0 && c.provider === explicitFirst.provider && c.model === explicitFirst.model;
+			const rawBreakerView = picked.view.breakerView;
+			const breakerView = explicitFirst === void 0 ? rawBreakerView : {
+				...rawBreakerView,
+				skipped: rawBreakerView.skipped.filter((row) => !isExplicit(row)),
+				allTripped: rawBreakerView.allTripped && rawBreakerView.skipped.every(isExplicit) ? false : rawBreakerView.allTripped
+			};
+			const rawCatalogView = picked.view.catalogView;
+			const catalogView = explicitFirst === void 0 ? rawCatalogView : {
+				...rawCatalogView,
+				skipped: rawCatalogView.skipped.filter((row) => !isExplicit(row))
+			};
+			const rawQuotaView = picked.view.quotaView;
+			const quotaView = explicitFirst === void 0 ? rawQuotaView : {
+				...rawQuotaView,
+				skipped: rawQuotaView.skipped.filter((row) => !isExplicit(row)),
+				allSkipped: rawQuotaView.allSkipped && rawQuotaView.skipped.every(isExplicit) ? false : rawQuotaView.allSkipped
+			};
 			let taskId;
 			let createdTask = false;
 			if (a.taskId !== void 0) {
@@ -1011,7 +1107,7 @@ function buildDispatchTool(deps) {
 				parent,
 				maxDepth: 2
 			};
-			const first = picked.sequence[0];
+			const first = finalSequence[0];
 			if (first !== void 0) {
 				const catalogFace = deps.modelCatalog?.();
 				const effort = await childReasoningEffortOption(catalogFace?.resolveModelInfo ? { resolveModelInfo: catalogFace.resolveModelInfo.bind(catalogFace) } : deps.llm?.(), first, signal);
@@ -1062,7 +1158,7 @@ function buildDispatchTool(deps) {
 			if (first !== void 0 && deps.childModelRuns !== void 0) {
 				const parentSessionId = agentId(parent);
 				deps.childModelRuns.set(childId, {
-					sequence: picked.sequence,
+					sequence: finalSequence,
 					index: 0,
 					phase: "armed",
 					rootSessionId,
@@ -1099,13 +1195,18 @@ function buildDispatchTool(deps) {
 				...quotaView.allSkipped ? { allSkipped: true } : {},
 				note: quotaView.allSkipped ? "全部候选额度不足，已忽略额度预判、照常派" : `额度预判跳过了 ${quotaView.skipped.length} 个额度不足的候选`
 			} };
-			const levelInfo = buildLevelInfo(level, used, picked, views, used !== level ? views[0] : void 0, ignoreQuota, explicitLevels);
+			const levelInfo = buildLevelInfo(level, picked, views, explicitFirst === void 0 && used !== level ? views[0] : void 0, ignoreQuota, explicitLevels, finalSequence, explicitFirst);
+			const explicitModelInfo = explicitFirst !== void 0 ? { explicitModel: {
+				provider: explicitFirst.provider,
+				model: explicitFirst.model
+			} } : {};
+			const explicitNote = explicitFirst !== void 0 ? finalSequence.length > 1 ? `【显式指定模型】派发使用 ${explicitFirst.provider}/${explicitFirst.model}，失败后回退到按级别选出的候选。` : `【显式指定模型】派发使用 ${explicitFirst.provider}/${explicitFirst.model}（无其他回退候选）。` : "";
 			try {
 				const saved = await deps.records.create(rootSessionId, {
 					kind: "assignment",
 					taskId,
 					title: `${role.name}：${task.slice(0, 40)}`,
-					body: levelInfo.fallback === void 0 ? instruction : `${levelFallbackLine(levelInfo)}\n\n${instruction}`,
+					body: explicitNote || levelInfo.fallback === void 0 ? `${explicitNote}${explicitNote && levelInfo.fallback !== void 0 ? "\n\n" : ""}${levelInfo.fallback === void 0 ? instruction : `${levelFallbackLine(levelInfo)}\n\n${instruction}`}` : `${levelFallbackLine(levelInfo)}\n\n${instruction}`,
 					workLabel: "待处理",
 					sessions: [{
 						sessionId: childId,
@@ -1123,6 +1224,7 @@ function buildDispatchTool(deps) {
 						path: saved.path
 					},
 					...sentModel,
+					...explicitModelInfo,
 					level: levelInfo,
 					...breakerInfo,
 					...catalogInfo,
@@ -1136,6 +1238,7 @@ function buildDispatchTool(deps) {
 					createdTask,
 					recordError: `子会话已创建（${childId}），但分工记录登记失败：${message}——请用 router_record_create 补记并关联该子会话`,
 					...sentModel,
+					...explicitModelInfo,
 					level: levelInfo,
 					...breakerInfo,
 					...catalogInfo,
@@ -1357,14 +1460,22 @@ function levelFallbackLine(info) {
 	return `${LEVEL_FALLBACK_MARKER}${info.fallback.note}。`;
 }
 /** 构造 level 返回值块。 */
-function buildLevelInfo(requested, used, picked, views, fallbackView, ignoreQuota, explicitLevels) {
-	const first = picked.sequence[0];
+function buildLevelInfo(requested, picked, views, fallbackView, ignoreQuota, explicitLevels, finalSequence, explicitFirst) {
+	const first = finalSequence[0];
+	const effective = first === void 0 ? void 0 : effectiveLevelOf(first.provider, first.model, explicitLevelFor(first.provider, first.model, explicitLevels));
+	const source = effective === void 0 ? "default" : effective.source;
+	const used = effective === void 0 ? requested : effective.level;
 	const info = {
 		requested,
 		used,
-		source: first === void 0 ? "default" : effectiveLevelOf(first.provider, first.model, explicitLevelFor(first.provider, first.model, explicitLevels)).source,
+		source,
+		...explicitFirst !== void 0 ? { explicit: {
+			provider: explicitFirst.provider,
+			model: explicitFirst.model
+		} } : {},
 		note: used === requested ? `按「${fromLabel(used)}」派发` : `已退到「${fromLabel(used)}」派发`
 	};
+	if (explicitFirst !== void 0) info.note = `使用显式指定的模型 ${explicitFirst.provider}/${explicitFirst.model}`;
 	if (fallbackView !== void 0) {
 		const catalogSkipped = flattenCatalogSkipped(fallbackView.catalogView);
 		const quotaSkipped = fallbackView.quotaView.skipped;
@@ -1497,9 +1608,17 @@ async function bindRoleDuty(deps, childId, rootSessionId, taskId) {
 		console.warn("[dsh-router] role duty binding failed:", error instanceof Error ? error.message : String(error));
 	}
 }
-/** 派发不能指定模型：出现 provider/model 一律拒绝（模型由角色自己的候选决定）。 */
-function rejectDispatchModelOverride(args) {
-	if (args.provider !== void 0 || args.model !== void 0) throw new CollaborationError("INVALID_INPUT", "派发不能指定模型：子会话模型由能力级别决定（工具不接受 provider/model；要换档位请传 level）");
+/** 校验显式指定的模型：provider + model 必须成对，只在 spawn 生效；不传则按 level 自动选。 */
+function validateExplicitModel(args, mode) {
+	const hasProvider = args.provider !== void 0;
+	const hasModel = args.model !== void 0;
+	if (!hasProvider && !hasModel) return void 0;
+	if (mode === "continue") throw new CollaborationError("INVALID_INPUT", "provider/model 只在 spawn 模式生效，continue 模式不接受（向既有子会话追加要求不能改模型）");
+	if (!hasProvider || !hasModel) throw new CollaborationError("INVALID_INPUT", "provider 和 model 必须成对提供（都传或都不传）");
+	return {
+		provider: nonEmpty(args.provider, "provider"),
+		model: nonEmpty(args.model, "model")
+	};
 }
 
 //#endregion
