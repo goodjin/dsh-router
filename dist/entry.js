@@ -4523,7 +4523,7 @@ function createProviderConcurrencyStore(dataDir) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/constants.js
+//#region ../../../dsh-model-quota/lib/constants.js
 /**
 * 额度快照契约的常量。
 *
@@ -4555,7 +4555,7 @@ const DEFAULT_QUOTA_REFRESH_MS = 5 * 6e4;
 const QUOTA_SLUG_PATTERN = /^[a-z0-9-]{1,40}$/;
 
 //#endregion
-//#region ../dsh-model-quota/lib/paths.js
+//#region ../../../dsh-model-quota/lib/paths.js
 /** 判断 slug 是否合法（文件名白名单，防路径穿越）。 */
 function isValidQuotaSlug(slug) {
 	return typeof slug === "string" && QUOTA_SLUG_PATTERN.test(slug);
@@ -4576,7 +4576,7 @@ function quotaDirectory(options = {}) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/scrub.js
+//#region ../../../dsh-model-quota/lib/scrub.js
 /**
 * 脱敏工具：契约不允许出现绝对路径。
 *
@@ -4631,7 +4631,7 @@ function describeError(error) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/normalize.js
+//#region ../../../dsh-model-quota/lib/normalize.js
 const STATES = new Set(QUOTA_STATES);
 const WINDOW_KINDS = new Set(QUOTA_WINDOW_KINDS);
 /** stateDetail 的长度上限（契约要求 ≤200 字符）。 */
@@ -4788,7 +4788,7 @@ function normalizeSnapshot(raw) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/read.js
+//#region ../../../dsh-model-quota/lib/read.js
 /**
 * 读 `model-quota/` 目录下全部 `*.json` 快照。
 *
@@ -5193,8 +5193,17 @@ function apply(ctx, rawConfig) {
 		})(),
 		slotKeeper
 	};
-	const rootSymbol = Context.root;
-	const rootCtx = (rootSymbol !== void 0 ? ctx[rootSymbol] : void 0) ?? ctx.root ?? ctx;
+	const ctxAny = ctx;
+	const globalRoot = ctxAny[Symbol.for("cordis.root")];
+	const staticRoot = Context.root;
+	const staticRootValue = staticRoot !== void 0 ? ctxAny[staticRoot] : void 0;
+	let legacyRoot;
+	try {
+		legacyRoot = ctx.root;
+	} catch {
+		legacyRoot = void 0;
+	}
+	const rootCtx = globalRoot ?? staticRootValue ?? legacyRoot ?? ctx;
 	const released = (!!(rootCtx && rootCtx.provide) ? rootCtx.provide.bind(rootCtx) : ctx.provide.bind(ctx))("routerCollaboration", face);
 	const disposeService = typeof released === "function" ? released : () => {};
 	runtime.roles.migrateLegacyJson().then(() => runtime.roles.migrateToIds()).then((report) => {

@@ -260,19 +260,28 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
   // 服务必须发布到根作用域：预设内部插件（tools/context 行）经 isolate 符号解析服务，
   // 只有根级 provide 才能让所有子上下文（含预设 realm）看见。ctx.provide 只发布到
   // 当前 fiber 的隔离作用域，预设内部 inject 永远等不到。
-  // Cordis 4.1 用 ctx.root 属性；Cordis 4.2 起 root 变为 Context.root 符号键
-  // （未声明属性读取会抛 cannot get property "root" without inject）。
-  // 按 符号 → 4.1 属性 → ctx 回落解析根上下文，保持 0.2.2（cordis 4.1）行为不变。
-  // Context.root 静态符号仅 Cordis 4.2+ 声明，本地类型是 4.0.x，运行时按存在性取用。
-  const rootSymbol = (Context as { root?: PropertyKey }).root
-  const rootCtx = (
-    rootSymbol !== undefined
-      ? (ctx as unknown as Record<PropertyKey, unknown>)[rootSymbol] as { provide?: unknown } | undefined
-      : undefined
-  ) ?? ctx.root ?? ctx
-  const useRoot = !!(rootCtx && (rootCtx as { provide?: unknown }).provide)
+  // 根上下文的取法跨 cordis 版本（宿主自带的 cordis 版本与插件 devDependency 可能不同）：
+  //  1. 全局符号 Symbol.for('cordis.root')——cordis 4.2 的构造器恒设、extend 原型继承，
+  //     跨模块实例共享同一全局符号键（宿主 4.2 走这条）；
+  //  2. 插件自带 cordis 的静态 Context.root（若版本带该静态属性）；
+  //  3. 普通属性 ctx.root——cordis 4.1（0.2.2 宿主）走这条；
+  //  4. 兜底 ctx 自身。
+  // 第 3 步在 4.2 的未声明属性读取会抛 cannot get property "root" without inject，必须 try/catch。
+  type Providable = { provide(name: string, value: unknown): () => void }
+  const ctxAny = ctx as unknown as Record<PropertyKey, unknown>
+  const globalRoot = ctxAny[Symbol.for('cordis.root')] as Providable | undefined
+  const staticRoot = (Context as { root?: PropertyKey }).root
+  const staticRootValue = staticRoot !== undefined ? ctxAny[staticRoot] as Providable | undefined : undefined
+  let legacyRoot: Providable | undefined
+  try {
+    legacyRoot = (ctx as { root?: Providable }).root
+  } catch {
+    legacyRoot = undefined
+  }
+  const rootCtx = globalRoot ?? staticRootValue ?? legacyRoot ?? (ctx as unknown as Providable)
+  const useRoot = !!(rootCtx && rootCtx.provide)
   const provideRoot = useRoot
-    ? (rootCtx as { provide: (name: string, face: unknown) => unknown }).provide.bind(rootCtx)
+    ? rootCtx.provide.bind(rootCtx)
     : ctx.provide.bind(ctx)
   const released = provideRoot('routerCollaboration', face)
   const disposeService = typeof released === 'function' ? released : () => {}

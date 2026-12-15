@@ -284,6 +284,78 @@ describe('routerCollaboration 重挂', () => {
   })
 })
 
+// 根作用域解析跨 cordis 版本（4.1 普通属性 root / 4.2 全局符号 Symbol.for('cordis.root')）。
+// 关键背景：插件自带 cordis 是 4.0.x（无静态 Context.root），宿主可能是 4.2——
+// 取根不能依赖插件可见的 Context 静态属性，只能按 ctx 自身的形状取。
+describe('根作用域解析：跨 cordis 4.1/4.2 的 ctx 形状', () => {
+  /** 记录型根宿主：root.provide 记录发布，fiber.provide 调用即报错（误发到 fiber 应暴露）。 */
+  function recordingRoot() {
+    const rootProvided: Array<[string, unknown]> = []
+    const fiberProvided: Array<[string, unknown]> = []
+    const root = {
+      provide(name: string, value: unknown) { rootProvided.push([name, value]); return () => {} },
+    }
+    const ctx = {
+      provide(name: string, value: unknown) { fiberProvided.push([name, value]); return () => {} },
+      root,
+    }
+    return { ctx, root, rootProvided, fiberProvided }
+  }
+
+  it('cordis 4.2 形状：根挂在全局符号 Symbol.for("cordis.root")，无普通 root 属性', () => {
+    const host = recordingRoot()
+    const sym = Symbol.for('cordis.root')
+    // 4.2 的 ctx 代理：读未声明属性抛 cannot get property "root" without inject
+    const ctx42 = new Proxy({}, {
+      get(target, prop) {
+        if (prop === sym) return host.root
+        if (prop === 'provide') return host.ctx.provide
+        if (prop === 'effect') return () => () => {}
+        if (prop === 'root') throw new Error('cannot get property "root" without inject')
+        return undefined
+      },
+    }) as never
+    entryApply(ctx42, { dataDir: '/tmp/router-root-v42' })
+    expect(host.rootProvided.map(([n]) => n)).toContain('routerCollaboration')
+    expect(host.fiberProvided).toEqual([])
+  })
+
+  it('cordis 4.1 形状：普通 ctx.root 属性（0.2.2 宿主走这条，行为与原来一致）', () => {
+    const host = recordingRoot()
+    const ctx41 = { ...host.ctx, effect: () => () => {} } as never
+    entryApply(ctx41, { dataDir: '/tmp/router-root-v41' })
+    expect(host.rootProvided.map(([n]) => n)).toContain('routerCollaboration')
+    expect(host.fiberProvided).toEqual([])
+  })
+
+  it('无符号、读 root 抛错时回落 ctx.provide 自身（不炸、照常发布）', () => {
+    const provided: Array<[string, unknown]> = []
+    const ctx = {
+      provide(name: string, value: unknown) { provided.push([name, value]); return () => {} },
+      effect: () => () => {},
+      // 模拟 4.2 代理：读 root 直接抛错（无普通属性、无全局符号）
+      get root() { throw new Error('cannot get property "root" without inject') },
+    }
+    expect(() => entryApply(ctx as never, { dataDir: '/tmp/router-root-fallback' })).not.toThrow()
+    expect(provided.map(([n]) => n)).toContain('routerCollaboration')
+  })
+
+  it('全局符号优先于普通 root 属性（4.2 宿主上两者指向不同对象时以符号为准）', () => {
+    const provided: Array<[string, unknown]> = []
+    const symbolRoot = { provide(name: string, value: unknown) { provided.push([name, value]); return () => {} } }
+    const propRoot = { provide: () => { throw new Error('不应发布到普通 root 属性对象') } }
+    const sym = Symbol.for('cordis.root')
+    const ctx = {
+      provide: () => { throw new Error('不应发布到 fiber') },
+      root: propRoot,
+      effect: () => () => {},
+      [sym]: symbolRoot,
+    }
+    entryApply(ctx as never, { dataDir: '/tmp/router-root-priority' })
+    expect(provided.map(([n]) => n)).toContain('routerCollaboration')
+  })
+})
+
 // d92c3002 P1-1：真实入口目录接线——face 必须按**调用时**取 modelCatalog，不能把 apply 当刻
 // 的（通常 undefined）目录冻进闭包。覆盖三种现场：①注入时已就绪；②晚到（重启后模型行逐个注册）；
 // ③卸载后不残留旧引用（取用器返回 undefined）。这条测试在旧 toModelCatalogFace(undefined) 实现上会失败。
