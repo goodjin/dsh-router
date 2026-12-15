@@ -126,7 +126,7 @@ export interface CollaborationRouteContext {
     register(route: {
       kind: 'exact'
       path: string
-      handler(request: IncomingMessage, response: ServerResponse): void | Promise<void>
+      handler(request: IncomingMessage, response: ServerResponse, peer?: unknown): void | Promise<void>
     }): unknown
   }
   connection?: {
@@ -258,9 +258,11 @@ export function registerCollaborationRoutes(
           return ctx.webServer?.register({
           kind: 'exact',
           path,
-          async handler(request, response) {
+          async handler(request, response, peer?: unknown) {
             // 1) 登录准入（普通宿主鉴权，先于任何 datastore IO）。
-            const admission = ctx.connection?.admit(request)
+            // 0.3.0 宿主 authorize 通过后经第三参给可信 peer，不再触碰 ctx.connection（其内部属性受 inject 守卫）；
+            // 0.2.2 无第三参，回退既有 connection.admit，行为不变。
+            const admission = peer !== undefined ? { peer } : ctx.connection?.admit(request)
             if (admission !== undefined && 'rejection' in admission) {
               response.writeHead(admission.rejection)
               response.end(admission.rejection === 401 ? 'unauthorized' : 'forbidden')

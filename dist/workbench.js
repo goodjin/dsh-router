@@ -298,8 +298,8 @@ function registerCollaborationRoutes(ctx, deps) {
 				return ctx.webServer?.register({
 					kind: "exact",
 					path,
-					async handler(request, response) {
-						const admission = ctx.connection?.admit(request);
+					async handler(request, response, peer) {
+						const admission = peer !== void 0 ? { peer } : ctx.connection?.admit(request);
 						if (admission !== void 0 && "rejection" in admission) {
 							response.writeHead(admission.rejection);
 							response.end(admission.rejection === 401 ? "unauthorized" : "forbidden");
