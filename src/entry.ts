@@ -19,6 +19,7 @@
 import { join } from 'node:path'
 
 import Schema from '@deepseek-ai/schemastery'
+import { Context } from '@deepseek-ai/cordis'
 
 import { createCollaborationRuntime } from './collaboration/runtime.ts'
 import type { CollaborationLlm } from './collaboration/routes.ts'
@@ -259,8 +260,20 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
   // 服务必须发布到根作用域：预设内部插件（tools/context 行）经 isolate 符号解析服务，
   // 只有根级 provide 才能让所有子上下文（含预设 realm）看见。ctx.provide 只发布到
   // 当前 fiber 的隔离作用域，预设内部 inject 永远等不到。
-  const useRoot = !!(ctx.root?.provide)
-  const provideRoot = useRoot ? ctx.root!.provide.bind(ctx.root) : ctx.provide.bind(ctx)
+  // Cordis 4.1 用 ctx.root 属性；Cordis 4.2 起 root 变为 Context.root 符号键
+  // （未声明属性读取会抛 cannot get property "root" without inject）。
+  // 按 符号 → 4.1 属性 → ctx 回落解析根上下文，保持 0.2.2（cordis 4.1）行为不变。
+  // Context.root 静态符号仅 Cordis 4.2+ 声明，本地类型是 4.0.x，运行时按存在性取用。
+  const rootSymbol = (Context as { root?: PropertyKey }).root
+  const rootCtx = (
+    rootSymbol !== undefined
+      ? (ctx as unknown as Record<PropertyKey, unknown>)[rootSymbol] as { provide?: unknown } | undefined
+      : undefined
+  ) ?? ctx.root ?? ctx
+  const useRoot = !!(rootCtx && (rootCtx as { provide?: unknown }).provide)
+  const provideRoot = useRoot
+    ? (rootCtx as { provide: (name: string, face: unknown) => unknown }).provide.bind(rootCtx)
+    : ctx.provide.bind(ctx)
   const released = provideRoot('routerCollaboration', face)
   const disposeService = typeof released === 'function' ? released : () => {}
 
