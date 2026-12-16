@@ -19,7 +19,7 @@ import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it, vi } from 'vitest'
 
 import { buildDispatchTool, type RoleDutyBinder, type SubagentsFace } from '../../src/collaboration/dispatch.ts'
 import { createChildIdReserver } from '../../src/collaboration/child-id.ts'
@@ -168,6 +168,8 @@ describe('派发：绑定与职责先于启动', () => {
     const result = await tool.execute(ARGS(taskId), EXEC) as { childId: string }
 
     expect(seen).toBeDefined()
+    // 预分配命中：没有退回说明（这个字段只在退回旧时序时出现）。
+    expect(result).not.toHaveProperty('dutyBinding')
     expect(seen!.childId).toMatch(new RegExp(`^t${taskId.slice(0, 8)}-role-[0-9a-f]{6}-1$`))
     expect(result.childId).toBe(seen!.childId)
     expect(JSON.parse(seen!.binding!)).toEqual({ sessionId: seen!.childId, rootSessionId: 'root-1', taskId })
@@ -277,6 +279,7 @@ describe('派发：绑定与职责先于启动', () => {
 
   it('旧宿主忽略预分配 ID：撤销预留 ID 的绑定，对宿主实际 ID 补做预热与绑定', async () => {
     const { dir, records, roles, duties, taskId } = await setup()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     let reserved: string | undefined
     const tool = buildDispatchTool({
       records,
@@ -296,6 +299,17 @@ describe('派发：绑定与职责先于启动', () => {
 
     expect(reserved).toBeDefined()
     expect(result.childId).toBe('host-generated-1')
+    // 退回旧时序要看得见：返回值带说明，宿主日志有与「发号失败」同款的告警。
+    expect((result as { dutyBinding?: { timing: string; reason: string; note: string } }).dutyBinding).toEqual({
+      timing: 'after-start',
+      reason: expect.stringContaining('宿主没有采纳'),
+      note: expect.stringContaining('启动后绑定'),
+    })
+    expect(warn).toHaveBeenCalledWith(
+      '[dsh-router] host did not adopt the reserved child id, binding after start instead:',
+      expect.stringContaining(reserved!),
+    )
+    warn.mockRestore()
     expect(existsSync(bindingFile(dir, reserved!))).toBe(false)
     expect(duties.get(reserved!)).toBeUndefined()
     expect(duties.kind(reserved!)).toBe('root')
@@ -354,6 +368,12 @@ describe('派发：绑定与职责先于启动', () => {
 
     expect(seen).toEqual({ hasChildId: false })
     expect(result.childId).toBe('child-fallback')
+    // 发号失败退回旧时序：返回值也要带说明（不只控制台一行告警）。
+    expect((result as { dutyBinding?: { timing: string; reason: string; note: string } }).dutyBinding).toEqual({
+      timing: 'after-start',
+      reason: expect.stringContaining('预分配失败'),
+      note: expect.stringContaining('启动后绑定'),
+    })
     expect(existsSync(bindingFile(dir, 'child-fallback'))).toBe(true)
   })
 })

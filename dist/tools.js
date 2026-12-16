@@ -1124,13 +1124,16 @@ function buildDispatchTool(deps) {
 				description: role.description.trim()
 			};
 			let reservedChildId;
+			let dutyBindingFallbackReason;
 			if (deps.childIds !== void 0 && duties !== void 0) try {
 				reservedChildId = await deps.childIds.reserve({
 					taskId,
 					roleName: role.name
 				});
 			} catch (error) {
-				console.warn("[dsh-router] child id reservation failed, binding after start instead:", error instanceof Error ? error.message : String(error));
+				const message = error instanceof Error ? error.message : String(error);
+				console.warn("[dsh-router] child id reservation failed, binding after start instead:", message);
+				dutyBindingFallbackReason = `子会话 ID 预分配失败（${message}）`;
 			}
 			if (reservedChildId !== void 0 && duties !== void 0) {
 				duties.prime(reservedChildId, duty);
@@ -1199,13 +1202,22 @@ function buildDispatchTool(deps) {
 				});
 			}
 			if (reservedChildId === void 0 || childId !== reservedChildId) {
-				if (reservedChildId !== void 0) await revokeReservedChild(deps, reservedChildId);
+				if (reservedChildId !== void 0) {
+					console.warn("[dsh-router] host did not adopt the reserved child id, binding after start instead:", `${reservedChildId} -> ${childId}`);
+					dutyBindingFallbackReason = "宿主没有采纳预分配的子会话 ID（宿主早于 0.2.2-rc.1）";
+					await revokeReservedChild(deps, reservedChildId);
+				}
 				duties?.prime(childId, duty);
 				await bindRoleDuty(deps, childId, rootSessionId, taskId);
 			}
 			const sentModel = first === void 0 ? {} : { model: {
 				provider: first.provider,
 				model: first.model
+			} };
+			const dutyBindingInfo = dutyBindingFallbackReason === void 0 ? {} : { dutyBinding: {
+				timing: "after-start",
+				reason: dutyBindingFallbackReason,
+				note: `本次派发退回「启动后绑定」时序（原因：${dutyBindingFallbackReason}）：职责预热与会话绑定在子会话启动之后才写，子会话首轮不保证拿到「你的角色与职责」段。`
 			} };
 			const breakerInfo = breakerView.skipped.length === 0 ? {} : { breaker: {
 				skipped: breakerView.skipped.map((row) => ({
@@ -1258,7 +1270,8 @@ function buildDispatchTool(deps) {
 					level: levelInfo,
 					...breakerInfo,
 					...catalogInfo,
-					...quotaInfo
+					...quotaInfo,
+					...dutyBindingInfo
 				};
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
@@ -1272,7 +1285,8 @@ function buildDispatchTool(deps) {
 					level: levelInfo,
 					...breakerInfo,
 					...catalogInfo,
-					...quotaInfo
+					...quotaInfo,
+					...dutyBindingInfo
 				};
 			}
 		}

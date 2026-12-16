@@ -698,13 +698,16 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       const duties = deps.roleDuties
       const duty = { roleName: role.name, description: role.description.trim() }
       // 预分配子会话 ID：职责预热 + 会话绑定写在启动之前（子会话首轮组装系统提示词就要拿到职责段）。
-      // 发号失败不拦派发：退回「启动后再绑定」的旧时序并告警。
+      // 发号失败不拦派发：退回「启动后再绑定」的旧时序——告警 + 返回值说明，两处都要看得见。
       let reservedChildId: string | undefined
+      let dutyBindingFallbackReason: string | undefined
       if (deps.childIds !== undefined && duties !== undefined) {
         try {
           reservedChildId = await deps.childIds.reserve({ taskId, roleName: role.name })
         } catch (error) {
-          console.warn('[dsh-router] child id reservation failed, binding after start instead:', error instanceof Error ? error.message : String(error))
+          const message = error instanceof Error ? error.message : String(error)
+          console.warn('[dsh-router] child id reservation failed, binding after start instead:', message)
+          dutyBindingFallbackReason = `子会话 ID 预分配失败（${message}）`
         }
       }
       if (reservedChildId !== undefined && duties !== undefined) {
@@ -785,12 +788,27 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       // 落定，这里什么都不用做。宿主没采纳预分配 ID（旧宿主忽略 childId）或没预分配 → 对实际 ID
       // 补做：先同步预热共享缓存，再落盘「子会话 → 根会话/任务」映射（跨重启仍能反查角色）。
       if (reservedChildId === undefined || childId !== reservedChildId) {
-        if (reservedChildId !== undefined) await revokeReservedChild(deps, reservedChildId)
+        if (reservedChildId !== undefined) {
+          // 宿主没采纳预分配 ID（早于 0.2.2-rc.1 的宿主忽略 childId）：与发号失败同款告警，
+          // 免得运维侧只看到「派发成功」却不知道已退回老时序。
+          console.warn('[dsh-router] host did not adopt the reserved child id, binding after start instead:', `${reservedChildId} -> ${childId}`)
+          dutyBindingFallbackReason = '宿主没有采纳预分配的子会话 ID（宿主早于 0.2.2-rc.1）'
+          await revokeReservedChild(deps, reservedChildId)
+        }
         duties?.prime(childId, duty)
         // 绑定（会话 → 根会话/任务）同时是「这个会话是子会话」的判据（见 role-duty.ts 的 kind()）。
         await bindRoleDuty(deps, childId, rootSessionId, taskId)
       }
       const sentModel = first === undefined ? {} : { model: { provider: first.provider, model: first.model } }
+      // 退回「启动后绑定」时序必须看得见：除了控制台告警，返回值也带说明（模型与界面都看得到），
+      // 否则首轮缺职责的回归会沿这条路悄悄回来。预分配命中时不带这个字段。
+      const dutyBindingInfo = dutyBindingFallbackReason === undefined ? {} : {
+        dutyBinding: {
+          timing: 'after-start',
+          reason: dutyBindingFallbackReason,
+          note: `本次派发退回「启动后绑定」时序（原因：${dutyBindingFallbackReason}）：职责预热与会话绑定在子会话启动之后才写，子会话首轮不保证拿到「你的角色与职责」段。`,
+        },
+      }
       // 熔断情况随返回值带出去：跳过了哪些、是不是全部熔断（全部熔断也照常派，别让人以为没派）。
       const breakerInfo = breakerView.skipped.length === 0 ? {} : {
         breaker: {
@@ -845,7 +863,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           sessions: [{ sessionId: childId, label: role.name }],
         })
         await afterWrite()
-        return { childId, taskId, createdTask, record: { taskId: saved.record.taskId, recordId: saved.record.id, path: saved.path }, ...sentModel, ...explicitModelInfo, level: levelInfo, ...breakerInfo, ...catalogInfo, ...quotaInfo }
+        return { childId, taskId, createdTask, record: { taskId: saved.record.taskId, recordId: saved.record.id, path: saved.path }, ...sentModel, ...explicitModelInfo, level: levelInfo, ...breakerInfo, ...catalogInfo, ...quotaInfo, ...dutyBindingInfo }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         return {
@@ -859,6 +877,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           ...breakerInfo,
           ...catalogInfo,
           ...quotaInfo,
+          ...dutyBindingInfo,
         }
       }
     },
