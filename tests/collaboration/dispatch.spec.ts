@@ -1603,3 +1603,356 @@ describe('dispatch explicit model — B4 边界覆盖', () => {
     expect(seq).toContainEqual({ provider: 'openai', model: 'gpt-4.1' })
   })
 })
+
+/**
+ * 显式模型列表（models 数组）覆盖：
+ *  - 校验：形状/重复/互斥/空数组/continue、不在可路由目录、目录不可用、全零权重 → 一律 INVALID_INPUT 且无副作用；
+ *  - 加权顺序：列表内按现有 modelWeights 选首项，其余按同一顺序作回退链；权重 0 排除；model-wide 回落；默认 5；
+ *  - 列表路径不读 level 候选、不因熔断/额度/并发满跳过、不做 level 补充或退让；
+ *  - 返回值、level 块、explicitModels 与分工记录正文准确；
+ *  - 运行时失败沿列表顺序切换，不越出列表；
+ *  - 不传 models 时输出形状与行为不变。
+ */
+describe('dispatch explicit model list — models 数组', () => {
+  const p = (provider: string, model: string): { provider: string; model: string } => ({ provider, model })
+  const weightStore = (entries: Array<{ provider: string; model: string; weight: number }>) => ({
+    async read(): Promise<{ entries: Array<{ provider: string; model: string; weight: number }> }> {
+      return { entries }
+    },
+  })
+  const checkSchema = (schema: any, value: any): void => {
+    if (schema.type === 'object') {
+      expect(value).toBeTypeOf('object')
+      for (const key of schema.required ?? []) expect(value).toHaveProperty(key)
+      for (const [key, item] of Object.entries(value)) {
+        if (schema.additionalProperties === false) expect(schema.properties).toHaveProperty(key)
+        if (schema.properties?.[key]) checkSchema(schema.properties[key], item)
+      }
+    } else if (schema.type === 'array') {
+      expect(Array.isArray(value)).toBe(true)
+      value.forEach((v: unknown) => checkSchema(schema.items, v))
+    } else if (schema.type) expect(typeof value).toBe(schema.type)
+    if (schema.enum) expect(schema.enum).toContain(value)
+  }
+
+  it('工具参数含 models 数组；说明写明显式模型列表与回退仅限列表内', async () => {
+    const { records, roles } = await makeDeps()
+    const tool = buildDispatchTool({ records, roles, modelCatalog: dispatchableCatalog() })
+    const params = tool.parameters as { properties: Record<string, any> }
+    expect(params.properties.models).toMatchObject({ type: 'array' })
+    expect(params.properties.models.items).toMatchObject({ type: 'object', required: ['provider', 'model'], additionalProperties: false })
+    expect(tool.description).toContain('models')
+    expect(tool.description).toContain('显式模型列表')
+    expect(tool.description).toContain('失败只在列表内回退')
+  })
+
+  it('非法输入（空数组/非数组/非法形状/重复/互斥）一律 INVALID_INPUT 且无副作用', async () => {
+    const cases: Array<Record<string, unknown>> = [
+      { models: [] },
+      { models: 'g1/m1' },
+      { models: { provider: 'g1', model: 'm1' } },
+      { models: [null] },
+      { models: ['g1/m1'] },
+      { models: [{ provider: 'g1' }] },
+      { models: [{ model: 'm1' }] },
+      { models: [{ provider: 'g1', model: '' }] },
+      { models: [{ provider: 'g1', model: '   ' }] },
+      { models: [{ provider: 1, model: 'm1' }] },
+      { models: [{ provider: 'g1', model: 'm1', extra: 1 }] },
+      { models: [p('g1', 'm1'), p('g1', 'M1')] },
+      { models: [p('g1', 'm1'), p('g1', ' m1 ')] },
+      { models: [p('g1', 'm1')], provider: 'g1' },
+      { models: [p('g1', 'm1')], model: 'm1' },
+      { models: [p('g1', 'm1')], provider: 'g1', model: 'm1' },
+    ]
+    for (const extra of cases) {
+      const { records, roles } = await makeDeps()
+      let reads = 0
+      const wrapped = { ...roles, async read(name: string) { reads += 1; return roles.read(name) } }
+      const runs = new Map<string, unknown>()
+      const startActivation = vi.fn(async () => ({ childId: 'child-none' }))
+      const tool = buildDispatchTool({
+        records,
+        roles: wrapped,
+        childModelRuns: runs as never,
+        subagents: { startActivation },
+        modelCatalog: dispatchableCatalog([['g1', 'm1']]),
+      })
+      await expect(run(tool, { ...BASE_ARGS, ...extra }), JSON.stringify(extra)).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+      expect(reads, JSON.stringify(extra)).toBe(0)
+      expect(await records.list('root-1', { kind: 'task' }), JSON.stringify(extra)).toEqual([])
+      expect(runs.size, JSON.stringify(extra)).toBe(0)
+      expect(startActivation, JSON.stringify(extra)).not.toHaveBeenCalled()
+    }
+  })
+
+  it('continue 携带 models：INVALID_INPUT，不投递也不改任务正文、无副作用', async () => {
+    const { records, roles } = await makeDeps()
+    let reads = 0
+    const wrapped = { ...roles, async read(name: string) { reads += 1; return roles.read(name) } }
+    const taskId = await makeTask(records)
+    const before = (await records.read('root-1', taskId, taskId)).record.body
+    await records.create('root-1', {
+      kind: 'assignment',
+      taskId,
+      title: '已有分工',
+      body: '分工',
+      sessions: [{ sessionId: 'child-keep', label: '执行者' }],
+    })
+    const startActivation = vi.fn()
+    const sendMessage = vi.fn()
+    const tool = buildDispatchTool({
+      records,
+      roles: wrapped,
+      subagents: { startActivation, sendMessage },
+      modelCatalog: dispatchableCatalog([['g1', 'm1']]),
+    })
+    await expect(run(tool, { ...BASE_ARGS, mode: 'continue', expectedChildId: 'child-keep', task: '不要写入', models: [p('g1', 'm1')] })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    expect(reads).toBe(0)
+    expect(startActivation).not.toHaveBeenCalled()
+    expect(sendMessage).not.toHaveBeenCalled()
+    expect((await records.read('root-1', taskId, taskId)).record.body).toBe(before)
+    expect(await records.list('root-1', { kind: 'task' })).toHaveLength(1)
+  })
+
+  it('不在可路由目录、目录不可用或列表权重全为 0 → 整次拒绝且无副作用', async () => {
+    const cases: Array<{ name: string; catalog?: ReturnType<typeof dispatchableCatalog>; weights?: ReturnType<typeof weightStore>; models: Array<{ provider: string; model: string }> }> = [
+      { name: '任一项缺失（missing）', catalog: dispatchableCatalog([['g1', 'm1']]), models: [p('g1', 'm1'), p('g1', 'm2')] },
+      { name: '任一项提供方不在目录（unlisted）', catalog: dispatchableCatalog([['g1', 'm1']]), models: [p('g1', 'm1'), p('g2', 'm1')] },
+      { name: '宿主目录不可用（absent）', models: [p('g1', 'm1')] },
+      {
+        name: '列表内全部模型权重为 0',
+        catalog: dispatchableCatalog([['g1', 'm1'], ['g1', 'm2']]),
+        weights: weightStore([
+          { provider: 'g1', model: 'm1', weight: 0 },
+          { provider: 'g1', model: 'm2', weight: 0 },
+        ]),
+        models: [p('g1', 'm1'), p('g1', 'm2')],
+      },
+    ]
+    for (const c of cases) {
+      const { records, roles } = await makeDeps()
+      let reads = 0
+      const wrapped = { ...roles, async read(name: string) { reads += 1; return roles.read(name) } }
+      const runs = new Map<string, unknown>()
+      const startActivation = vi.fn(async () => ({ childId: 'child-none' }))
+      const tool = buildDispatchTool({
+        records,
+        roles: wrapped,
+        childModelRuns: runs as never,
+        subagents: { startActivation },
+        ...(c.catalog !== undefined ? { modelCatalog: c.catalog } : {}),
+        ...(c.weights !== undefined ? { modelWeights: c.weights } : {}),
+      })
+      await expect(run(tool, { ...BASE_ARGS, models: c.models }), c.name).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+      expect(reads, c.name).toBe(0)
+      expect(await records.list('root-1', { kind: 'task' }), c.name).toEqual([])
+      expect(runs.size, c.name).toBe(0)
+      expect(startActivation, c.name).not.toHaveBeenCalled()
+    }
+  })
+
+  it('4 项列表按权重排定顺序：首项=实际派出模型，其余按同一顺序回退；返回值、schema 与分工记录准确', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '职责' })
+    const runs = new Map<string, { sequence: Array<{ provider: string; model: string }> }>()
+    let agentOptions: AgentOptions | undefined
+    const models = [p('g1', 'm1'), p('g1', 'm2'), p('g1', 'm3'), p('g1', 'm4')]
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      childModelRuns: runs as never,
+      random: () => 0.5,
+      subagents: {
+        async startActivation(input: { request?: { agentOptions?: AgentOptions } | undefined; agentOptions?: AgentOptions }) {
+          agentOptions = input.request?.agentOptions ?? input.agentOptions
+          return { childId: 'child-list-4' }
+        },
+      },
+      modelCatalog: dispatchableCatalog([['g1', 'm1'], ['g1', 'm2'], ['g1', 'm3'], ['g1', 'm4']]),
+      // m4 权重 7 远大于其余 1：若按均匀随机（默认 5）首项会是 m3（random=0.5 时），按权重才是 m4。
+      modelWeights: weightStore([
+        { provider: 'g1', model: 'm1', weight: 1 },
+        { provider: 'g1', model: 'm2', weight: 1 },
+        { provider: 'g1', model: 'm3', weight: 1 },
+        { provider: 'g1', model: 'm4', weight: 7 },
+      ]),
+    })
+    const result = (await run(tool, { ...BASE_ARGS, models })) as any
+    const expected = [p('g1', 'm4'), p('g1', 'm2'), p('g1', 'm3'), p('g1', 'm1')]
+    expect(result.model).toEqual(p('g1', 'm4'))
+    expect(result.explicitModel).toEqual(p('g1', 'm4'))
+    expect(result.explicitModels).toEqual(expected)
+    expect(result.level.explicit).toEqual(p('g1', 'm4'))
+    expect(result).not.toHaveProperty('level.fallback')
+    expect(result).not.toHaveProperty('breaker')
+    expect(result).not.toHaveProperty('catalog')
+    expect(result).not.toHaveProperty('quota')
+    expect(agentOptions).toMatchObject({ provider: 'g1', model: 'm4' })
+    expect(runs.get('child-list-4')?.sequence).toEqual(expected)
+    const assignments = await records.list('root-1', { kind: 'assignment' })
+    expect(assignments).toHaveLength(1)
+    const body = assignments[0]!.body
+    expect(body).toContain('显式模型列表')
+    expect(body).toContain('g1/m4、g1/m2、g1/m3、g1/m1')
+    expect(body).toContain('本次首项 g1/m4')
+    expect(body).toContain('失败回退仅限列表内')
+    checkSchema(tool.output!.schema, result)
+  })
+
+  it('权重 0 的项不参与；缺少权重项的按默认 5；model-wide 权重回落生效', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '职责' })
+    const runs = new Map<string, { sequence: Array<{ provider: string; model: string }> }>()
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      childModelRuns: runs as never,
+      random: () => 0,
+      subagents: { startActivation: vi.fn(async () => ({ childId: 'child-w' })) },
+      modelCatalog: dispatchableCatalog([['g1', 'm1'], ['g1', 'm2'], ['g1', 'm3']]),
+      modelWeights: weightStore([
+        { provider: 'g1', model: 'm1', weight: 0 },
+        { provider: '', model: 'm2', weight: 0 },
+      ]),
+    })
+    const result = (await run(tool, { ...BASE_ARGS, models: [p('g1', 'm1'), p('g1', 'm2'), p('g1', 'm3')] })) as any
+    // m1 显式权重 0、m2 model-wide 权重 0 → 都排除；只剩 m3（无匹配项按默认 5）。
+    expect(result.model).toEqual(p('g1', 'm3'))
+    expect(result.explicitModels).toEqual([p('g1', 'm3')])
+    expect(runs.get('child-w')?.sequence).toEqual([p('g1', 'm3')])
+  })
+
+  it('列表路径不读/不用 level 候选：不因熔断、额度、并发满跳过任何列表项，也不补充全局候选', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '职责' })
+    const runs = new Map<string, { sequence: Array<{ provider: string; model: string }> }>()
+    const breakers: BreakerTable = new Map()
+    tripBreaker(breakers, 'g1', 'm2', { code: 'AUTH' })
+    const quotaJudge = vi.fn(async () => ({ insufficient: 'balance', observed: 0 }))
+    const hasRoom = vi.fn(() => false)
+    const acquire = vi.fn(() => () => undefined)
+    const gate = { hasRoom, acquire, activeOf: () => 5, limitOf: () => 5 }
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      childModelRuns: runs as never,
+      random: () => 0,
+      subagents: { startActivation: vi.fn(async () => ({ childId: 'child-skip' })) },
+      modelCatalog: dispatchableCatalog([['g1', 'm1'], ['g1', 'm2'], ['g1', 'h1'], ['g1', 'h2']]),
+      modelLevels: modelLevelsStore([
+        { provider: 'g1', model: 'm1', level: 'low' },
+        { provider: 'g1', model: 'h1', level: 'high' },
+        { provider: 'g1', model: 'h2', level: 'high' },
+      ]),
+      breakers,
+      modelQuotas: { judge: quotaJudge } as unknown as QuotaService,
+      concurrency: gate as never,
+      modelWeights: weightStore([{ provider: 'g1', model: 'm1', weight: 1 }, { provider: 'g1', model: 'm2', weight: 1 }]),
+    })
+    const result = (await run(tool, { ...BASE_ARGS, level: 'high', models: [p('g1', 'm1'), p('g1', 'm2')] })) as any
+    expect(result.model).toEqual(p('g1', 'm1'))
+    expect(result.explicitModels).toEqual([p('g1', 'm1'), p('g1', 'm2')])
+    expect(result.level).toMatchObject({ requested: 'high', used: 'low', source: 'explicit', explicit: p('g1', 'm1') })
+    expect(result).not.toHaveProperty('level.fallback')
+    expect(result).not.toHaveProperty('breaker')
+    expect(result).not.toHaveProperty('catalog')
+    expect(result).not.toHaveProperty('quota')
+    expect(runs.get('child-skip')?.sequence).toEqual([p('g1', 'm1'), p('g1', 'm2')])
+    expect(quotaJudge).not.toHaveBeenCalled()
+    expect(hasRoom).not.toHaveBeenCalled()
+    expect(acquire).toHaveBeenCalledWith('g1')
+  })
+
+  it('运行时失败沿列表顺序切换（end-to-end），序列只含列表项、不越出到全局 level 候选', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '职责' })
+    const runs = new Map<string, import('../../src/collaboration/model-switch.ts').ChildModelRun>()
+    const select = vi.fn(async (opts: { provider: string; model: string; reasoningEffort?: string }) => undefined)
+    const child = { id: 'child-list-sw', status: 'idle', model: { select } }
+    const parent = { id: 'parent-1', status: 'idle' }
+    const sendMessage = vi.fn(async () => 'msg-1')
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      childModelRuns: runs as never,
+      random: () => 0,
+      subagents: {
+        startActivation: vi.fn(async () => ({ childId: 'child-list-sw', result: Promise.resolve({}) })),
+        sendMessage,
+      },
+      // 目录里还有 g1/m9 这个全局候选；列表不含它，回退链里不应出现。
+      modelCatalog: dispatchableCatalog([['g1', 'm1'], ['g1', 'm2'], ['g1', 'm3'], ['g1', 'm9']]),
+      modelWeights: weightStore([
+        { provider: 'g1', model: 'm1', weight: 1 },
+        { provider: 'g1', model: 'm2', weight: 1 },
+        { provider: 'g1', model: 'm3', weight: 1 },
+      ]),
+    })
+    await run(tool, { ...BASE_ARGS, models: [p('g1', 'm1'), p('g1', 'm2'), p('g1', 'm3')] }, { agent: { id: 'parent-1', session: 'parent-1' } })
+    const run0 = runs.get('child-list-sw')!
+    expect(run0.sequence).toEqual([p('g1', 'm1'), p('g1', 'm2'), p('g1', 'm3')])
+    expect(run0.sequence).not.toContainEqual(p('g1', 'm9'))
+    expect(run0.phase).toBe('armed')
+    expect(run0.index).toBe(0)
+    const { createModelSwitch } = await import('../../src/collaboration/model-switch.ts')
+    const switcher = createModelSwitch({
+      runs,
+      records,
+      activeTasks: { refresh: async () => undefined },
+      signal: new AbortController().signal,
+      getAgents: () => ({ get: (id: string) => (id === 'child-list-sw' ? child : id === 'parent-1' ? parent : undefined) }),
+      getSubagents: () => ({ sendMessage }),
+      getLlm: () => ({
+        listProviders: async () => [{ id: 'g1' }],
+        listModels: async () => [],
+        resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'medium', name: 'medium' }] } }),
+      }),
+      breakers: new Map(),
+      waitPolicy: { pollMs: 1, timeoutMs: 5_000 },
+    })
+    child.status = 'running'
+    await switcher.onSessionEvent(
+      { id: 'child-list-sw' },
+      { type: 'turn/end', turn: 3, data: { turn: 3, reason: { kind: 'error', error: { code: 'RATE_LIMIT', status: 429, message: '限流' } } } },
+    )
+    child.status = 'idle'
+    await switcher.onAgentStatus({ agent: { id: 'child-list-sw' }, status: 'idle' })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(select).toHaveBeenCalledTimes(1)
+    expect(select).toHaveBeenCalledWith({ provider: 'g1', model: 'm2', reasoningEffort: 'medium' })
+    expect(runs.get('child-list-sw')?.index).toBe(1)
+    expect(runs.get('child-list-sw')?.phase).toBe('armed')
+  })
+
+  it('不传 models 时输出形状不变：无 explicitModels；单模型路径仍按原规则续接 level 候选', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '职责' })
+    const runs = new Map<string, { sequence: Array<{ provider: string; model: string }> }>()
+    const defaultTool = buildDispatchTool({
+      records,
+      roles,
+      childModelRuns: runs as never,
+      random: () => 0,
+      subagents: { startActivation: vi.fn(async () => ({ childId: 'child-default' })) },
+      modelCatalog: dispatchableCatalog([['g1', 'm1'], ['g1', 'm2']]),
+    })
+    const defaultResult = (await run(defaultTool, BASE_ARGS)) as Record<string, unknown>
+    expect(defaultResult).not.toHaveProperty('explicitModels')
+    expect(defaultResult).not.toHaveProperty('explicitModel')
+    expect(runs.get('child-default')?.sequence).toHaveLength(2)
+
+    const singleTool = buildDispatchTool({
+      records,
+      roles,
+      childModelRuns: runs as never,
+      random: () => 0,
+      subagents: { startActivation: vi.fn(async () => ({ childId: 'child-single' })) },
+      modelCatalog: dispatchableCatalog([['g1', 'm1'], ['g1', 'm2']]),
+    })
+    const singleResult = (await run(singleTool, { ...BASE_ARGS, provider: 'g1', model: 'm1' })) as Record<string, unknown>
+    expect(singleResult).not.toHaveProperty('explicitModels')
+    expect(singleResult.explicitModel).toEqual(p('g1', 'm1'))
+    expect(runs.get('child-single')?.sequence).toEqual([p('g1', 'm1'), p('g1', 'm2')])
+  })
+})
