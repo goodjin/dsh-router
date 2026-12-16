@@ -580,7 +580,8 @@ describe('dispatch role models', () => {
     // 洗牌：random=0 → j=0, 交换 [0] 和 [1] → [openai, deepseek]
     expect(request?.agentOptions).toEqual({ provider: 'openai', model: 'gpt-4.1', reasoningEffort: 'medium' })
     expect(Object.keys(request!.agentOptions!)).toEqual(['provider', 'model', 'reasoningEffort'])
-    // 职责只在个体段（末尾），不在公共段；模型名不混进指令。
+    // 职责只在个体段（末尾），不在公共段；模型围栏标记与模型名都不混进指令。
+    expect(request?.prompt?.[0]?.text).not.toContain('dsh-router:models')
     expect(request?.prompt?.[0]?.text).not.toContain('openai')
     expect(request?.prompt?.[0]?.text).toContain('只写职责')
     expect(request?.prompt?.[0]?.text.indexOf('只写职责')).toBeGreaterThan(request!.prompt![0]!.text.indexOf('改造登录模块'))
