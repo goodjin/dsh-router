@@ -2185,16 +2185,23 @@ function syncBindingRootSessionId(dataDir, sessionId) {
 		return;
 	}
 }
-/** 写绑定文件：临时文件 + rename 原子替换（半截文件不算绑定）。 */
-async function writeBinding(dataDir, binding) {
-	const path = bindingPath(dataDir, binding.sessionId);
-	await mkdir(join(dataDir, NAMESPACE$1, SESSIONS_DIR), { recursive: true });
+/** 原子写文本：临时文件 + rename 替换（半截文件不算绑定）。 */
+async function writeTextAtomic(path, text) {
 	const tmp = `${path}.tmp-${process.pid}`;
 	try {
-		await writeFile(tmp, JSON.stringify(binding, null, 2), "utf8");
+		await writeFile(tmp, text, "utf8");
 		await rename(tmp, path);
 	} catch (error) {
 		await rmQuiet(tmp);
+		throw error;
+	}
+}
+/** 读绑定文件原文：确认不在 → undefined；读不出来（权限/盘坏）→ 抛错（不猜里面是什么）。 */
+async function readBindingText(dataDir, sessionId) {
+	try {
+		return await readFile(bindingPath(dataDir, sessionId), "utf8");
+	} catch (error) {
+		if (isEnoent$1(error)) return void 0;
 		throw error;
 	}
 }
@@ -2214,10 +2221,16 @@ function createRoleDutyService(deps) {
 	/** 后台确认过的会话种类（'child' / 'root'）。 */
 	const kinds = /* @__PURE__ */ new Map();
 	/**
-	* 本进程派发过的子会话（绑定文件写盘前的窗口用）。子会话一旦派发就永远是子会话，
-	* 所以这里只增不减；上限 512 条，超了丢最旧的（只影响内存里的兜底，不影响盘上事实）。
+	* 本进程派发过的子会话（绑定文件写盘前的窗口用）。子会话一旦派发就永远是子会话；
+	* 只有「派发在启动前失败、撤销预留」时（unbind）才移除。上限 512 条，超了丢最旧的
+	* （只影响内存里的兜底，不影响盘上事实）。
 	*/
 	const children = /* @__PURE__ */ new Map();
+	/**
+	* 本进程写下的绑定（撤销时用）：写入前的原文 + 写入的原文。只记最近 512 条；
+	* 记不到的不敢动盘上的文件（unbind 遇到没有记录的会话一个字节都不改）。
+	*/
+	const ownBindings = /* @__PURE__ */ new Map();
 	const rememberChild = (sessionId) => {
 		if (!children.has(sessionId)) {
 			children.set(sessionId, true);
@@ -2227,13 +2240,39 @@ function createRoleDutyService(deps) {
 			}
 		}
 	};
-	/** 反查职责：绑定 → 分工记录（sessions[].label = 角色名）→ 角色模板正文。 */
-	const resolveDutyFrom = async (sessionId, binding) => {
-		if (binding === void 0) return void 0;
-		const assignments = await deps.records.list(binding.rootSessionId, {
-			taskId: binding.taskId,
-			kind: "assignment"
+	/**
+	* 写入一次解析结果。**「记录侧还没落定」的空结果不覆盖仍在有效期内的预热值**：派发在启动前
+	* prime 了职责，而子会话第一轮的后台解析可能先于分工记录落盘（记录是启动成功后才写的），
+	* 这时解析出「没有职责」，覆盖掉预热值就会让首轮拿不到职责段。
+	* 定论（角色模板读不到等确定失败）照常写入——角色被删后不该继续渲染旧职责；
+	* 过了有效期（或本来就没有预热值）也照常写入。
+	*/
+	const storeResolved = (sessionId, duty, settled) => {
+		const current = cache.get(sessionId);
+		if (!settled && duty === void 0 && current?.primed === true && Date.now() - current.at < ttlMs) return;
+		cache.set(sessionId, {
+			duty,
+			at: Date.now()
 		});
+	};
+	/**
+	* 反查职责：绑定 → 分工记录（sessions[].label = 角色名）→ 角色模板正文。
+	* settled=false 表示「记录侧还没落定」（分工记录还没关联到这个会话，或记录读不到）：
+	* 这时「没有职责」不是定论；角色模板读不到则直接抛给调用方（确定失败）。
+	*/
+	const resolveDutyFrom = async (sessionId, binding) => {
+		let assignments;
+		try {
+			assignments = await deps.records.list(binding.rootSessionId, {
+				taskId: binding.taskId,
+				kind: "assignment"
+			});
+		} catch {
+			return {
+				duty: void 0,
+				settled: false
+			};
+		}
 		let roleName;
 		for (const record of assignments) {
 			for (const link of record.sessions ?? []) if (link.sessionId === sessionId) {
@@ -2242,21 +2281,33 @@ function createRoleDutyService(deps) {
 			}
 			if (roleName !== void 0) break;
 		}
-		if (roleName === void 0) return void 0;
+		if (roleName === void 0) return {
+			duty: void 0,
+			settled: false
+		};
 		const role = await deps.roles.read(roleName);
 		return {
-			roleName,
-			description: role.description.trim()
+			duty: {
+				roleName,
+				description: role.description.trim()
+			},
+			settled: true
 		};
 	};
 	/** 一次读盘同时定「种类」与「职责」。 */
 	const resolve = async (sessionId) => {
 		const state = await readBindingState(deps.dataDir, sessionId);
 		if (state.kind === "child") rememberChild(sessionId);
-		const duty = await resolveDutyFrom(sessionId, state.binding);
+		if (state.binding === void 0) return {
+			kind: state.kind,
+			duty: void 0,
+			settled: true
+		};
+		const { duty, settled } = await resolveDutyFrom(sessionId, state.binding);
 		return {
 			kind: state.kind,
-			duty
+			duty,
+			settled
 		};
 	};
 	return {
@@ -2271,17 +2322,11 @@ function createRoleDutyService(deps) {
 			try {
 				const resolved = await resolve(sessionId);
 				kinds.set(sessionId, resolved.kind);
-				cache.set(sessionId, {
-					duty: resolved.duty,
-					at: Date.now()
-				});
+				storeResolved(sessionId, resolved.duty, resolved.settled);
 				return resolved.duty;
 			} catch {
 				kinds.set(sessionId, "unknown");
-				cache.set(sessionId, {
-					duty: void 0,
-					at: Date.now()
-				});
+				storeResolved(sessionId, void 0, true);
 				return;
 			} finally {
 				loading.delete(sessionId);
@@ -2290,19 +2335,48 @@ function createRoleDutyService(deps) {
 		prime(sessionId, duty) {
 			cache.set(sessionId, {
 				duty,
-				at: Date.now()
+				at: Date.now(),
+				primed: true
 			});
 			rememberChild(sessionId);
 			kinds.set(sessionId, "child");
 		},
 		async bind(input) {
-			await writeBinding(deps.dataDir, {
+			const before = await readBindingText(deps.dataDir, input.sessionId);
+			const written = JSON.stringify({
 				sessionId: input.sessionId,
 				rootSessionId: input.rootSessionId,
 				taskId: input.taskId
+			}, null, 2);
+			await mkdir(join(deps.dataDir, NAMESPACE$1, SESSIONS_DIR), { recursive: true });
+			await writeTextAtomic(bindingPath(deps.dataDir, input.sessionId), written);
+			ownBindings.set(input.sessionId, {
+				before: ownBindings.get(input.sessionId)?.before ?? before,
+				written
 			});
+			if (ownBindings.size > 512) {
+				const oldest = ownBindings.keys().next();
+				if (!oldest.done) ownBindings.delete(oldest.value);
+			}
 			rememberChild(input.sessionId);
 			kinds.set(input.sessionId, "child");
+		},
+		async unbind(sessionId) {
+			const own = ownBindings.get(sessionId);
+			ownBindings.delete(sessionId);
+			cache.delete(sessionId);
+			children.delete(sessionId);
+			kinds.delete(sessionId);
+			if (own === void 0) return;
+			let current;
+			try {
+				current = await readBindingText(deps.dataDir, sessionId);
+			} catch (error) {
+				if (!isEnoent$1(error)) throw error;
+			}
+			if (current !== own.written) return;
+			if (own.before === void 0) await rm(bindingPath(deps.dataDir, sessionId), { force: true });
+			else await writeTextAtomic(bindingPath(deps.dataDir, sessionId), own.before);
 		},
 		kind(sessionId) {
 			if (children.has(sessionId)) return "child";
@@ -2319,17 +2393,11 @@ function createRoleDutyService(deps) {
 			try {
 				const resolved = await resolve(sessionId);
 				kinds.set(sessionId, resolved.kind);
-				cache.set(sessionId, {
-					duty: resolved.duty,
-					at: Date.now()
-				});
+				storeResolved(sessionId, resolved.duty, resolved.settled);
 				return resolved.kind;
 			} catch {
 				kinds.set(sessionId, "unknown");
-				cache.set(sessionId, {
-					duty: void 0,
-					at: Date.now()
-				});
+				storeResolved(sessionId, void 0, true);
 				return "unknown";
 			}
 		}

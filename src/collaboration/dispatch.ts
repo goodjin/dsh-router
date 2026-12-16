@@ -34,6 +34,7 @@
 
 import { CollaborationError, type RecordStore, type RoleModelCandidate, type RoleStore } from './types.ts'
 import type { ToolDefinition } from './tools.ts'
+import type { ChildIdReserver } from './child-id.ts'
 import type { ChildModelRun } from './model-switch.ts'
 import { childReasoningEffortOption, type ChildReasoningEffort, type ModelCatalogFace, type ModelCatalogLookup } from './reasoning-effort.ts'
 import {
@@ -67,6 +68,11 @@ export interface SubagentsFace {
     agentOptions?: { provider: string; model: string; reasoningEffort?: ChildReasoningEffort }
     signal?: unknown
     delivery: 'parent'
+    /**
+     * 预分配的子会话 ID（0.2.2-rc.1 起采纳为子会话 ID；与已有会话冲突时抛 DUPLICATE_CHILD）。
+     * 更早的宿主忽略这个键、按自己的方式生成 ID——派发侧据返回值判断并补做绑定。
+     */
+    childId?: string
     /** 旧宿主（rc.4 及更早）读这个嵌套对象。 */
     request?: {
       prompt: Array<{ type: 'text'; text: string }>
@@ -88,6 +94,12 @@ export interface DispatchDeps {
   childModelRuns?: Map<string, ChildModelRun>
   /** 角色职责服务：预热子会话的职责缓存 + 落盘会话绑定（缺席则不做，系统提示词不注入职责段）。 */
   roleDuties?: RoleDutyBinder
+  /**
+   * 子会话 ID 发号器（可选）：给了就在启动前预分配 ID，把「职责预热 + 会话绑定」写在启动
+   * 之前——子会话第一轮组装系统提示词时绑定与职责都必须已经在。发号失败不拦派发：退回
+   * 「启动后再绑定」的旧时序并告警。缺席时同样走旧时序。
+   */
+  childIds?: ChildIdReserver
   /**
    * 洗牌随机源：均匀洗牌用的随机流（缺席用 Math.random）。注入是为了让测试能钉死
    * 排列，不是为了让模型选择变成可配置项。
@@ -129,10 +141,12 @@ export interface DispatchDeps {
   modelQuotas?: QuotaService
 }
 
-/** 派发侧用到的职责服务面（窄接口：预热 + 绑定）。 */
+/** 派发侧用到的职责服务面（窄接口：预热 + 绑定 + 撤销）。 */
 export interface RoleDutyBinder {
   prime(sessionId: string, duty: { roleName: string; description: string }): void
   bind(input: { sessionId: string; rootSessionId: string; taskId: string }): Promise<void>
+  /** 撤销本进程为该会话写下的绑定与预热（预分配 ID 启动失败时用）；没实现就只告警。 */
+  unbind?(sessionId: string): Promise<void>
 }
 
 /** 工具执行上下文的最小面（宿主 execute(args, exec) 的 exec）。 */
@@ -681,6 +695,34 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       // 并发名额：在这家 provider 上占一个；子会话结束（activation.result 落定）即释放。
       // 拿不到 result 的老宿主按「启动即释放」——宁可少限流，也不让名额漏不回来。
       const release = first === undefined ? undefined : gate?.acquire(first.provider)
+      const duties = deps.roleDuties
+      const duty = { roleName: role.name, description: role.description.trim() }
+      // 预分配子会话 ID：职责预热 + 会话绑定写在启动之前（子会话首轮组装系统提示词就要拿到职责段）。
+      // 发号失败不拦派发：退回「启动后再绑定」的旧时序并告警。
+      let reservedChildId: string | undefined
+      if (deps.childIds !== undefined && duties !== undefined) {
+        try {
+          reservedChildId = await deps.childIds.reserve({ taskId, roleName: role.name })
+        } catch (error) {
+          console.warn('[dsh-router] child id reservation failed, binding after start instead:', error instanceof Error ? error.message : String(error))
+        }
+      }
+      if (reservedChildId !== undefined && duties !== undefined) {
+        duties.prime(reservedChildId, duty)
+        try {
+          await duties.bind({ sessionId: reservedChildId, rootSessionId, taskId })
+        } catch (error) {
+          // 绑定没落盘就不启动：启动了子会话也认不出自己是子会话（会被当成根会话）。
+          // 撤销本次预留后拒绝派发——预分配带来的有意行为变化（未创建子会话、不落记录）。
+          release?.()
+          await revokeReservedChild(deps, reservedChildId)
+          throw new CollaborationError(
+            'IO_ERROR',
+            `会话绑定写入失败，已拒绝派发（未创建子会话）：${error instanceof Error ? error.message : String(error)}`,
+            { cause: error },
+          )
+        }
+      }
       let startedActivation: { childId: string; result?: Promise<unknown> }
       try {
         startedActivation = await deps.subagents.startActivation({
@@ -695,11 +737,15 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         ...(request.agentOptions === undefined ? {} : { agentOptions: request.agentOptions }),
         signal,
         delivery: 'parent',
+        // 预分配的子会话 ID（只在预分配成功时出现）：宿主采纳它，绑定与职责就都赶在启动前落定了。
+        ...(reservedChildId === undefined ? {} : { childId: reservedChildId }),
           // 嵌套字段：旧宿主（rc.4 及更早）仍读 request。
           request,
         })
       } catch (error) {
         release?.()
+        // 启动失败（含 DUPLICATE_CHILD）：只撤销本次预留的这一个 ID，序号不回退，错误原样上抛。
+        if (reservedChildId !== undefined) await revokeReservedChild(deps, reservedChildId)
         throw error
       }
       const childId = startedActivation.childId
@@ -735,12 +781,15 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           failures: [],
         })
       }
-      // 职责进系统提示词：先同步预热共享缓存（子会话首轮组装系统提示词时就能命中），
-      // 再在分工记录登记成功后落盘「子会话 → 根会话/任务」映射（跨重启仍能反查角色）。
-      deps.roleDuties?.prime(childId, { roleName: role.name, description: role.description.trim() })
-      // 绑定（会话 → 根会话/任务）**尽早落盘**：它同时是「这个会话是子会话」的判据
-      // （见 role-duty.ts 的 kind()）。写晚了，子会话在绑定落盘前会被当成根会话。
-      await bindRoleDuty(deps, childId, rootSessionId, taskId)
+      // 职责进系统提示词：预分配命中（宿主采纳了预分配 ID）时，职责预热与会话绑定已在启动前
+      // 落定，这里什么都不用做。宿主没采纳预分配 ID（旧宿主忽略 childId）或没预分配 → 对实际 ID
+      // 补做：先同步预热共享缓存，再落盘「子会话 → 根会话/任务」映射（跨重启仍能反查角色）。
+      if (reservedChildId === undefined || childId !== reservedChildId) {
+        if (reservedChildId !== undefined) await revokeReservedChild(deps, reservedChildId)
+        duties?.prime(childId, duty)
+        // 绑定（会话 → 根会话/任务）同时是「这个会话是子会话」的判据（见 role-duty.ts 的 kind()）。
+        await bindRoleDuty(deps, childId, rootSessionId, taskId)
+      }
       const sentModel = first === undefined ? {} : { model: { provider: first.provider, model: first.model } }
       // 熔断情况随返回值带出去：跳过了哪些、是不是全部熔断（全部熔断也照常派，别让人以为没派）。
       const breakerInfo = breakerView.skipped.length === 0 ? {} : {
@@ -1264,13 +1313,31 @@ function agentId(agent: unknown): string {
   return ''
 }
 
-/** 落盘会话绑定（跨重启仍能反查角色，也是「是不是子会话」的判据）。失败只告警：派发已经成功，不能因绑定失败翻脸。 */
+/** 落盘会话绑定（跨重启仍能反查角色，也是「是不是子会话」的判据）。失败只告警：子会话已经启动，不能因绑定失败翻脸。 */
 async function bindRoleDuty(deps: DispatchDeps, childId: string, rootSessionId: string, taskId: string): Promise<void> {
   if (deps.roleDuties === undefined) return
   try {
     await deps.roleDuties.bind({ sessionId: childId, rootSessionId, taskId })
   } catch (error) {
     console.warn('[dsh-router] role duty binding failed:', error instanceof Error ? error.message : String(error))
+  }
+}
+
+/**
+ * 撤销本次预留的子会话 ID：清掉职责预热与本进程写下的会话绑定，只动这一个 ID；
+ * 序号不回退（发号器已落盘）。撤销失败只告警——不掩盖原始错误。
+ */
+async function revokeReservedChild(deps: DispatchDeps, sessionId: string): Promise<void> {
+  const duties = deps.roleDuties
+  if (duties === undefined) return
+  if (duties.unbind === undefined) {
+    console.warn('[dsh-router] role duty service cannot revoke a reserved session:', sessionId)
+    return
+  }
+  try {
+    await duties.unbind(sessionId)
+  } catch (error) {
+    console.warn('[dsh-router] revoking reserved child failed:', error instanceof Error ? error.message : String(error))
   }
 }
 

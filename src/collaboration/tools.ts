@@ -16,6 +16,7 @@ import { join } from 'node:path'
 
 import { CollaborationError, type RecordDraft, type RecordPatch, type RecordQuery, type RecordStore, type RoleStore } from './types.ts'
 import { buildDispatchTool, type RoleDutyBinder, type SubagentsFace } from './dispatch.ts'
+import type { ChildIdReserver } from './child-id.ts'
 import type { ChildModelRun } from './model-switch.ts'
 import type { BreakerTable } from './circuit-breaker.ts'
 import { buildCompactTool } from './compact.ts'
@@ -219,6 +220,8 @@ export function buildCollaborationTools(deps: {
   childModelRuns?: Map<string, ChildModelRun>
   /** 角色职责服务：派发后预热缓存与落盘会话绑定（缺席则不做）。 */
   roleDuties?: RoleDutyBinder
+  /** 子会话 ID 发号器（缺席则不预分配，绑定走启动后的旧时序）。 */
+  childIds?: ChildIdReserver
   /** 候选模型的随机源（缺席用 Math.random）：决定这次派发从候选序列的哪一项起步。 */
   random?: () => number
   /** 模型熔断表（共享单实例）：派发时跳过熔断中的候选。 */
@@ -256,6 +259,7 @@ export function buildCollaborationTools(deps: {
       afterWrite,
       childModelRuns: deps.childModelRuns,
       roleDuties: deps.roleDuties,
+      childIds: deps.childIds,
       random: deps.random,
       breakers: deps.modelBreakers,
       llm: deps.llm,

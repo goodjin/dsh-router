@@ -64,6 +64,12 @@ export interface RoleDutyService {
   /** 落盘「子会话 → 根会话/任务」映射（跨重启仍能反查角色）。 */
   bind(input: { sessionId: string; rootSessionId: string; taskId: string }): Promise<void>
   /**
+   * 撤销本进程为该会话写下的绑定（派发在启动前失败时用）：清掉职责预热与进程内状态，
+   * 绑定文件还原成写入前的样子（本来没有就删掉）。本进程没 bind 过、或文件之后被别人改过
+   * → 一个字节都不动。
+   */
+  unbind(sessionId: string): Promise<void>
+  /**
    * 会话种类（同步，渲染期可用）：child / root / unknown。
    * 判据是绑定文件，不是职责缓存——职责缓存未命中既可能是根会话、也可能是子会话缓存过期。
    */
@@ -173,16 +179,24 @@ function syncBindingRootSessionId(dataDir: string, sessionId: string): string | 
   }
 }
 
-/** 写绑定文件：临时文件 + rename 原子替换（半截文件不算绑定）。 */
-async function writeBinding(dataDir: string, binding: SessionBinding): Promise<void> {
-  const path = bindingPath(dataDir, binding.sessionId)
-  await mkdir(join(dataDir, NAMESPACE, SESSIONS_DIR), { recursive: true })
+/** 原子写文本：临时文件 + rename 替换（半截文件不算绑定）。 */
+async function writeTextAtomic(path: string, text: string): Promise<void> {
   const tmp = `${path}.tmp-${process.pid}`
   try {
-    await writeFile(tmp, JSON.stringify(binding, null, 2), 'utf8')
+    await writeFile(tmp, text, 'utf8')
     await rename(tmp, path)
   } catch (error) {
     await rmQuiet(tmp)
+    throw error
+  }
+}
+
+/** 读绑定文件原文：确认不在 → undefined；读不出来（权限/盘坏）→ 抛错（不猜里面是什么）。 */
+async function readBindingText(dataDir: string, sessionId: string): Promise<string | undefined> {
+  try {
+    return await readFile(bindingPath(dataDir, sessionId), 'utf8')
+  } catch (error) {
+    if (isEnoent(error)) return undefined
     throw error
   }
 }
@@ -201,15 +215,21 @@ async function rmQuiet(path: string): Promise<void> {
 export function createRoleDutyService(deps: RoleDutyDeps): RoleDutyService {
   const ttlMs = typeof deps.ttlMs === 'number' && Number.isFinite(deps.ttlMs) && deps.ttlMs >= 0 ? deps.ttlMs : 30_000
   const missTtlMs = typeof deps.missTtlMs === 'number' && Number.isFinite(deps.missTtlMs) && deps.missTtlMs >= 0 ? deps.missTtlMs : 5_000
-  const cache = new Map<string, { duty: RoleDuty | undefined; at: number }>()
+  const cache = new Map<string, { duty: RoleDuty | undefined; at: number; primed?: boolean }>()
   const loading = new Set<string>()
   /** 后台确认过的会话种类（'child' / 'root'）。 */
   const kinds = new Map<string, SessionKind>()
   /**
-   * 本进程派发过的子会话（绑定文件写盘前的窗口用）。子会话一旦派发就永远是子会话，
-   * 所以这里只增不减；上限 512 条，超了丢最旧的（只影响内存里的兜底，不影响盘上事实）。
+   * 本进程派发过的子会话（绑定文件写盘前的窗口用）。子会话一旦派发就永远是子会话；
+   * 只有「派发在启动前失败、撤销预留」时（unbind）才移除。上限 512 条，超了丢最旧的
+   * （只影响内存里的兜底，不影响盘上事实）。
    */
   const children = new Map<string, true>()
+  /**
+   * 本进程写下的绑定（撤销时用）：写入前的原文 + 写入的原文。只记最近 512 条；
+   * 记不到的不敢动盘上的文件（unbind 遇到没有记录的会话一个字节都不改）。
+   */
+  const ownBindings = new Map<string, { before: string | undefined; written: string }>()
 
   const rememberChild = (sessionId: string): void => {
     if (!children.has(sessionId)) {
@@ -221,13 +241,34 @@ export function createRoleDutyService(deps: RoleDutyDeps): RoleDutyService {
     }
   }
 
-  /** 反查职责：绑定 → 分工记录（sessions[].label = 角色名）→ 角色模板正文。 */
+  /**
+   * 写入一次解析结果。**「记录侧还没落定」的空结果不覆盖仍在有效期内的预热值**：派发在启动前
+   * prime 了职责，而子会话第一轮的后台解析可能先于分工记录落盘（记录是启动成功后才写的），
+   * 这时解析出「没有职责」，覆盖掉预热值就会让首轮拿不到职责段。
+   * 定论（角色模板读不到等确定失败）照常写入——角色被删后不该继续渲染旧职责；
+   * 过了有效期（或本来就没有预热值）也照常写入。
+   */
+  const storeResolved = (sessionId: string, duty: RoleDuty | undefined, settled: boolean): void => {
+    const current = cache.get(sessionId)
+    if (!settled && duty === undefined && current?.primed === true && Date.now() - current.at < ttlMs) return
+    cache.set(sessionId, { duty, at: Date.now() })
+  }
+
+  /**
+   * 反查职责：绑定 → 分工记录（sessions[].label = 角色名）→ 角色模板正文。
+   * settled=false 表示「记录侧还没落定」（分工记录还没关联到这个会话，或记录读不到）：
+   * 这时「没有职责」不是定论；角色模板读不到则直接抛给调用方（确定失败）。
+   */
   const resolveDutyFrom = async (
     sessionId: string,
-    binding: SessionBinding | undefined,
-  ): Promise<RoleDuty | undefined> => {
-    if (binding === undefined) return undefined
-    const assignments = await deps.records.list(binding.rootSessionId, { taskId: binding.taskId, kind: 'assignment' })
+    binding: SessionBinding,
+  ): Promise<{ duty: RoleDuty | undefined; settled: boolean }> => {
+    let assignments: Awaited<ReturnType<RecordStore['list']>>
+    try {
+      assignments = await deps.records.list(binding.rootSessionId, { taskId: binding.taskId, kind: 'assignment' })
+    } catch {
+      return { duty: undefined, settled: false }
+    }
     let roleName: string | undefined
     for (const record of assignments) {
       for (const link of record.sessions ?? []) {
@@ -238,17 +279,18 @@ export function createRoleDutyService(deps: RoleDutyDeps): RoleDutyService {
       }
       if (roleName !== undefined) break
     }
-    if (roleName === undefined) return undefined
+    if (roleName === undefined) return { duty: undefined, settled: false }
     const role = await deps.roles.read(roleName)
-    return { roleName, description: role.description.trim() }
+    return { duty: { roleName, description: role.description.trim() }, settled: true }
   }
 
   /** 一次读盘同时定「种类」与「职责」。 */
-  const resolve = async (sessionId: string): Promise<{ kind: SessionKind; duty: RoleDuty | undefined }> => {
+  const resolve = async (sessionId: string): Promise<{ kind: SessionKind; duty: RoleDuty | undefined; settled: boolean }> => {
     const state = await readBindingState(deps.dataDir, sessionId)
     if (state.kind === 'child') rememberChild(sessionId)
-    const duty = await resolveDutyFrom(sessionId, state.binding)
-    return { kind: state.kind, duty }
+    if (state.binding === undefined) return { kind: state.kind, duty: undefined, settled: true }
+    const { duty, settled } = await resolveDutyFrom(sessionId, state.binding)
+    return { kind: state.kind, duty, settled }
   }
 
   return {
@@ -265,31 +307,60 @@ export function createRoleDutyService(deps: RoleDutyDeps): RoleDutyService {
       try {
         const resolved = await resolve(sessionId)
         kinds.set(sessionId, resolved.kind)
-        cache.set(sessionId, { duty: resolved.duty, at: Date.now() })
+        storeResolved(sessionId, resolved.duty, resolved.settled)
         return resolved.duty
       } catch {
-        // 记录/角色读不到（文件缺失、盘坏了）：静默降级为「没有职责」，种类留 unknown。
+        // 角色模板读不到（文件缺失、盘坏了）：静默降级为「没有职责」，种类留 unknown。
         kinds.set(sessionId, 'unknown')
-        cache.set(sessionId, { duty: undefined, at: Date.now() })
+        storeResolved(sessionId, undefined, true)
         return undefined
       } finally {
         loading.delete(sessionId)
       }
     },
     prime(sessionId: string, duty: RoleDuty): void {
-      cache.set(sessionId, { duty, at: Date.now() })
+      cache.set(sessionId, { duty, at: Date.now(), primed: true })
       // 派发出来的就是子会话：绑定文件写盘前也必须认得出来（否则会被当成根会话）。
       rememberChild(sessionId)
       kinds.set(sessionId, 'child')
     },
     async bind(input: { sessionId: string; rootSessionId: string; taskId: string }): Promise<void> {
-      await writeBinding(deps.dataDir, {
-        sessionId: input.sessionId,
-        rootSessionId: input.rootSessionId,
-        taskId: input.taskId,
-      })
+      // 先记下写入前的原文：撤销（unbind）时要还原成原样，而不是删掉别人的绑定。
+      // 读不出来就不写——不知道里面是什么就覆盖，等于把别人的绑定弄丢。
+      const before = await readBindingText(deps.dataDir, input.sessionId)
+      const written = JSON.stringify({ sessionId: input.sessionId, rootSessionId: input.rootSessionId, taskId: input.taskId }, null, 2)
+      await mkdir(join(deps.dataDir, NAMESPACE, SESSIONS_DIR), { recursive: true })
+      await writeTextAtomic(bindingPath(deps.dataDir, input.sessionId), written)
+      // 同一会话被本进程 bind 两次时，保留第一次写入前的原文（撤销要还原到本进程动手之前）。
+      ownBindings.set(input.sessionId, { before: ownBindings.get(input.sessionId)?.before ?? before, written })
+      if (ownBindings.size > 512) {
+        const oldest = ownBindings.keys().next()
+        if (!oldest.done) ownBindings.delete(oldest.value)
+      }
       rememberChild(input.sessionId)
       kinds.set(input.sessionId, 'child')
+    },
+    async unbind(sessionId: string): Promise<void> {
+      const own = ownBindings.get(sessionId)
+      ownBindings.delete(sessionId)
+      cache.delete(sessionId)
+      children.delete(sessionId)
+      kinds.delete(sessionId)
+      // 本进程没 bind 过：盘上的绑定是别人的，一个字节都不动。
+      if (own === undefined) return
+      let current: string | undefined
+      try {
+        current = await readBindingText(deps.dataDir, sessionId)
+      } catch (error) {
+        if (!isEnoent(error)) throw error
+      }
+      // 写完之后被别人改过（或已经不在）：不覆盖别人的现状。
+      if (current !== own.written) return
+      if (own.before === undefined) {
+        await rm(bindingPath(deps.dataDir, sessionId), { force: true })
+      } else {
+        await writeTextAtomic(bindingPath(deps.dataDir, sessionId), own.before)
+      }
     },
     kind(sessionId: string): SessionKind {
       // 1) 本进程派发过 / 职责刚解析出来 → 必是子会话（不看缓存是否过期）。
@@ -311,11 +382,11 @@ export function createRoleDutyService(deps: RoleDutyDeps): RoleDutyService {
       try {
         const resolved = await resolve(sessionId)
         kinds.set(sessionId, resolved.kind)
-        cache.set(sessionId, { duty: resolved.duty, at: Date.now() })
+        storeResolved(sessionId, resolved.duty, resolved.settled)
         return resolved.kind
       } catch {
         kinds.set(sessionId, 'unknown')
-        cache.set(sessionId, { duty: undefined, at: Date.now() })
+        storeResolved(sessionId, undefined, true)
         return 'unknown'
       }
     },

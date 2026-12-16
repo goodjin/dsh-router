@@ -2,8 +2,8 @@ import Schema from "@deepseek-ai/schemastery";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
 import { CompactionId, toolPairingBalancedBefore } from "@deepseek-ai/dsh-compaction";
 import { compactCheckpointSource, isCompactCheckpointSource } from "@deepseek-ai/dsh-compaction/checkpoint";
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
@@ -1118,6 +1118,34 @@ function buildDispatchTool(deps) {
 				};
 			}
 			const release = first === void 0 ? void 0 : gate?.acquire(first.provider);
+			const duties = deps.roleDuties;
+			const duty = {
+				roleName: role.name,
+				description: role.description.trim()
+			};
+			let reservedChildId;
+			if (deps.childIds !== void 0 && duties !== void 0) try {
+				reservedChildId = await deps.childIds.reserve({
+					taskId,
+					roleName: role.name
+				});
+			} catch (error) {
+				console.warn("[dsh-router] child id reservation failed, binding after start instead:", error instanceof Error ? error.message : String(error));
+			}
+			if (reservedChildId !== void 0 && duties !== void 0) {
+				duties.prime(reservedChildId, duty);
+				try {
+					await duties.bind({
+						sessionId: reservedChildId,
+						rootSessionId,
+						taskId
+					});
+				} catch (error) {
+					release?.();
+					await revokeReservedChild(deps, reservedChildId);
+					throw new CollaborationError("IO_ERROR", `会话绑定写入失败，已拒绝派发（未创建子会话）：${error instanceof Error ? error.message : String(error)}`, { cause: error });
+				}
+			}
 			let startedActivation;
 			try {
 				startedActivation = await deps.subagents.startActivation({
@@ -1129,10 +1157,12 @@ function buildDispatchTool(deps) {
 					...request.agentOptions === void 0 ? {} : { agentOptions: request.agentOptions },
 					signal,
 					delivery: "parent",
+					...reservedChildId === void 0 ? {} : { childId: reservedChildId },
 					request
 				});
 			} catch (error) {
 				release?.();
+				if (reservedChildId !== void 0) await revokeReservedChild(deps, reservedChildId);
 				throw error;
 			}
 			const childId = startedActivation.childId;
@@ -1168,11 +1198,11 @@ function buildDispatchTool(deps) {
 					failures: []
 				});
 			}
-			deps.roleDuties?.prime(childId, {
-				roleName: role.name,
-				description: role.description.trim()
-			});
-			await bindRoleDuty(deps, childId, rootSessionId, taskId);
+			if (reservedChildId === void 0 || childId !== reservedChildId) {
+				if (reservedChildId !== void 0) await revokeReservedChild(deps, reservedChildId);
+				duties?.prime(childId, duty);
+				await bindRoleDuty(deps, childId, rootSessionId, taskId);
+			}
 			const sentModel = first === void 0 ? {} : { model: {
 				provider: first.provider,
 				model: first.model
@@ -1595,7 +1625,7 @@ function agentId(agent) {
 	if (typeof agent === "object" && agent !== null && typeof agent.id === "string") return agent.id;
 	return "";
 }
-/** 落盘会话绑定（跨重启仍能反查角色，也是「是不是子会话」的判据）。失败只告警：派发已经成功，不能因绑定失败翻脸。 */
+/** 落盘会话绑定（跨重启仍能反查角色，也是「是不是子会话」的判据）。失败只告警：子会话已经启动，不能因绑定失败翻脸。 */
 async function bindRoleDuty(deps, childId, rootSessionId, taskId) {
 	if (deps.roleDuties === void 0) return;
 	try {
@@ -1606,6 +1636,23 @@ async function bindRoleDuty(deps, childId, rootSessionId, taskId) {
 		});
 	} catch (error) {
 		console.warn("[dsh-router] role duty binding failed:", error instanceof Error ? error.message : String(error));
+	}
+}
+/**
+* 撤销本次预留的子会话 ID：清掉职责预热与本进程写下的会话绑定，只动这一个 ID；
+* 序号不回退（发号器已落盘）。撤销失败只告警——不掩盖原始错误。
+*/
+async function revokeReservedChild(deps, sessionId) {
+	const duties = deps.roleDuties;
+	if (duties === void 0) return;
+	if (duties.unbind === void 0) {
+		console.warn("[dsh-router] role duty service cannot revoke a reserved session:", sessionId);
+		return;
+	}
+	try {
+		await duties.unbind(sessionId);
+	} catch (error) {
+		console.warn("[dsh-router] revoking reserved child failed:", error instanceof Error ? error.message : String(error));
 	}
 }
 /** 校验显式指定的模型：provider + model 必须成对，只在 spawn 生效；不传则按 level 自动选。 */
@@ -2139,6 +2186,7 @@ function buildCollaborationTools(deps) {
 			afterWrite,
 			childModelRuns: deps.childModelRuns,
 			roleDuties: deps.roleDuties,
+			childIds: deps.childIds,
 			random: deps.random,
 			breakers: deps.modelBreakers,
 			llm: deps.llm,
@@ -2487,6 +2535,105 @@ function buildCollaborationTools(deps) {
 }
 
 //#endregion
+//#region src/collaboration/child-id.ts
+/** 协作命名空间（与 RecordStore/RoleStore 一致）。 */
+const NAMESPACE = "collaboration";
+/** 序号文件名（collaboration/child-id-seq.json）。 */
+const SEQ_FILE = "child-id-seq.json";
+function isEnoent(error) {
+	return typeof error === "object" && error !== null && error.code === "ENOENT";
+}
+/** 只留小写字母与数字，其余折成连字符；首尾连字符去掉。 */
+function slug(value, max) {
+	return value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, max);
+}
+/** 任务段：任务 ID 的前 8 位小写字母数字（任务 ID 是 UUID，足够区分）。 */
+function taskSegment(taskId) {
+	const s = slug(taskId, 8);
+	return s === "" ? "task" : s;
+}
+/**
+* 角色段：可读片段 + 角色名哈希前 6 位。哈希是必须的——不同角色名会折成同一个片段
+* （「Codex 代码审查员」「Codex 实施工程师」都折成 codex），而序号是按角色名各算各的，
+* 不加哈希两个角色会拿到同一个 ID。
+*/
+function roleSegment(roleName) {
+	const s = slug(roleName, 24);
+	const hash = createHash("sha256").update(roleName).digest("hex").slice(0, 6);
+	return `${s === "" ? "role" : s}-${hash}`;
+}
+function isCount(value) {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+/** 读序号文件：不存在＝空表；存在但读不懂＝抛错（不猜、不覆盖）。 */
+async function readSeq(path) {
+	let text;
+	try {
+		text = await readFile(path, "utf8");
+	} catch (error) {
+		if (isEnoent(error)) return /* @__PURE__ */ new Map();
+		throw error;
+	}
+	let raw;
+	try {
+		raw = JSON.parse(text);
+	} catch {
+		throw new Error(`子会话序号文件不是合法 JSON：${path}`);
+	}
+	const tasks = raw?.tasks;
+	if (typeof raw !== "object" || raw === null || typeof tasks !== "object" || tasks === null || Array.isArray(tasks)) throw new Error(`子会话序号文件形状不对：${path}`);
+	const table = /* @__PURE__ */ new Map();
+	for (const [taskId, roles] of Object.entries(tasks)) {
+		if (typeof roles !== "object" || roles === null || Array.isArray(roles)) throw new Error(`子会话序号文件形状不对：${path}`);
+		const byRole = /* @__PURE__ */ new Map();
+		for (const [roleName, count] of Object.entries(roles)) {
+			if (!isCount(count)) throw new Error(`子会话序号文件形状不对：${path}`);
+			byRole.set(roleName, count);
+		}
+		table.set(taskId, byRole);
+	}
+	return table;
+}
+/** 写序号文件：临时文件 + rename 原子替换（半截文件不算数）。 */
+async function writeSeq(path, table) {
+	await mkdir(join(path, ".."), { recursive: true });
+	const tmp = `${path}.tmp-${process.pid}`;
+	const tasks = {};
+	for (const [taskId, byRole] of table) tasks[taskId] = Object.fromEntries(byRole);
+	try {
+		await writeFile(tmp, `${JSON.stringify({
+			version: 1,
+			tasks
+		}, null, 2)}\n`, "utf8");
+		await rename(tmp, path);
+	} catch (error) {
+		try {
+			await rm(tmp, { force: true });
+		} catch {}
+		throw error;
+	}
+}
+/** 创建发号器（按 dataDir 落盘）。 */
+function createChildIdReserver(deps) {
+	const path = join(deps.dataDir, NAMESPACE, SEQ_FILE);
+	let tail = Promise.resolve();
+	return { reserve({ taskId, roleName }) {
+		const next = tail.then(async () => {
+			if (taskId.trim() === "" || roleName.trim() === "") throw new Error("预分配子会话 ID 需要 taskId 与角色名");
+			const table = await readSeq(path);
+			const byRole = table.get(taskId) ?? /* @__PURE__ */ new Map();
+			const seq = (byRole.get(roleName) ?? 0) + 1;
+			byRole.set(roleName, seq);
+			table.set(taskId, byRole);
+			await writeSeq(path, table);
+			return `t${taskSegment(taskId)}-${roleSegment(roleName)}-${seq}`;
+		});
+		tail = next.catch(() => void 0);
+		return next;
+	} };
+}
+
+//#endregion
 //#region src/tools.ts
 /** 本入口的插件名（诊断显示用；装载行的 name 是带子路径说明符）。 */
 const name = "router-tools";
@@ -2511,6 +2658,7 @@ function apply(ctx) {
 		},
 		childModelRuns: ctx.routerCollaboration.childModelRuns,
 		roleDuties: ctx.routerCollaboration.roleDuties,
+		childIds: typeof ctx.routerCollaboration.dataDir === "string" && ctx.routerCollaboration.dataDir !== "" ? createChildIdReserver({ dataDir: ctx.routerCollaboration.dataDir }) : void 0,
 		modelBreakers: ctx.routerCollaboration.modelBreakers,
 		llm: ctx.routerCollaboration.getLlm,
 		modelCatalog: ctx.routerCollaboration.modelCatalog,

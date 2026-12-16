@@ -11,6 +11,7 @@
 import Schema from '@deepseek-ai/schemastery'
 
 import { buildCollaborationTools, type ToolDefinition } from './collaboration/tools.ts'
+import { createChildIdReserver } from './collaboration/child-id.ts'
 import type { ChildModelRun } from './collaboration/model-switch.ts'
 import type { BreakerTable } from './collaboration/circuit-breaker.ts'
 import type { ModelCatalogLookup } from './collaboration/reasoning-effort.ts'
@@ -45,6 +46,8 @@ interface ToolsContext {
     modelBreakers?: BreakerTable
     /** 角色职责服务（共享单实例）：派发后预热缓存与落盘会话绑定。 */
     roleDuties?: Parameters<typeof buildCollaborationTools>[0]['roleDuties']
+    /** 插件数据根（共享）：按它建子会话 ID 发号器；读不到就不预分配。 */
+    dataDir?: string
     /**
      * 宿主模型目录（可选）：派发时判定候选是否支持中等推理强度。
      * 取用器形式——调用时取值，llm 晚注入也能取到；缺席/读不到就不传强度。
@@ -74,6 +77,10 @@ export function apply(ctx: ToolsContext): () => void {
         },
     childModelRuns: ctx.routerCollaboration.childModelRuns,
     roleDuties: ctx.routerCollaboration.roleDuties,
+    // 子会话 ID 预分配：绑定与职责赶在启动前落定（序号落盘，只增不复用）。
+    childIds: typeof ctx.routerCollaboration.dataDir === 'string' && ctx.routerCollaboration.dataDir !== ''
+      ? createChildIdReserver({ dataDir: ctx.routerCollaboration.dataDir })
+      : undefined,
     modelBreakers: ctx.routerCollaboration.modelBreakers,
     llm: ctx.routerCollaboration.getLlm,
     modelCatalog: ctx.routerCollaboration.modelCatalog,
