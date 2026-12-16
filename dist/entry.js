@@ -2542,10 +2542,12 @@ const routerPrompt = [
 	"并在派发说明里写清上一次为什么没做成，别用同一档反复重试。反过来不要为了省钱把复杂任务压到低档，",
 	"也不要对一句话就能干的活直接上高档。",
 	"",
-	"## 显式指定模型（provider + model）",
+	"## 显式指定模型（provider + model / models 列表）",
 	"",
-	"需要指定具体模型时，同时传 provider（宿主模型目录里的提供方 id）和 model（该提供方下的模型 id）：",
-	"- 校验宿主模型目录可路由后，指定模型作为派发首项；失败后回退链去重续接按 level 选出的候选；",
+	"需要指定具体模型时，同时传 provider（宿主模型目录里的提供方 id）和 model（该提供方下的模型 id），",
+	"或用 models 传一组 {provider, model} 对象（与 provider/model 互斥）：",
+	"- 单个模型：校验宿主模型目录可路由后，指定模型作为派发首项；失败后回退链去重续接按 level 选出的候选；",
+	"- 模型列表（models）：至少 1 项、无上限；列表内按配置权重选首项、其余按同一顺序作为回退链，失败只在列表内回退，不从全局按 level 选；",
 	"- 取值来自宿主模型目录（与模型设置/能力级别面板一致）；不确定就不要传，按 level 自动选；",
 	"- 只在 spawn 模式生效；continue 模式不接受（追加要求不能改模型）。",
 	"",
@@ -4616,7 +4618,7 @@ function createProviderConcurrencyStore(dataDir) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/constants.js
+//#region ../../../dsh-model-quota/lib/constants.js
 /**
 * 额度快照契约的常量。
 *
@@ -4648,7 +4650,7 @@ const DEFAULT_QUOTA_REFRESH_MS = 5 * 6e4;
 const QUOTA_SLUG_PATTERN = /^[a-z0-9-]{1,40}$/;
 
 //#endregion
-//#region ../dsh-model-quota/lib/paths.js
+//#region ../../../dsh-model-quota/lib/paths.js
 /** 判断 slug 是否合法（文件名白名单，防路径穿越）。 */
 function isValidQuotaSlug(slug) {
 	return typeof slug === "string" && QUOTA_SLUG_PATTERN.test(slug);
@@ -4669,7 +4671,7 @@ function quotaDirectory(options = {}) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/scrub.js
+//#region ../../../dsh-model-quota/lib/scrub.js
 /**
 * 脱敏工具：契约不允许出现绝对路径。
 *
@@ -4724,7 +4726,7 @@ function describeError(error) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/normalize.js
+//#region ../../../dsh-model-quota/lib/normalize.js
 const STATES = new Set(QUOTA_STATES);
 const WINDOW_KINDS = new Set(QUOTA_WINDOW_KINDS);
 /** stateDetail 的长度上限（契约要求 ≤200 字符）。 */
@@ -4881,7 +4883,7 @@ function normalizeSnapshot(raw) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/read.js
+//#region ../../../dsh-model-quota/lib/read.js
 /**
 * 读 `model-quota/` 目录下全部 `*.json` 快照。
 *
