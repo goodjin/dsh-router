@@ -63,8 +63,18 @@ interface ToolsContext {
   subagents?: Parameters<typeof buildCollaborationTools>[0]['subagents']
 }
 
+/** dataDir 缺失的告警只出一次（进程内）：配置级问题用启动级告警，不在每次派发时刷屏。 */
+let warnedMissingDataDir = false
+
 /** 注册八条协作工具；返回联合注销器交给宿主 effect 生命周期。disposal 干净。 */
 export function apply(ctx: ToolsContext): () => void {
+  const dataDir = ctx.routerCollaboration.dataDir
+  if (typeof dataDir !== 'string' || dataDir === '') {
+    if (!warnedMissingDataDir) {
+      warnedMissingDataDir = true
+      console.warn('[dsh-router] collaboration dataDir 未配置：子会话 ID 不预分配，职责绑定退回「启动后绑定」时序（子会话首轮不保证拿到职责段）。')
+    }
+  }
   const definitions = buildCollaborationTools({
     records: ctx.routerCollaboration.records,
     roles: ctx.routerCollaboration.roles,
@@ -78,8 +88,8 @@ export function apply(ctx: ToolsContext): () => void {
     childModelRuns: ctx.routerCollaboration.childModelRuns,
     roleDuties: ctx.routerCollaboration.roleDuties,
     // 子会话 ID 预分配：绑定与职责赶在启动前落定（序号落盘，只增不复用）。
-    childIds: typeof ctx.routerCollaboration.dataDir === 'string' && ctx.routerCollaboration.dataDir !== ''
-      ? createChildIdReserver({ dataDir: ctx.routerCollaboration.dataDir })
+    childIds: typeof dataDir === 'string' && dataDir !== ''
+      ? createChildIdReserver({ dataDir })
       : undefined,
     modelBreakers: ctx.routerCollaboration.modelBreakers,
     llm: ctx.routerCollaboration.getLlm,

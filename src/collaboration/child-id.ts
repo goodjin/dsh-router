@@ -6,17 +6,22 @@
  * startActivation 接受顶层 `childId`（0.2.2-rc.1 起，采纳为子会话 ID；更早的宿主忽略它），
  * 所以这里按「任务 × 角色」发号：
  *
- *   t<任务短码>-<角色段>-<序号>    例：t600b3687-role-3f9a1c-1
+ *   t<完整任务 ID>-<角色段>-<序号>-<发号器标记>
+ *   例：t600b3687-6fb9-4d94-b474-05402ee454d0-role-3f9a1c-1-9f2c41ab
  *
  * 序号各算各的，**只增不复用**：号在返回前就写盘，派发失败、撤销、重试都不回退（重试换新号），
- * 所以一个号只对应一次派发尝试。同一 dataDir 只由一个宿主进程使用，进程内用一条 promise 链
- * 串行化，保证并发派发不拿到同一个号。
+ * 所以一个号只对应一次派发尝试。进程内用一条 promise 链串行化，保证并发派发不拿到同一个号。
+ *
+ * **同一 dataDir 可能同时被多个宿主进程使用**（桌面版与命令行默认都落在 ~/.dsh/router）：
+ * 序号文件各自读改写、互相覆盖，序号本身跨进程不可靠。所以 ID 末尾带发号器实例级的随机标记
+ * （跨进程不可能撞号），进程内另记一份高水位（文件被别的进程或旧备份覆盖、被删，同一进程也不
+ * 重发旧号）。跨进程只保证 ID 不撞；序号文件只保证单进程内只增不复用。
  *
  * 序号文件读不出来（不是合法 JSON / 形状不对 / 读盘失败）时抛错：派发侧据此退回「启动后再
  * 绑定」的旧时序并告警，绝不在不知道上一个号的情况下从头发号（那会与宿主里已有的会话撞号）。
  */
 
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
@@ -40,9 +45,12 @@ function slug(value: string, max: number): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, max)
 }
 
-/** 任务段：任务 ID 的前 8 位小写字母数字（任务 ID 是 UUID，足够区分）。 */
+/**
+ * 任务段：**完整**任务 ID（UUID 原样；其余字符折成连字符）。只取前 8 位会让前 8 位相同的
+ * 两个任务撞号（序号是按任务各算各的），所以整段都放进来。
+ */
 function taskSegment(taskId: string): string {
-  const s = slug(taskId, 8)
+  const s = slug(taskId, taskId.length)
   return s === '' ? 'task' : s
 }
 
@@ -98,7 +106,9 @@ async function readSeq(path: string): Promise<Map<string, Map<string, number>>> 
 /** 写序号文件：临时文件 + rename 原子替换（半截文件不算数）。 */
 async function writeSeq(path: string, table: Map<string, Map<string, number>>): Promise<void> {
   await mkdir(join(path, '..'), { recursive: true })
-  const tmp = `${path}.tmp-${process.pid}`
+  // 临时文件名每次都不同：同一 dataDir 上的并发写者（别的进程、同进程里的另一个发号器）各写各的，
+  // 不会互相把对方的临时文件 rename 走。
+  const tmp = `${path}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
   const tasks: Record<string, Record<string, number>> = {}
   for (const [taskId, byRole] of table) tasks[taskId] = Object.fromEntries(byRole)
   try {
@@ -117,6 +127,10 @@ async function writeSeq(path: string, table: Map<string, Map<string, number>>): 
 /** 创建发号器（按 dataDir 落盘）。 */
 export function createChildIdReserver(deps: { dataDir: string }): ChildIdReserver {
   const path = join(deps.dataDir, NAMESPACE, SEQ_FILE)
+  /** 发号器实例的随机标记（每次装配各有一个）：同一 dataDir 被多个进程或多个实例共用时靠它保证 ID 不撞。 */
+  const processTag = randomBytes(4).toString('hex')
+  /** 进程内高水位（任务 × 角色）：文件被别的进程/旧备份覆盖或被删时，同一进程也不重发旧号。 */
+  const issued = new Map<string, Map<string, number>>()
   // 串行链：后一次等前一次落定（成功失败都继续发号——已写盘的号不回退）。
   let tail: Promise<unknown> = Promise.resolve()
   return {
@@ -125,11 +139,14 @@ export function createChildIdReserver(deps: { dataDir: string }): ChildIdReserve
         if (taskId.trim() === '' || roleName.trim() === '') throw new Error('预分配子会话 ID 需要 taskId 与角色名')
         const table = await readSeq(path)
         const byRole = table.get(taskId) ?? new Map<string, number>()
-        const seq = (byRole.get(roleName) ?? 0) + 1
+        const high = issued.get(taskId) ?? new Map<string, number>()
+        const seq = Math.max(byRole.get(roleName) ?? 0, high.get(roleName) ?? 0) + 1
         byRole.set(roleName, seq)
         table.set(taskId, byRole)
         await writeSeq(path, table)
-        return `t${taskSegment(taskId)}-${roleSegment(roleName)}-${seq}`
+        high.set(roleName, seq)
+        issued.set(taskId, high)
+        return `t${taskSegment(taskId)}-${roleSegment(roleName)}-${seq}-${processTag}`
       })
       tail = next.catch(() => undefined)
       return next

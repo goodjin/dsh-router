@@ -90,6 +90,11 @@ export interface RecordStore {
   read(rootSessionId: string, taskId: string, recordId: string): Promise<SavedRecord>
   list(rootSessionId: string, query?: RecordQuery): Promise<WorkRecord[]>
   update(rootSessionId: string, taskId: string, recordId: string, patch: RecordPatch): Promise<SavedRecord>
+  /**
+   * 清理一个还没有任何子记录的任务记录（派发在启动前被拒绝时，删掉本次自动新建的任务）。
+   * 任务不存在 → false；任务下已有别的记录 → 拒绝（INVALID_INPUT），绝不连带删除。
+   */
+  removeTask?(rootSessionId: string, taskId: string): Promise<boolean>
 }
 
 /** 角色模板存储：用户与模型通过同一保存能力创建/修改（带 ID 按 ID 更新、不带 ID 新建；名称唯一）。 */

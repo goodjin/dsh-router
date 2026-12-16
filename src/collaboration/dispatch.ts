@@ -717,11 +717,13 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         } catch (error) {
           // 绑定没落盘就不启动：启动了子会话也认不出自己是子会话（会被当成根会话）。
           // 撤销本次预留后拒绝派发——预分配带来的有意行为变化（未创建子会话、不落记录）。
+          // 本次自动新建的任务记录也一并清理：派发被拒绝就什么都不留（不留下没人做的任务）。
           release?.()
           await revokeReservedChild(deps, reservedChildId)
+          const cleanup = createdTask ? await discardCreatedTask(deps, rootSessionId, taskId) : ''
           throw new CollaborationError(
             'IO_ERROR',
-            `会话绑定写入失败，已拒绝派发（未创建子会话）：${error instanceof Error ? error.message : String(error)}`,
+            `会话绑定写入失败，已拒绝派发（未创建子会话${cleanup}）：${error instanceof Error ? error.message : String(error)}`,
             { cause: error },
           )
         }
@@ -1339,6 +1341,25 @@ async function bindRoleDuty(deps: DispatchDeps, childId: string, rootSessionId: 
     await deps.roleDuties.bind({ sessionId: childId, rootSessionId, taskId })
   } catch (error) {
     console.warn('[dsh-router] role duty binding failed:', error instanceof Error ? error.message : String(error))
+  }
+}
+
+/**
+ * 派发在启动前被拒绝时，清理本次自动新建的任务记录（调用方传进来的任务不动）。
+ * 清理失败只告警、不掩盖原始错误；返回拼进拒绝原因的短语，让模型知道任务记录留没留。
+ */
+async function discardCreatedTask(deps: DispatchDeps, rootSessionId: string, taskId: string): Promise<string> {
+  const removeTask = deps.records.removeTask
+  if (removeTask === undefined) {
+    console.warn('[dsh-router] record store cannot discard the task created by a refused dispatch:', taskId)
+    return '；本次自动新建的任务记录未清理'
+  }
+  try {
+    await removeTask.call(deps.records, rootSessionId, taskId)
+    return '；本次自动新建的任务记录已清理'
+  } catch (error) {
+    console.warn('[dsh-router] discarding the task created by a refused dispatch failed:', error instanceof Error ? error.message : String(error))
+    return '；本次自动新建的任务记录未清理'
   }
 }
 

@@ -474,3 +474,31 @@ describe('parentRecordId 的语义按种类分（两级模型 2026-11-24）', ()
       .rejects.toMatchObject({ code: 'NOT_FOUND' })
   })
 })
+
+describe('removeTask：只清理还没有子记录的任务', () => {
+  it('清理后任务不再列出；再清一次返回 false', async () => {
+    const { store } = await makeStore()
+    const remove = store.removeTask!
+    const task = await store.create('root-1', { kind: 'task', title: '任务', body: '' })
+    expect(await remove('root-1', task.record.taskId)).toBe(true)
+    expect(await store.list('root-1')).toEqual([])
+    expect(await remove('root-1', task.record.taskId)).toBe(false)
+  })
+
+  it('任务下已有子记录 → 拒绝，一条都不删', async () => {
+    const { store } = await makeStore()
+    const remove = store.removeTask!
+    const task = await store.create('root-1', { kind: 'task', title: '任务', body: '' })
+    const asg = await store.create('root-1', { kind: 'assignment', taskId: task.record.taskId, title: '分工', body: '' })
+    await expect(remove('root-1', task.record.taskId)).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    expect((await store.list('root-1')).map((r) => r.id).sort()).toEqual([task.record.id, asg.record.id].sort())
+  })
+
+  it('taskId 不是 UUID → INVALID_INPUT，不动任何文件', async () => {
+    const { store } = await makeStore()
+    const remove = store.removeTask!
+    await store.create('root-1', { kind: 'task', title: '任务', body: '' })
+    await expect(remove('root-1', 'not-a-uuid')).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    expect(await store.list('root-1')).toHaveLength(1)
+  })
+})

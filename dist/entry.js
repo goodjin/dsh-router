@@ -419,6 +419,31 @@ function createRecordStore(dataDir, deps = {}) {
 					path
 				};
 			});
+		},
+		async removeTask(rootSessionId, taskId) {
+			requireNonEmptyString(rootSessionId, "rootSessionId");
+			requireUuid(taskId, "taskId");
+			const dir = join(tasksDir(rootSessionId), taskId);
+			const path = recordPath(rootSessionId, taskId, taskId);
+			return enqueue(async () => {
+				let record;
+				try {
+					record = await readRecordFile(path);
+				} catch (error) {
+					if (error instanceof CollaborationError && error.code === "NOT_FOUND") return false;
+					throw error;
+				}
+				assertRecordIdentity(record, rootSessionId, taskId, taskId, path);
+				if (record.kind !== "task") throw new CollaborationError("CORRUPT_RECORD", `任务记录种类不符: ${path}`);
+				await guard.assertDirectory(dir);
+				if ((await fs.readdir(dir)).filter((name$1) => name$1 !== `${taskId}${RECORD_EXT}`).length > 0) throw new CollaborationError("INVALID_INPUT", `任务下已有记录，不能清理: ${path}`);
+				try {
+					await fs.remove(path);
+				} catch (error) {
+					throw new CollaborationError("IO_ERROR", `删除失败: ${path}`, { cause: error });
+				}
+				return true;
+			});
 		}
 	};
 }
@@ -4591,7 +4616,7 @@ function createProviderConcurrencyStore(dataDir) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/constants.js
+//#region ../../../dsh-model-quota/lib/constants.js
 /**
 * 额度快照契约的常量。
 *
@@ -4623,7 +4648,7 @@ const DEFAULT_QUOTA_REFRESH_MS = 5 * 6e4;
 const QUOTA_SLUG_PATTERN = /^[a-z0-9-]{1,40}$/;
 
 //#endregion
-//#region ../dsh-model-quota/lib/paths.js
+//#region ../../../dsh-model-quota/lib/paths.js
 /** 判断 slug 是否合法（文件名白名单，防路径穿越）。 */
 function isValidQuotaSlug(slug) {
 	return typeof slug === "string" && QUOTA_SLUG_PATTERN.test(slug);
@@ -4644,7 +4669,7 @@ function quotaDirectory(options = {}) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/scrub.js
+//#region ../../../dsh-model-quota/lib/scrub.js
 /**
 * 脱敏工具：契约不允许出现绝对路径。
 *
@@ -4699,7 +4724,7 @@ function describeError(error) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/normalize.js
+//#region ../../../dsh-model-quota/lib/normalize.js
 const STATES = new Set(QUOTA_STATES);
 const WINDOW_KINDS = new Set(QUOTA_WINDOW_KINDS);
 /** stateDetail 的长度上限（契约要求 ≤200 字符）。 */
@@ -4856,7 +4881,7 @@ function normalizeSnapshot(raw) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/read.js
+//#region ../../../dsh-model-quota/lib/read.js
 /**
 * 读 `model-quota/` 目录下全部 `*.json` 快照。
 *

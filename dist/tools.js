@@ -3,7 +3,7 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { CompactionId, toolPairingBalancedBefore } from "@deepseek-ai/dsh-compaction";
 import { compactCheckpointSource, isCompactCheckpointSource } from "@deepseek-ai/dsh-compaction/checkpoint";
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
@@ -1146,7 +1146,7 @@ function buildDispatchTool(deps) {
 				} catch (error) {
 					release?.();
 					await revokeReservedChild(deps, reservedChildId);
-					throw new CollaborationError("IO_ERROR", `会话绑定写入失败，已拒绝派发（未创建子会话）：${error instanceof Error ? error.message : String(error)}`, { cause: error });
+					throw new CollaborationError("IO_ERROR", `会话绑定写入失败，已拒绝派发（未创建子会话${createdTask ? await discardCreatedTask(deps, rootSessionId, taskId) : ""}）：${error instanceof Error ? error.message : String(error)}`, { cause: error });
 				}
 			}
 			let startedActivation;
@@ -1650,6 +1650,24 @@ async function bindRoleDuty(deps, childId, rootSessionId, taskId) {
 		});
 	} catch (error) {
 		console.warn("[dsh-router] role duty binding failed:", error instanceof Error ? error.message : String(error));
+	}
+}
+/**
+* 派发在启动前被拒绝时，清理本次自动新建的任务记录（调用方传进来的任务不动）。
+* 清理失败只告警、不掩盖原始错误；返回拼进拒绝原因的短语，让模型知道任务记录留没留。
+*/
+async function discardCreatedTask(deps, rootSessionId, taskId) {
+	const removeTask = deps.records.removeTask;
+	if (removeTask === void 0) {
+		console.warn("[dsh-router] record store cannot discard the task created by a refused dispatch:", taskId);
+		return "；本次自动新建的任务记录未清理";
+	}
+	try {
+		await removeTask.call(deps.records, rootSessionId, taskId);
+		return "；本次自动新建的任务记录已清理";
+	} catch (error) {
+		console.warn("[dsh-router] discarding the task created by a refused dispatch failed:", error instanceof Error ? error.message : String(error));
+		return "；本次自动新建的任务记录未清理";
 	}
 }
 /**
@@ -2561,9 +2579,12 @@ function isEnoent(error) {
 function slug(value, max) {
 	return value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, max);
 }
-/** 任务段：任务 ID 的前 8 位小写字母数字（任务 ID 是 UUID，足够区分）。 */
+/**
+* 任务段：**完整**任务 ID（UUID 原样；其余字符折成连字符）。只取前 8 位会让前 8 位相同的
+* 两个任务撞号（序号是按任务各算各的），所以整段都放进来。
+*/
 function taskSegment(taskId) {
-	const s = slug(taskId, 8);
+	const s = slug(taskId, taskId.length);
 	return s === "" ? "task" : s;
 }
 /**
@@ -2611,7 +2632,7 @@ async function readSeq(path) {
 /** 写序号文件：临时文件 + rename 原子替换（半截文件不算数）。 */
 async function writeSeq(path, table) {
 	await mkdir(join(path, ".."), { recursive: true });
-	const tmp = `${path}.tmp-${process.pid}`;
+	const tmp = `${path}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
 	const tasks = {};
 	for (const [taskId, byRole] of table) tasks[taskId] = Object.fromEntries(byRole);
 	try {
@@ -2630,17 +2651,24 @@ async function writeSeq(path, table) {
 /** 创建发号器（按 dataDir 落盘）。 */
 function createChildIdReserver(deps) {
 	const path = join(deps.dataDir, NAMESPACE, SEQ_FILE);
+	/** 发号器实例的随机标记（每次装配各有一个）：同一 dataDir 被多个进程或多个实例共用时靠它保证 ID 不撞。 */
+	const processTag = randomBytes(4).toString("hex");
+	/** 进程内高水位（任务 × 角色）：文件被别的进程/旧备份覆盖或被删时，同一进程也不重发旧号。 */
+	const issued = /* @__PURE__ */ new Map();
 	let tail = Promise.resolve();
 	return { reserve({ taskId, roleName }) {
 		const next = tail.then(async () => {
 			if (taskId.trim() === "" || roleName.trim() === "") throw new Error("预分配子会话 ID 需要 taskId 与角色名");
 			const table = await readSeq(path);
 			const byRole = table.get(taskId) ?? /* @__PURE__ */ new Map();
-			const seq = (byRole.get(roleName) ?? 0) + 1;
+			const high = issued.get(taskId) ?? /* @__PURE__ */ new Map();
+			const seq = Math.max(byRole.get(roleName) ?? 0, high.get(roleName) ?? 0) + 1;
 			byRole.set(roleName, seq);
 			table.set(taskId, byRole);
 			await writeSeq(path, table);
-			return `t${taskSegment(taskId)}-${roleSegment(roleName)}-${seq}`;
+			high.set(roleName, seq);
+			issued.set(taskId, high);
+			return `t${taskSegment(taskId)}-${roleSegment(roleName)}-${seq}-${processTag}`;
 		});
 		tail = next.catch(() => void 0);
 		return next;
@@ -2661,8 +2689,17 @@ const inject = [
 * 按「跳过校验」处理，但导出 Config 让形状显式、可测）。
 */
 const Config = Schema.object({});
+/** dataDir 缺失的告警只出一次（进程内）：配置级问题用启动级告警，不在每次派发时刷屏。 */
+let warnedMissingDataDir = false;
 /** 注册八条协作工具；返回联合注销器交给宿主 effect 生命周期。disposal 干净。 */
 function apply(ctx) {
+	const dataDir = ctx.routerCollaboration.dataDir;
+	if (typeof dataDir !== "string" || dataDir === "") {
+		if (!warnedMissingDataDir) {
+			warnedMissingDataDir = true;
+			console.warn("[dsh-router] collaboration dataDir 未配置：子会话 ID 不预分配，职责绑定退回「启动后绑定」时序（子会话首轮不保证拿到职责段）。");
+		}
+	}
 	const disposers = buildCollaborationTools({
 		records: ctx.routerCollaboration.records,
 		roles: ctx.routerCollaboration.roles,
@@ -2672,7 +2709,7 @@ function apply(ctx) {
 		},
 		childModelRuns: ctx.routerCollaboration.childModelRuns,
 		roleDuties: ctx.routerCollaboration.roleDuties,
-		childIds: typeof ctx.routerCollaboration.dataDir === "string" && ctx.routerCollaboration.dataDir !== "" ? createChildIdReserver({ dataDir: ctx.routerCollaboration.dataDir }) : void 0,
+		childIds: typeof dataDir === "string" && dataDir !== "" ? createChildIdReserver({ dataDir }) : void 0,
 		modelBreakers: ctx.routerCollaboration.modelBreakers,
 		llm: ctx.routerCollaboration.getLlm,
 		modelCatalog: ctx.routerCollaboration.modelCatalog,

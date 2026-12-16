@@ -433,5 +433,37 @@ export function createRecordStore(dataDir: string, deps: RecordStoreDeps = {}): 
         return { record, path }
       })
     },
+
+    async removeTask(rootSessionId: string, taskId: string): Promise<boolean> {
+      requireNonEmptyString(rootSessionId, 'rootSessionId')
+      requireUuid(taskId, 'taskId')
+      const dir = join(tasksDir(rootSessionId), taskId)
+      const path = recordPath(rootSessionId, taskId, taskId)
+      return enqueue(async () => {
+        let record: WorkRecord
+        try {
+          record = await readRecordFile(path)
+        } catch (error) {
+          if (error instanceof CollaborationError && error.code === 'NOT_FOUND') return false
+          throw error
+        }
+        assertRecordIdentity(record, rootSessionId, taskId, taskId, path)
+        if (record.kind !== 'task') {
+          throw new CollaborationError('CORRUPT_RECORD', `任务记录种类不符: ${path}`)
+        }
+        // 任务下已有别的记录就不清理：只删「刚自动新建、还没有任何子记录」的任务，绝不连带删除。
+        await guard.assertDirectory(dir)
+        const others = (await fs.readdir(dir)).filter((name) => name !== `${taskId}${RECORD_EXT}`)
+        if (others.length > 0) {
+          throw new CollaborationError('INVALID_INPUT', `任务下已有记录，不能清理: ${path}`)
+        }
+        try {
+          await fs.remove(path)
+        } catch (error) {
+          throw new CollaborationError('IO_ERROR', `删除失败: ${path}`, { cause: error })
+        }
+        return true
+      })
+    },
   }
 }

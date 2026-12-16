@@ -13,7 +13,7 @@
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it, vi } from 'vitest'
 
 import { apply as entryApply, name as entryName, inject as entryInject, QUOTA_REFRESH_EFFECT_LABEL } from '../../src/entry.ts'
 import { apply as toolsApply, name as toolsName, inject as toolsInject, Config as toolsConfig } from '../../src/tools.ts'
@@ -71,6 +71,23 @@ describe('eight_tool_registration — tools row registers exactly the eight Laye
     expect(registered.map((r) => r.name)).toEqual([...COLLABORATION_TOOL_NAMES])
     expect(registered).toHaveLength(9)
     expect(typeof dispose).toBe('function')
+  })
+
+  it('dataDir 缺失：宿主日志告警一次（进程内只出一次）；配置正常时不告警', () => {
+    const runtime = createCollaborationRuntime({ dataDir: '/tmp/router-tools-test' })
+    const withoutDataDir = { ...runtime, dataDir: undefined } as unknown as typeof runtime
+    const { tools } = recordingTools()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      toolsApply({ tools, routerCollaboration: withoutDataDir })
+      toolsApply({ tools, routerCollaboration: withoutDataDir })
+      expect(warn.mock.calls.filter(([message]) => String(message).includes('dataDir'))).toHaveLength(1)
+      warn.mockClear()
+      toolsApply({ tools, routerCollaboration: runtime })
+      expect(warn).not.toHaveBeenCalled()
+    } finally {
+      warn.mockRestore()
+    }
   })
 
   it('clean disposal: disposer is a function; calling it does not throw', () => {

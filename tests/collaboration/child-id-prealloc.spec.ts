@@ -4,13 +4,18 @@
  * 断言：
  *  - 发号器：序号按（任务 × 角色）各自只增、跨实例持久、并发不重号；不同角色名不会拿到同一个 ID；
  *    序号文件读不懂时拒绝发号且不覆盖原文件。
+ *  - 发号器（加固）：任务段是完整任务 ID（前 8 位相同的两个任务不撞号）；两个宿主进程共用同一
+ *    dataDir 时 ID 互不相同；序号文件被删或被旧备份覆盖时发号不中断、同一进程不重发旧号。
  *  - 派发（预分配命中）：startActivation 被调用时，预分配 ID 的绑定文件已在盘上、职责已预热、
  *    种类已是 child，而分工记录还没写（记录要等启动成功）。
  *  - 派发失败（宿主 DUPLICATE_CHILD）：错误原样上抛；只撤销本次预留的那一个 ID；别人的绑定不动；
  *    序号不回退（重试换新号）。
- *  - 启动前绑定失败：拒绝派发（不启动、不落记录），预热撤销。
+ *  - 启动前绑定失败：拒绝派发（不启动、不落记录），预热撤销；本次自动新建的任务记录一并清理，
+ *    调用方给的任务不动；清理失败只告警、不掩盖原始错误。
  *  - 旧宿主忽略预分配 ID：撤销预留 ID 的绑定，对宿主实际 ID 补做预热与绑定。
  *  - 职责服务：空的后台解析结果不覆盖仍在有效期内的预热值；过了有效期照常覆盖；非空结果照常覆盖。
+ *  - 职责服务（慢启动）：首轮迟到但仍在有效期内，预热值不被「记录未落定」的空结果冲掉；首轮迟到
+ *    超过有效期时，后台解析从分工记录补回职责。
  *  - unbind：还原写入前的绑定 / 删掉本进程新建的绑定；不是本进程写的、或之后被别人改过的一律不动。
  */
 
@@ -44,7 +49,8 @@ function bindingFile(dir: string, sessionId: string): string {
   return join(dir, 'collaboration', 'sessions', `${createHash('sha256').update(sessionId).digest('hex')}.json`)
 }
 
-const seqOf = (id: string): number => Number(id.slice(id.lastIndexOf('-') + 1))
+/** 取 ID 里的序号：ID 形如 t<任务>-<角色>-<序号>-<发号器标记>，序号在倒数第二段。 */
+const seqOf = (id: string): number => Number(id.split('-').at(-2))
 
 describe('子会话 ID 发号器', () => {
   it('序号按（任务 × 角色）各自只增；换实例（模拟重启）接着数', async () => {
@@ -54,12 +60,12 @@ describe('子会话 ID 发号器', () => {
     const a2 = await reserver.reserve({ taskId: '600b3687-6fb9-4d94-b474-05402ee454d0', roleName: '执行者' })
     const b1 = await reserver.reserve({ taskId: '600b3687-6fb9-4d94-b474-05402ee454d0', roleName: '测试工程师' })
     const c1 = await reserver.reserve({ taskId: 'aaaaaaaa-0000-0000-0000-000000000000', roleName: '执行者' })
-    expect(a1).toMatch(/^t600b3687-role-[0-9a-f]{6}-1$/)
+    expect(a1).toMatch(/^t600b3687-6fb9-4d94-b474-05402ee454d0-role-[0-9a-f]{6}-1-[0-9a-f]{8}$/)
     expect(seqOf(a1)).toBe(1)
     expect(seqOf(a2)).toBe(2)
     expect(seqOf(b1)).toBe(1)
     expect(seqOf(c1)).toBe(1)
-    expect(c1.startsWith('taaaaaaaa-')).toBe(true)
+    expect(c1.startsWith('taaaaaaaa-0000-0000-0000-000000000000-')).toBe(true)
 
     const restarted = createChildIdReserver({ dataDir: dir })
     const a3 = await restarted.reserve({ taskId: '600b3687-6fb9-4d94-b474-05402ee454d0', roleName: '执行者' })
@@ -83,8 +89,8 @@ describe('子会话 ID 发号器', () => {
     const one = await reserver.reserve({ taskId: 'task-x', roleName: 'Codex 代码审查员' })
     const two = await reserver.reserve({ taskId: 'task-x', roleName: 'Codex 实施工程师' })
     expect(one).not.toBe(two)
-    expect(one).toMatch(/^ttask-x-codex-[0-9a-f]{6}-1$/)
-    expect(two).toMatch(/^ttask-x-codex-[0-9a-f]{6}-1$/)
+    expect(one).toMatch(/^ttask-x-codex-[0-9a-f]{6}-1-[0-9a-f]{8}$/)
+    expect(two).toMatch(/^ttask-x-codex-[0-9a-f]{6}-1-[0-9a-f]{8}$/)
     // ID 只含小写字母、数字与连字符（要当文件名用）。
     expect(one).toMatch(/^[a-z0-9-]+$/)
   })
@@ -105,6 +111,57 @@ describe('子会话 ID 发号器', () => {
     const other = createChildIdReserver({ dataDir: fresh })
     await expect(other.reserve({ taskId: ' ', roleName: '执行者' })).rejects.toThrow(/taskId/)
     await expect(other.reserve({ taskId: 'task-x', roleName: '' })).rejects.toThrow(/角色名/)
+  })
+
+  it('前 8 位相同的两个任务拿到不同 ID（任务段是完整任务 ID）', async () => {
+    const dir = await tempDir('router-seq-')
+    const reserver = createChildIdReserver({ dataDir: dir })
+    const one = await reserver.reserve({ taskId: '600b3687-1111-4d94-b474-05402ee454d0', roleName: '执行者' })
+    const two = await reserver.reserve({ taskId: '600b3687-2222-4d94-b474-05402ee454d0', roleName: '执行者' })
+    // 两个任务的序号各是 1：任务段若只取前 8 位，这两个 ID 会一模一样。
+    expect(seqOf(one)).toBe(1)
+    expect(seqOf(two)).toBe(1)
+    expect(one).not.toBe(two)
+    expect(one).toContain('600b3687-1111-4d94-b474-05402ee454d0')
+    expect(two).toContain('600b3687-2222-4d94-b474-05402ee454d0')
+  })
+
+  it('两个宿主进程共用同一 dataDir：各发各的号，ID 互不相同', async () => {
+    const dir = await tempDir('router-seq-')
+    const desktop = createChildIdReserver({ dataDir: dir })
+    const cli = createChildIdReserver({ dataDir: dir })
+    // 序号文件互相覆盖也不怕：两个实例并发发号，ID 靠发号器标记区分。
+    const ids = await Promise.all([
+      ...Array.from({ length: 4 }, () => desktop.reserve({ taskId: 'task-x', roleName: '执行者' })),
+      ...Array.from({ length: 4 }, () => cli.reserve({ taskId: 'task-x', roleName: '执行者' })),
+    ])
+    expect(new Set(ids).size).toBe(8)
+    expect(new Set(ids.map((id) => id.slice(id.lastIndexOf('-') + 1))).size).toBe(2)
+  })
+
+  it('序号文件被删或被旧备份覆盖：发号不中断，同一进程不重发旧号；重启后从文件继续、ID 仍不同', async () => {
+    const dir = await tempDir('router-seq-')
+    const path = join(dir, 'collaboration', 'child-id-seq.json')
+    const reserver = createChildIdReserver({ dataDir: dir })
+    const first = await reserver.reserve({ taskId: 'task-x', roleName: '执行者' })
+    const second = await reserver.reserve({ taskId: 'task-x', roleName: '执行者' })
+
+    // 文件被删：接着发，不抛错，号不回退。
+    await rm(path, { force: true })
+    const afterDelete = await reserver.reserve({ taskId: 'task-x', roleName: '执行者' })
+    expect(seqOf(afterDelete)).toBe(3)
+
+    // 文件被旧备份覆盖（回到只有 1 号的状态）：仍不回退。
+    await writeFile(path, JSON.stringify({ version: 1, tasks: { 'task-x': { 执行者: 1 } } }), 'utf8')
+    const afterRollback = await reserver.reserve({ taskId: 'task-x', roleName: '执行者' })
+    expect(seqOf(afterRollback)).toBe(4)
+
+    // 进程重启、文件又被删：从 1 号重新开始，但发号器标记不同，不会与还活着的旧会话撞号。
+    await rm(path, { force: true })
+    const restarted = createChildIdReserver({ dataDir: dir })
+    const fresh = await restarted.reserve({ taskId: 'task-x', roleName: '执行者' })
+    expect(seqOf(fresh)).toBe(1)
+    expect([first, second, afterDelete, afterRollback]).not.toContain(fresh)
   })
 })
 
@@ -170,7 +227,7 @@ describe('派发：绑定与职责先于启动', () => {
     expect(seen).toBeDefined()
     // 预分配命中：没有退回说明（这个字段只在退回旧时序时出现）。
     expect(result).not.toHaveProperty('dutyBinding')
-    expect(seen!.childId).toMatch(new RegExp(`^t${taskId.slice(0, 8)}-role-[0-9a-f]{6}-1$`))
+    expect(seen!.childId).toMatch(new RegExp(`^t${taskId}-role-[0-9a-f]{6}-1-[0-9a-f]{8}$`))
     expect(result.childId).toBe(seen!.childId)
     expect(JSON.parse(seen!.binding!)).toEqual({ sessionId: seen!.childId, rootSessionId: 'root-1', taskId })
     expect(seen!.duty).toEqual({ roleName: '执行者', description: '接受分工后独立完成具体工作。' })
@@ -255,7 +312,10 @@ describe('派发：绑定与职责先于启动', () => {
       subagents,
     })
 
-    await expect(failingTool.execute(ARGS(taskId), EXEC)).rejects.toThrow(/会话绑定写入失败，已拒绝派发/)
+    const failure = await failingTool.execute(ARGS(taskId), EXEC).then(() => undefined, (error: unknown) => error)
+    // 调用方给的任务不动（只清理本次自动新建的），拒绝原因里也就不提任务记录。
+    expect((failure as Error).message).toMatch(/会话绑定写入失败，已拒绝派发（未创建子会话）：EACCES/)
+    expect((await records.read('root-1', taskId, taskId)).record.title).toBe('任务')
     expect(started).toBe(0)
     expect(primed).toHaveLength(1)
     expect(duties.get(primed[0]!)).toBeUndefined()
@@ -275,6 +335,62 @@ describe('派发：绑定与职责先于启动', () => {
     expect(started).toBe(1)
     expect(result.childId).not.toBe(primed[0])
     expect(seqOf(result.childId)).toBe(2)
+  })
+
+  it('启动前绑定失败 + 自动新建的任务：任务记录一并清理；清理失败只告警、不掩盖原始错误', async () => {
+    const { dir, records, roles, duties } = await setup()
+    const failing: RoleDutyBinder = {
+      prime: (sessionId, duty) => { duties.prime(sessionId, duty) },
+      bind: async () => { throw new Error('EACCES: 写不了绑定目录') },
+      unbind: (sessionId) => duties.unbind(sessionId),
+    }
+    let started = 0
+    const subagents: SubagentsFace = {
+      async startActivation(spec) {
+        started += 1
+        return { childId: spec.childId! }
+      },
+    }
+    const autoArgs: Record<string, unknown> = {
+      rootSessionId: 'root-1',
+      role: '执行者',
+      task: '改造登录模块',
+      mode: 'spawn',
+      taskTitle: '登录改造',
+    }
+    const failingTool = buildDispatchTool({
+      records,
+      roles,
+      roleDuties: failing,
+      childIds: createChildIdReserver({ dataDir: dir }),
+      modelCatalog: catalog,
+      subagents,
+    })
+
+    await expect(failingTool.execute(autoArgs, EXEC)).rejects.toThrow(/任务记录已清理/)
+    expect(started).toBe(0)
+    // 派发被拒绝就什么都不留：既没有分工，也没有刚自动新建的任务（装配时建的那条任务不受影响）。
+    expect((await records.list('root-1')).map((r) => r.title)).toEqual(['任务'])
+
+    // 清理失败（记录存储拒绝）只告警：原始错误照常上抛，任务记录留着，拒绝原因写明没清掉。
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const stubborn = { ...records, removeTask: async () => { throw new Error('删不掉') } } as RecordStore
+    const stubbornTool = buildDispatchTool({
+      records: stubborn,
+      roles,
+      roleDuties: failing,
+      childIds: createChildIdReserver({ dataDir: dir }),
+      modelCatalog: catalog,
+      subagents,
+    })
+    const failure = await stubbornTool.execute(autoArgs, EXEC).then(() => undefined, (error: unknown) => error)
+    expect((failure as Error).message).toMatch(/任务记录未清理.*EACCES/)
+    expect(warn).toHaveBeenCalledWith(
+      '[dsh-router] discarding the task created by a refused dispatch failed:',
+      '删不掉',
+    )
+    warn.mockRestore()
+    expect((await records.list('root-1')).map((r) => r.title)).toEqual(['任务', '登录改造'])
   })
 
   it('旧宿主忽略预分配 ID：撤销预留 ID 的绑定，对宿主实际 ID 补做预热与绑定', async () => {
@@ -349,6 +465,7 @@ describe('派发：绑定与职责先于启动', () => {
   it('发号失败不拦派发：退回启动后再绑定', async () => {
     const { dir, records, roles, duties, taskId } = await setup()
     await writeFile(join(dir, 'collaboration', 'child-id-seq.json'), '坏文件', 'utf8')
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     let seen: { hasChildId: boolean } | undefined
     const tool = buildDispatchTool({
       records,
@@ -369,11 +486,19 @@ describe('派发：绑定与职责先于启动', () => {
     expect(seen).toEqual({ hasChildId: false })
     expect(result.childId).toBe('child-fallback')
     // 发号失败退回旧时序：返回值也要带说明（不只控制台一行告警）。
-    expect((result as { dutyBinding?: { timing: string; reason: string; note: string } }).dutyBinding).toEqual({
+    const binding = (result as { dutyBinding?: { timing: string; reason: string; note: string } }).dutyBinding
+    expect(binding).toEqual({
       timing: 'after-start',
-      reason: expect.stringContaining('预分配失败'),
+      reason: expect.stringContaining('预分配失败（'),
       note: expect.stringContaining('启动后绑定'),
     })
+    // 退回原因带得走：返回值与宿主日志都写明是发号失败、具体错在哪。
+    expect(binding?.reason).toContain('不是合法 JSON')
+    expect(warn).toHaveBeenCalledWith(
+      '[dsh-router] child id reservation failed, binding after start instead:',
+      expect.stringContaining('不是合法 JSON'),
+    )
+    warn.mockRestore()
     expect(existsSync(bindingFile(dir, 'child-fallback'))).toBe(true)
   })
 })
@@ -434,6 +559,61 @@ describe('职责服务：预热值不被空结果冲掉', () => {
     stale.open()
     expect(await pending3).toBeUndefined()
     expect(shortLived.get('c1')).toBeUndefined()
+  })
+
+  it('慢启动：首轮迟到但仍在有效期内，预热值不被「记录未落定」的空结果冲掉', async () => {
+    const dir = await tempDir('router-duty-')
+    const roles = createRoleStore(dir)
+    await roles.save({ name: '执行者', description: '接受分工后独立完成具体工作。' })
+    const now = vi.spyOn(Date, 'now')
+    let clock = 1_700_000_000_000
+    now.mockImplementation(() => clock)
+    try {
+      const empty = gatedRecords([])
+      const duties = createRoleDutyService({ dataDir: dir, records: empty.store, roles })
+      // 派发时刻：预热 + 绑定。
+      await duties.bind({ sessionId: 'c1', rootSessionId: 'root-1', taskId: 't1' })
+      duties.prime('c1', duty)
+      // 子会话首轮迟到 29 秒（默认有效期 30 秒）才发起后台解析，而分工记录还没落盘。
+      clock += 29_000
+      const pending = duties.refresh('c1')
+      await empty.opened
+      empty.open()
+      expect(await pending).toBeUndefined()
+      expect(duties.get('c1')).toEqual(duty)
+    } finally {
+      now.mockRestore()
+    }
+  })
+
+  it('慢启动：首轮迟到超过有效期，后台解析从分工记录补回职责', async () => {
+    const dir = await tempDir('router-duty-')
+    const records = createRecordStore(dir)
+    const roles = createRoleStore(dir)
+    await roles.save({ name: '执行者', description: '接受分工后独立完成具体工作。' })
+    const now = vi.spyOn(Date, 'now')
+    let clock = 1_700_000_000_000
+    now.mockImplementation(() => clock)
+    try {
+      const duties = createRoleDutyService({ dataDir: dir, records, roles })
+      const saved = await records.create('root-1', { kind: 'task', title: '任务', body: '目标' })
+      await duties.bind({ sessionId: 'c1', rootSessionId: 'root-1', taskId: saved.record.taskId })
+      duties.prime('c1', duty)
+      // 派发已落定：分工记录写好了。
+      await records.create('root-1', {
+        kind: 'assignment',
+        taskId: saved.record.taskId,
+        title: '分工',
+        body: '正文',
+        sessions: [{ sessionId: 'c1', label: '执行者' }],
+      })
+      // 首轮迟到 31 秒：预热值已过有效期，只能靠后台解析从分工记录补回。
+      clock += 31_000
+      expect(await duties.refresh('c1')).toEqual(duty)
+      expect(duties.get('c1')).toEqual(duty)
+    } finally {
+      now.mockRestore()
+    }
   })
 
   it('角色模板被删是确定失败：预热值照常清掉（不留旧职责）', async () => {
