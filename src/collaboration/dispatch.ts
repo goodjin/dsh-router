@@ -751,6 +751,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         release?.()
         // 启动失败（含 DUPLICATE_CHILD）：只撤销本次预留的这一个 ID，序号不回退，错误原样上抛。
         if (reservedChildId !== undefined) await revokeReservedChild(deps, reservedChildId)
+        if (createdTask) await discardCreatedTask(deps, rootSessionId, taskId)
         throw error
       }
       const childId = startedActivation.childId
@@ -1345,7 +1346,7 @@ async function bindRoleDuty(deps: DispatchDeps, childId: string, rootSessionId: 
 }
 
 /**
- * 派发在启动前被拒绝时，清理本次自动新建的任务记录（调用方传进来的任务不动）。
+ * 启动前绑定失败或启动失败时，清理本次自动新建的任务记录（调用方传进来的任务不动）。
  * 清理失败只告警、不掩盖原始错误；返回拼进拒绝原因的短语，让模型知道任务记录留没留。
  */
 async function discardCreatedTask(deps: DispatchDeps, rootSessionId: string, taskId: string): Promise<string> {

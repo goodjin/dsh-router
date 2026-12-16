@@ -313,15 +313,37 @@ describe('dispatch_failure_edges — 失败边界', () => {
     await expect(run(tool, BASE_ARGS)).rejects.toThrow(/subagents/)
   })
 
-  it('spawn 失败 → 错误上抛，不落分工记录（自动建的任务留下是准确的：任务存在、尚未派发，可带 taskId 重派）', async () => {
+  it.each([
+    { source: '自动新建', prebuilt: false },
+    { source: '调用方预建', prebuilt: true },
+  ])('spawn 启动失败（$source）→ 只清理本次自动新建的任务，不落分工记录', async ({ prebuilt }) => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: 'd' })
+    const args = prebuilt ? { ...BASE_ARGS, taskId: await makeTask(records) } : BASE_ARGS
+    const before = await records.list('root-1')
+    const sub = fakeSubagents()
+    const failure = new Error('activation limit')
+    sub.setFail(failure)
+    const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
+    await expect(run(tool, args)).rejects.toBe(failure)
+    expect(await records.list('root-1')).toEqual(before)
+  })
+
+  it('spawn 启动失败时任务清理也失败 → 只告警，原样抛出启动错误', async () => {
     const { records, roles } = await makeDeps()
     await roles.save({ name: '执行者', description: 'd' })
     const sub = fakeSubagents()
-    sub.setFail(new Error('activation limit'))
-    const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
-    await expect(run(tool, BASE_ARGS)).rejects.toThrow(/activation limit/)
-    expect(await records.list('root-1', { kind: 'assignment' })).toEqual([])
-    expect(await records.list('root-1', { kind: 'task' })).toHaveLength(1)
+    const failure = new Error('activation limit')
+    sub.setFail(failure)
+    const stubborn = { ...records, removeTask: async () => { throw new Error('删不掉') } }
+    const tool = buildDispatchTool({ records: stubborn, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      await expect(run(tool, BASE_ARGS)).rejects.toBe(failure)
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('discarding the task'), '删不掉')
+    } finally {
+      warn.mockRestore()
+    }
   })
 
   it('spawn 成功但登记记录失败 → 返回 childId 与 recordError，不抛（子会话已存在不能丢）', async () => {

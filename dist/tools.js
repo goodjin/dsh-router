@@ -1166,6 +1166,7 @@ function buildDispatchTool(deps) {
 			} catch (error) {
 				release?.();
 				if (reservedChildId !== void 0) await revokeReservedChild(deps, reservedChildId);
+				if (createdTask) await discardCreatedTask(deps, rootSessionId, taskId);
 				throw error;
 			}
 			const childId = startedActivation.childId;
@@ -1653,7 +1654,7 @@ async function bindRoleDuty(deps, childId, rootSessionId, taskId) {
 	}
 }
 /**
-* 派发在启动前被拒绝时，清理本次自动新建的任务记录（调用方传进来的任务不动）。
+* 启动前绑定失败或启动失败时，清理本次自动新建的任务记录（调用方传进来的任务不动）。
 * 清理失败只告警、不掩盖原始错误；返回拼进拒绝原因的短语，让模型知道任务记录留没留。
 */
 async function discardCreatedTask(deps, rootSessionId, taskId) {
