@@ -2,11 +2,11 @@
  * 派发工具 router_dispatch 测试（全自动注入）。
  *
  * brief 命名断言：
- *  - dispatch_composes_duty：初始指令 = 职责说明 + 任务 + 根会话 + 报告链要点，
- *    代码拼装、不依赖模型自觉。
+ *  - dispatch_composes_duty：初始指令 = 公共段（任务 + 根会话 + 报告链要点）+ 末尾个体段
+ *    （角色名 + 职责正文），代码拼装、不依赖模型自觉。
  *  - dispatch_spawns_and_records：spawn 经 subagents.startActivation（provider、
  *    prompt、parent、maxDepth 2、delivery parent），成功后自动登记分工记录
- *    （关联 childId 会话、待处理标签、正文 = 拼装指令）。
+ *    （关联 childId 会话、待处理标签、正文 = 公共段）。
  *  - dispatch_failure_edges：角色不存在/无调用方/无子代理服务 → 拒绝且不创建子会话；
  *    spawn 失败 → 不落记录；spawn 成功但记录失败 → 返回 childId + recordError 不抛。
  *  - dispatch_bad_args：空任务/非法方式 → INVALID_INPUT。
@@ -170,8 +170,8 @@ async function run(tool: ToolDefinition, args: unknown, exec: unknown = EXEC): P
   return tool.execute(args, exec)
 }
 
-describe('dispatch_composes_duty — 代码拼装初始指令（职责不在指令里）', () => {
-  it('任务 + taskId + 根会话 + 报告链要点都在指令里；角色名与职责正文不在', () => {
+describe('dispatch_composes_duty — 代码拼装初始指令（公共段 + 末尾个体段）', () => {
+  it('不给 duty：输出就是公共段本身——任务 + taskId + 根会话 + 报告链要点，不带角色名与职责', () => {
     const text = composeDispatchInstruction({
       task: '改造登录模块',
       taskId: 'task-1',
@@ -181,10 +181,33 @@ describe('dispatch_composes_duty — 代码拼装初始指令（职责不在指�
     expect(text).toContain('改造登录模块')
     expect(text).toContain('root-1')
     expect(text).toContain('报告')
-    // 职责与角色名进的是系统提示词，不是初始指令。
+    // 不给 duty 时不带角色名与职责正文（分工记录正文用它，内容与 B1 之前逐字节一致）。
     expect(text).not.toContain('执行者')
     expect(text).not.toContain('接受分工后独立完成具体工作。')
     expect(text).toContain('你的角色与职责')
+  })
+
+  it('给 duty：公共段原样在前，角色名与职责正文在 briefing 之后的末尾个体段', () => {
+    const input = { task: '改造登录模块', taskId: 'task-1', rootSessionId: 'root-1' }
+    const common = composeDispatchInstruction(input)
+    const text = composeDispatchInstruction({ ...input, duty: { roleName: '执行者', description: '接受分工后独立完成具体工作。' } })
+    // 公共段结构与顺序不变：两段式 = 公共段 + 追加在末尾的个体段。
+    expect(text.startsWith(common)).toBe(true)
+    expect(text).toContain('你的角色：执行者。')
+    expect(text).toContain('接受分工后独立完成具体工作。')
+    expect(text.indexOf('接受分工后独立完成具体工作。')).toBeGreaterThan(text.indexOf('改造登录模块'))
+    expect(text.endsWith('接受分工后独立完成具体工作。')).toBe(true)
+  })
+
+  it('职责正文为空：个体段照给角色名，并如实说明模板没写职责', () => {
+    const text = composeDispatchInstruction({
+      task: '改造登录模块',
+      taskId: 'task-1',
+      rootSessionId: 'root-1',
+      duty: { roleName: '执行者', description: '   ' },
+    })
+    expect(text).toContain('你的角色：执行者。')
+    expect(text).toContain('（该角色模板未写职责说明）')
   })
 })
 
@@ -218,14 +241,15 @@ describe('dispatch_spawns_and_records — 创建子会话并登记分工记录',
     expect(result.childId).toBe('child-9')
     const started = sub.started()!
     expect(started.provider).toBe('spawn')
-    // 初始指令只有任务与通用约定：角色名与职责正文不在里面（职责进系统提示词）。
+    // B1 双轨：初始指令末尾带角色名与职责正文（个体段，在 briefing 之后）；系统层另有同一份。
     expect(started.promptText).toContain('改造登录模块')
-    expect(started.promptText).not.toContain('拆解并汇总。')
-    expect(started.promptText).not.toContain('执行者')
+    expect(started.promptText).toContain('你的角色：执行者。')
+    expect(started.promptText).toContain('拆解并汇总。')
+    expect(started.promptText.indexOf('拆解并汇总。')).toBeGreaterThan(started.promptText.indexOf('改造登录模块'))
     expect(started.parent).toBe(EXEC.agent)
     expect(started.maxDepth).toBe(2)
     expect(started.delivery).toBe('parent')
-    // 分工记录自动登记：关联 childId、工作标签待处理、正文 = 拼装指令。
+    // 分工记录自动登记：关联 childId、工作标签待处理、正文 = 公共段（不带角色名与职责正文）。
     const list = await records.list('root-1', { taskId, kind: 'assignment' })
     expect(list).toHaveLength(1)
     const record = list[0]!
@@ -556,10 +580,10 @@ describe('dispatch role models', () => {
     // 洗牌：random=0 → j=0, 交换 [0] 和 [1] → [openai, deepseek]
     expect(request?.agentOptions).toEqual({ provider: 'openai', model: 'gpt-4.1', reasoningEffort: 'medium' })
     expect(Object.keys(request!.agentOptions!)).toEqual(['provider', 'model', 'reasoningEffort'])
-    expect(request?.prompt?.[0]?.text).not.toContain('dsh-router:models')
+    // 职责只在个体段（末尾），不在公共段；模型名不混进指令。
     expect(request?.prompt?.[0]?.text).not.toContain('openai')
-    // 职责不在初始指令里（它进的是子会话的系统提示词）。
-    expect(request?.prompt?.[0]?.text).not.toContain('只写职责')
+    expect(request?.prompt?.[0]?.text).toContain('只写职责')
+    expect(request?.prompt?.[0]?.text.indexOf('只写职责')).toBeGreaterThan(request!.prompt![0]!.text.indexOf('改造登录模块'))
     expect(result.model).toEqual({ provider: 'openai', model: 'gpt-4.1' })
     expect(runs.get('child-model')?.parentSessionId).toBe('parent-9')
     expect(runs.get('child-model')?.sequence).toEqual([

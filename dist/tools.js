@@ -516,13 +516,18 @@ const dispatchLifetime = new AbortController();
 const APPEND_MARKER = "[追加要求]";
 /** 级别退让写进分工记录正文的首行说明（记录是用户真正读的地方，不能只靠返回值转述）。 */
 const LEVEL_FALLBACK_MARKER = "【级别退让】";
-/** 拼装给子会话的初始指令：任务 + 任务/根会话 + 报告链要点（纯函数）。
+/** 拼装给子会话的初始指令：公共段 + 个体段（纯函数）。
 *
-*  职责与角色名**不在这里**：职责由上下文行按会话注入子会话的系统提示词（见 role-duty.ts），
-*  初始指令只说「去系统提示词里看自己的角色与职责」，不带角色名与职责正文。
+*  两段式（B1 双轨装配，缓存友好）：
+*  - 公共段：任务 + 任务/根会话 + 报告链要点——结构与顺序不变，同一任务派出的子会话逐字节一致；
+*  - 个体段：角色名 + 职责正文，放在**末尾**——每个角色不同，放末尾才不会打断前缀共享。
+*
+*  职责正文与系统层的「你的角色与职责」同源（role-duty 的 duty.description）；双轨期系统层
+*  照旧渲染（有意冗余，安全迁移）。不给 duty 时输出就是公共段本身（分工记录正文用它，
+*  内容与 B1 之前逐字节一致）。
 */
 function composeDispatchInstruction(input) {
-	return [
+	const lines = [
 		"本次任务：",
 		input.task,
 		"",
@@ -531,13 +536,43 @@ function composeDispatchInstruction(input) {
 		"你的角色与职责在系统提示词的「你的角色与职责」段里，按它行事。",
 		"工作资料用记录工具保存（task/assignment/report/summary）；进度、问题与结果按报告链报给上级（worker→Router→用户）。",
 		"完成后保存报告记录（标注工作标签），并把结果与产物位置写清楚；不要等待额外系统确认。"
-	].join("\n");
+	];
+	if (input.duty === void 0) return lines.join("\n");
+	const description = input.duty.description.trim();
+	lines.push("", "## 你的角色与职责", `你的角色：${input.duty.roleName}。`, "下面是你的职责说明（你的角色设定，按它行事）：", description === "" ? "（该角色模板未写职责说明）" : description);
+	return lines.join("\n");
+}
+/** 职责要点：职责正文第一段压成一行，超长截断（Agent Society roleDutySummary 同款口径）。 */
+function roleDutyGist(description, max = 160) {
+	const first = description.split(/\n\s*\n/).map((paragraph) => paragraph.trim()).find((paragraph) => paragraph !== "");
+	if (first === void 0) return "";
+	const flat = first.replace(/\s+/g, " ").trim();
+	const points = Array.from(flat);
+	return points.length <= max ? flat : `${points.slice(0, max).join("")}…`;
+}
+/** continue 追加消息：原文之后附一行「任务 + 职责要点」（单行；Agent Society composeFollowUp 同款）。
+*
+*  子会话被压缩后可能忘了自己负什么责，职责要点行随每条追加消息重附。任务标题与角色名也压成
+*  单行，保证这一行只有一行。不给 duty（反查不到角色）时输出与 B1 之前逐字节相同。
+*/
+function composeContinueMessage(input) {
+	const lines = [
+		"同一任务追加要求（已同步进该任务描述），优先续用你已有的上下文；需要补人由 Router 决定。",
+		`任务 taskId：${input.taskId}`,
+		input.task
+	];
+	if (input.duty !== void 0) {
+		const oneLine = (text) => text.replace(/\s+/g, " ").trim();
+		const gist$1 = roleDutyGist(input.duty.description);
+		lines.push(`[上下文] 任务：${oneLine(input.taskTitle)}（${input.taskId}）；你的职责：${oneLine(input.duty.roleName)}${gist$1 === "" ? "" : `——${gist$1}`}`);
+	}
+	return lines.join("\n\n");
 }
 /** 构造 router_dispatch 工具定义。 */
 function buildDispatchTool(deps) {
 	return {
 		name: "router_dispatch",
-		description: "按角色派发子会话（职责由代码注入子会话的系统提示词，不在初始指令里）。传入角色名（须已存在于角色库）、任务内容与派发方式；创建成功自动登记一条分工记录（关联子会话、待处理标签）。归属任务两种给法：给 taskId → 在该任务下派发；省略 taskId → 自动新建一条任务（taskTitle 必填；parentTaskId 可选，新任务作为它的子任务，通常传主任务）。spawn=轻装新建（默认，材料自足，子会话不继承你的对话历史）；continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述）。子会话模型可按能力级别自动选（level 参数，高/中/低，不传默认中），或显式指定 provider + model（必须成对提供）；自动选：从宿主可路由目录里该级别的模型（显式标签 > 内置预填 > 默认中）均匀随机选一个，排成回退链；熔断中的模型会被跳过（按提供方+模型逐个记，出错后一段时间内不参与回退），全部熔断时仍照常派；目录里已不存在的模型与额度不足的模型自动跳过（都不作为起点、不进回退链，目录/额度说明块写明）；所选级别没有可路由模型时退到「中」再派（level.fallback 写明原因）；「中」也没有可路由模型时拒绝派发并说明（建任务前拒绝，不留孤儿任务）。显式指定：传 provider + model（提供方 id + 模型 id，取值来自宿主模型目录），校验目录可路由后作为派发首项；失败后回退链去重续接既有按 level 得到的候选；不传则完全按 level 自动选。推理强度按换过去那个模型自己的中间档给：目录能查到它声明的档位时取中间一档，查不到就不带这一项（按模型/通道自己的默认）。rootSessionId 必须显式传入。",
+		description: "按角色派发子会话（职责由代码注入：系统提示词与初始指令末尾各一份）。传入角色名（须已存在于角色库）、任务内容与派发方式；创建成功自动登记一条分工记录（关联子会话、待处理标签）。归属任务两种给法：给 taskId → 在该任务下派发；省略 taskId → 自动新建一条任务（taskTitle 必填；parentTaskId 可选，新任务作为它的子任务，通常传主任务）。spawn=轻装新建（默认，材料自足，子会话不继承你的对话历史）；continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述，消息末尾附一行职责要点）。子会话模型可按能力级别自动选（level 参数，高/中/低，不传默认中），或显式指定 provider + model（必须成对提供）；自动选：从宿主可路由目录里该级别的模型（显式标签 > 内置预填 > 默认中）均匀随机选一个，排成回退链；熔断中的模型会被跳过（按提供方+模型逐个记，出错后一段时间内不参与回退），全部熔断时仍照常派；目录里已不存在的模型与额度不足的模型自动跳过（都不作为起点、不进回退链，目录/额度说明块写明）；所选级别没有可路由模型时退到「中」再派（level.fallback 写明原因）；「中」也没有可路由模型时拒绝派发并说明（建任务前拒绝，不留孤儿任务）。显式指定：传 provider + model（提供方 id + 模型 id，取值来自宿主模型目录），校验目录可路由后作为派发首项；失败后回退链去重续接既有按 level 得到的候选；不传则完全按 level 自动选。推理强度按换过去那个模型自己的中间档给：目录能查到它声明的档位时取中间一档，查不到就不带这一项（按模型/通道自己的默认）。rootSessionId 必须显式传入。",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
@@ -887,15 +922,28 @@ function buildDispatchTool(deps) {
 				const owners = (await deps.records.list(rootSessionId, { kind: "assignment" })).filter((row) => (row.sessions ?? []).some((link) => link.sessionId === childId$1));
 				if (owners.length === 0) throw new CollaborationError("INVALID_INPUT", `没有登记子会话 ${childId$1} 的分工记录，已停止；用 router_record_list(kind=assignment) 核对 expectedChildId，不得臆造。`);
 				if (owners.length > 1) throw new CollaborationError("INVALID_INPUT", `子会话 ${childId$1} 登记在多个分工下（${owners.map((r) => r.taskId).join("、")}），归属不唯一，已停止；请先核对并消除冲突。`);
-				const taskId$1 = owners[0].taskId;
-				const appended = `${(await deps.records.read(rootSessionId, taskId$1, taskId$1)).record.body}\n\n${APPEND_MARKER}\n${task}`;
+				const owner = owners[0];
+				const taskId$1 = owner.taskId;
+				const owned = await deps.records.read(rootSessionId, taskId$1, taskId$1);
+				const appended = `${owned.record.body}\n\n${APPEND_MARKER}\n${task}`;
 				await deps.records.update(rootSessionId, taskId$1, taskId$1, { body: appended });
 				await afterWrite();
-				const text = [
-					"同一任务追加要求（已同步进该任务描述），优先续用你已有的上下文；需要补人由 Router 决定。",
-					`任务 taskId：${taskId$1}`,
-					task
-				].join("\n\n");
+				const roleLabel = (owner.sessions ?? []).find((link) => link.sessionId === childId$1)?.label;
+				let duty$1;
+				if (roleLabel !== void 0) try {
+					duty$1 = {
+						roleName: roleLabel,
+						description: (await deps.roles.read(roleLabel)).description.trim()
+					};
+				} catch (error) {
+					console.warn("[dsh-router] continue: role duty lookup failed, message sent without duty gist:", error instanceof Error ? error.message : String(error));
+				}
+				const text = composeContinueMessage({
+					task,
+					taskId: taskId$1,
+					taskTitle: owned.record.title,
+					duty: duty$1
+				});
 				try {
 					if (!deps.subagents.sendMessage) throw new Error("宿主缺少向子会话投递的能力");
 					const messageId = await deps.subagents.sendMessage(parent, childId$1, [{
@@ -1094,7 +1142,12 @@ function buildDispatchTool(deps) {
 				})).record.taskId;
 				createdTask = true;
 			}
-			const instruction = composeDispatchInstruction({
+			const duties = deps.roleDuties;
+			const duty = {
+				roleName: role.name,
+				description: role.description.trim()
+			};
+			const briefing = composeDispatchInstruction({
 				task,
 				taskId,
 				rootSessionId
@@ -1102,7 +1155,12 @@ function buildDispatchTool(deps) {
 			const request = {
 				prompt: [{
 					type: "text",
-					text: instruction
+					text: composeDispatchInstruction({
+						task,
+						taskId,
+						rootSessionId,
+						duty
+					})
 				}],
 				parent,
 				maxDepth: 2
@@ -1118,11 +1176,6 @@ function buildDispatchTool(deps) {
 				};
 			}
 			const release = first === void 0 ? void 0 : gate?.acquire(first.provider);
-			const duties = deps.roleDuties;
-			const duty = {
-				roleName: role.name,
-				description: role.description.trim()
-			};
 			let reservedChildId;
 			let dutyBindingFallbackReason;
 			if (deps.childIds !== void 0 && duties !== void 0) try {
@@ -1249,7 +1302,7 @@ function buildDispatchTool(deps) {
 					kind: "assignment",
 					taskId,
 					title: `${role.name}：${task.slice(0, 40)}`,
-					body: explicitNote || levelInfo.fallback === void 0 ? `${explicitNote}${explicitNote && levelInfo.fallback !== void 0 ? "\n\n" : ""}${levelInfo.fallback === void 0 ? instruction : `${levelFallbackLine(levelInfo)}\n\n${instruction}`}` : `${levelFallbackLine(levelInfo)}\n\n${instruction}`,
+					body: explicitNote || levelInfo.fallback === void 0 ? `${explicitNote}${explicitNote && levelInfo.fallback !== void 0 ? "\n\n" : ""}${levelInfo.fallback === void 0 ? briefing : `${levelFallbackLine(levelInfo)}\n\n${briefing}`}` : `${levelFallbackLine(levelInfo)}\n\n${briefing}`,
 					workLabel: "待处理",
 					sessions: [{
 						sessionId: childId,

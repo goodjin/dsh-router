@@ -1,8 +1,8 @@
 /**
- * 角色职责进系统提示词（职责不在派发初始指令里）测试。
+ * 角色职责进系统提示词测试。
  *
  * brief 断言：
- *  - 派发初始指令里不再出现角色名与职责正文（职责改由上下文行按会话注入）；
+ *  - 派发初始指令末尾带角色名与职责正文（B1 双轨：系统层与初始指令各一份）；
  *  - 被派发的子会话在系统提示词组装结果里拿到「你的角色与职责」段；
  *  - 根会话/非派发会话没有职责段；
  *  - 角色文件缺失或读取失败时不抛、不渲染坏内容（宁缺勿错）；
@@ -79,7 +79,7 @@ async function dispatchChild(input: {
 }
 
 describe('角色职责进系统提示词', () => {
-  it('被派发的子会话：组装结果含「你的角色与职责」段；初始指令里没有角色名与职责正文', async () => {
+  it('被派发的子会话：组装结果含「你的角色与职责」段', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'router-duty-'))
     roots.push(dir)
     const records = createRecordStore(dir)
@@ -149,7 +149,7 @@ describe('角色职责进系统提示词', () => {
     expect(duties.get('never-dispatched')).toBeUndefined()
   })
 
-  it('派发工具的初始指令不含角色名与职责正文（职责走系统提示词）', async () => {
+  it('派发工具的初始指令末尾带角色名与职责正文（B1 双轨：系统层与初始指令各一份）', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'router-duty-'))
     roots.push(dir)
     const records = createRecordStore(dir)
@@ -179,8 +179,9 @@ describe('角色职责进系统提示词', () => {
       { agent: { id: 'parent-1' } },
     )
     expect(promptText).toContain('设计派发流程')
-    expect(promptText).not.toContain('架构设计工程师')
-    expect(promptText).not.toContain('把需求翻译成可实施方案。')
+    expect(promptText).toContain('你的角色：架构设计工程师。')
+    expect(promptText).toContain('把需求翻译成可实施方案。')
+    expect(promptText.indexOf('把需求翻译成可实施方案。')).toBeGreaterThan(promptText.indexOf('设计派发流程'))
     expect(promptText).toContain('你的角色与职责')
   })
 })
