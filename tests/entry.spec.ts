@@ -24,16 +24,18 @@ describe('浏览器半边 src/client/index.ts：协作视图页单一表面', ()
   it('apply 注册协作视图页：会话标签行（conversation.view）的「协作」页，旧表面一概不注册', () => {
     const { ctx, captured } = recordingCtx()
     expect(() => clientApply(ctx)).not.toThrow()
-    expect([...captured.injected].sort()).toEqual(['conversation.view', 'settings.models.footer'].sort())
+    expect([...captured.injected].sort()).toEqual(['conversation.view', 'settings.section'].sort())
     // 旧表面已退役，不得再注入。
     expect(captured.injected, '旧浮层/标签条/设置段已退役，不得再注入').not.toContain('shell.overlay')
-    expect(captured.injected).not.toContain('settings.section')
+    // 新表面已接入，不得再注入旧的 settings.models.footer
+    expect(captured.injected).not.toContain('settings.models.footer')
+    expect(captured.injected).toContain('settings.section')
     expect(captured.injected).not.toContain('conversation.session.header.actions')
     expect(captured.registered).toEqual([
       { name: 'conversation.view', id: 'router-collaboration', order: 50, label: '协作' },
-      { name: 'settings.models.footer', id: 'router-model-levels', order: 200, label: expect.any(Function) },
+      { name: 'settings.section', id: 'router-model-levels', order: 200, label: expect.any(Function) },
     ])
-    expect((captured.registered[1]!.label as () => string)()).toBe('模型能力级别')
+    expect((captured.registered[1]!.label as () => string)()).toBe('Router 模型能力级别')
     for (const pair of captured.pairs) {
       expect(pair.names, `表面 ${pair.key} 的 registration name 应为槽位键本身`).toContain(pair.key)
     }

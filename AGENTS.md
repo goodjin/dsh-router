@@ -90,7 +90,7 @@ patch 现含：裸包名根服务行（`@goodjin2/dsh-router`）+ 独立工作�
 /router/collaboration/{model-levels,role-problems}），与工具行共享同一 RecordStore/RoleStore 单实例，
 工作台行捕获宿主 sessionController（可选能力），/router/collaboration/models 取 sessionController.modelCatalog() 的可路由分组（与界面模型选择器同源），failures 不进清单；拿不到目录时 models 路由返回 unavailable:true，绝不退回全量枚举）+ 一条静态「Router」预设行（`dsh-router`/`Router`，
 persona `complete:true`，prefix 只是**一句中性兜底身份**（`personaPrompt` 单一来源）——**Router 手册不在 persona 里**，它是固定名文件 `collaboration/prompts/router.md` 的内容，由协作上下文行按会话注入）+ 九条协作工具行（含派发工具
-`router_dispatch`：职责注入由代码完成（注入被派发子会话的**系统提示词**，初始指令里不再带角色名与职责正文），内部经 subagents 服务选 spawn/continue（**fork 已删除**：只有 spawn 新建与 continue 追加两种），自动登记分工记录；
+`router_dispatch`：职责注入由代码完成（注入被派发子会话的**系统提示词**，初始指令里不再带角色名与职责正文），内部经 subagents 服务按 mode 选 spawn/fork/continue（三种：spawn 新建、fork 新建并继承父级已完成轮次、continue 追加；fork 由 Router 按自身上下文噪声自定是否用，会把父级历史每轮重发、多烧令牌），自动登记分工记录；
 **派发按「能力级别」选模型（高/中/低，缺省中；2026-12-08 起）**：`level` 参数可选（`high|medium|low`，只对 spawn 生效，
 continue 忽略不报错）；生效级别 = 显式标签 > 内置预填 > 默认 medium，身份按「提供方 + 模型」逐字精确（去空白、拒空节
 点/反斜杠/>200 字符，允许正斜杠以容纳 OpenRouter 路由 id；标签表用 `Object.create(null)` 防原型键污染）。派发链：按级别

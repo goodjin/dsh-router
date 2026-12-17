@@ -284,9 +284,10 @@ function applyWorkbench(ctx?: PluginContext): void {
     log.warn(`collaboration view failed to register: ${errorMessageOf(error)}`)
   }
 
-  // 模型能力级别统一面板（settings.models.footer 插槽，order=200，跨 provider 配置）。
+  // 模型能力级别统一面板（settings.section 插槽，list kind，order=200，跨 provider 配置）。
   // 面板自己用共享包 controller + 同源 fetch 取数，失败可见、不挡设置页其余部分。
   // 插件家启用保存成功后失效重载全局模型目录快照（modelDirectories 服务缺失时守卫降级）。
+  // 原 footer injection 已移除，改为独立 Router model-levels 卡片（挂在 settings.section，list kind）。
   try {
     registerModelLevelsPanel(slots!, {
       api: createCollaborationApi(),

@@ -307,10 +307,12 @@ describe('lib/client.js 是页面能装的产物', () => {
     expect(() => (loaded.apply as (ctx: unknown) => void)(ctx)).not.toThrow()
     expect([...captured.injected].sort()).toEqual([
       'conversation.view',
-      'settings.models.footer',
+      'settings.section',
     ].sort())
     expect(captured.injected, '旧浮窗/设置段/头部按钮已退役，不得再注入').not.toContain('shell.overlay')
-    expect(captured.injected).not.toContain('settings.section')
+    // 新表面已接入，旧的 settings.models.footer 已退役
+    expect(captured.injected).not.toContain('settings.models.footer')
+    expect(captured.injected).toContain('settings.section')
     expect(captured.injected).not.toContain('conversation.session.header.actions')
     const ids = captured.registered.map((entry) => entry.id)
     expect(ids).toEqual([

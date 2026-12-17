@@ -261,14 +261,62 @@ describe('dispatch_spawns_and_records — 创建子会话并登记分工记录',
     expect(result.record.recordId).toBe(record.id)
   })
 
-  it('fork 已删除：mode=fork 直接被拒，不创建子会话、不落记录', async () => {
+  it('mode 枚举含 spawn / continue / fork；工具描述与 mode 参数说明何时用 fork', async () => {
+    const { records, roles } = await makeDeps()
+    const tool = buildDispatchTool({ records, roles })
+    const schema = tool.parameters as { properties?: { mode?: { enum?: unknown[]; description?: string } } }
+    expect(schema.properties?.mode?.enum).toEqual(['spawn', 'continue', 'fork'])
+    expect(schema.properties?.mode?.description).toContain('fork')
+    expect(schema.properties?.mode?.description).toContain('spawn')
+    // 工具描述说明使用时机：上下文长、噪声多、需要原始需求背景才用 fork，否则 spawn
+    expect(tool.description).toMatch(/fork=像 spawn 一样新建子会话/)
+    expect(tool.description).toMatch(/上下文很长、噪声很多.*才用，否则用 spawn/)
+  })
+
+  it('fork：走与 spawn 相同的新建流程（初始指令/职责/分工记录照旧），但 startActivation 收到 provider=fork', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '调研员', description: '只调研不改动。' })
+    const taskId = await makeTask(records)
+    const sub = fakeSubagents('child-fork')
+    const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
+    const result = (await run(tool, {
+      ...BASE_ARGS,
+      taskId,
+      role: '调研员',
+      mode: 'fork',
+      provider: 'g1',
+      model: 'm1',
+    })) as { childId: string; record: { taskId: string; recordId: string } }
+    expect(result.childId).toBe('child-fork')
+    const spec = sub.lastSpec() as Record<string, unknown>
+    expect(spec['provider']).toBe('fork')
+    expect(spec['parent']).toBeDefined()
+    expect(spec['maxDepth']).toBe(2)
+    expect(spec['delivery']).toBe('parent')
+    // 新建模式（spawn / fork）都支持显式模型选择
+    expect(spec['agentOptions']).toMatchObject({ provider: 'g1', model: 'm1' })
+    const started = sub.started()!
+    // 与 spawn 共用同一份初始指令（任务 + 角色职责），不重复父级背景
+    expect(started.promptText).toContain('改造登录模块')
+    expect(started.promptText).toContain('只调研不改动。')
+    expect(started.promptText).not.toContain('fork')
+    const assignments = await records.list('root-1', { taskId, kind: 'assignment' })
+    expect(assignments).toHaveLength(1)
+    expect(assignments[0]!.workLabel).toBe('待处理')
+    expect(assignments[0]!.sessions).toEqual([{ sessionId: 'child-fork', label: '调研员' }])
+    expect(result.record.taskId).toBe(taskId)
+  })
+
+  it('fork 参数校验：带 expectedChildId 被拒；非法 mode 报错列出三种；都不创建子会话、不落记录', async () => {
     const { records, roles } = await makeDeps()
     await roles.save({ name: '调研员', description: '只调研不改动。' })
     const taskId = await makeTask(records)
     const sub = fakeSubagents()
     const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
-    await expect(run(tool, { ...BASE_ARGS, taskId, role: '调研员', mode: 'fork' }))
-      .rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    await expect(run(tool, { ...BASE_ARGS, taskId, mode: 'fork', expectedChildId: 'c1' }))
+      .rejects.toThrow(/expectedChildId/)
+    await expect(run(tool, { ...BASE_ARGS, taskId, mode: 'teleport' }))
+      .rejects.toThrow(/spawn 或 continue 或 fork/)
     expect(sub.started()).toBeUndefined()
     expect(await records.list('root-1', { taskId, kind: 'assignment' })).toEqual([])
   })
@@ -458,7 +506,7 @@ it('两级模型 continue：按 expectedChildId 找归属任务，追加要求�
   await run(tool,{...BASE_ARGS, taskId, taskTitle: undefined})
   const follow = {...BASE_ARGS, taskId, mode:'continue', expectedChildId:'original', task:'新增导出：验收 CSV 文件'}
   // 新建模式不许带 expectedChildId；continue 缺 expectedChildId 拒绝
-  for (const mode of ['spawn']) await expect(run(tool,{...follow, mode})).rejects.toThrow(/expectedChildId/)
+  for (const mode of ['spawn','fork']) await expect(run(tool,{...follow, mode})).rejects.toThrow(/expectedChildId/)
   await expect(run(tool,{...follow, expectedChildId: undefined})).rejects.toThrow(/expectedChildId/)
   // 未登记的子会话 → 拒绝，不投递
   await expect(run(tool,{...follow, expectedChildId:'ghost'})).rejects.toThrow(/没有登记子会话/)

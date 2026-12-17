@@ -4,7 +4,7 @@
  * 2026-11-30 起提示词分家：Router 手册独立成固定名文件（collaboration/prompts/router.md），
  * 预设级 persona 只剩一句中性兜底身份。本文件盯住：
  *  - routerPrompt 是 Router 视角（不再是「两个角色共用」的底稿、不再有 worker 向导句）；
- *  - 全部 fork 描述已删（派发只有 spawn / continue）；
+ *  - 派发三种方式齐全：spawn / continue / fork，并写明何时用 fork；
  *  - 记录协议、报告链、拷问式对齐、组队、压缩等 Router 纪律一条不少；
  *  - personaPrompt 是一句中性身份，不承载协作规则；
  *  - 两者都不含宿主插值语法（{{ 或 ${）。
@@ -30,11 +30,13 @@ describe('routerPrompt — Router 视角的手册文本', () => {
     expect(routerPrompt).not.toContain('你的具体角色由')
   })
 
-  it('派发只有 spawn / continue，全部 fork 描述已删', () => {
+  it('派发三种方式齐全（spawn / continue / fork），写明何时用 fork', () => {
     expect(routerPrompt).toContain('spawn')
     expect(routerPrompt).toContain('continue')
-    expect(routerPrompt).not.toContain('fork')
-    expect(routerPrompt).toMatch(/派发方式只有两种/)
+    expect(routerPrompt).toContain('fork')
+    expect(routerPrompt).toMatch(/派发方式三种/)
+    expect(routerPrompt).toMatch(/只有你自己会话的上下文长、噪声多.*才用，否则用 spawn/)
+    expect(routerPrompt).toContain('只在新建模式（spawn / fork）生效')
   })
 
   it('报告链：worker 报给 Router、Router 交给用户、不越级', () => {

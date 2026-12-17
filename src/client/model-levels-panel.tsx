@@ -1,5 +1,5 @@
 /**
- * 模型能力级别面板（settings.models.footer 插槽，order=200，统一面板）。
+ * 模型能力级别面板（settings.section 插槽，list kind，order=200，统一面板）。
  *
  * 口径（2026-12-09 起）：
  *  - 能力级别是**模型的属性**，与哪家 provider 提供它无关：改一处，所有 provider 分组里
@@ -1050,14 +1050,14 @@ function containerInput(provider: string, model: string): HTMLInputElement | nul
   )
 }
 
-/** 把面板注册进「设置 → 模型」栏底部的插槽（order=200，统一面板，排在 key-type 面板之后）。 */
+/** 注册 ModelLevelsPanel 为独立的 Router model-levels 卡片，挂在 Settings → Router 栏目下（list kind）。 */
 export function registerModelLevelsPanel(slots: SlotFace, props: ModelLevelsPanelProps): void {
-  slots.inject('settings.models.footer', () => slots.register(
+  slots.inject('settings.section', () => slots.register(
     {
-      name: 'settings.models.footer',
+      name: 'settings.section',
       id: PANEL_ID,
       order: ORDER,
-      label: () => '模型能力级别',
+      label: () => 'Router 模型能力级别',
       inject: () => props,
     },
     ModelLevelsPanel,
