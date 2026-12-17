@@ -5,8 +5,8 @@
  *  - range_full_handoff：全量范围 = head system/message（保留）与第一个非系统消息节点（原始任务消息，
  *    保留）之后 → 当前回合之前；旧交接单一并进范围被取代；终点按配对回退；当前轮不动；
  *    没有可压的新内容（第一轮 / 范围里只有旧交接单）返回 null。
- *  - render_handoff：交接单正文（# 交接单 + 取代说明 + ## 任务 / ## 关键决策… / ## 继续工作要知道的），
- *    外层 <compacted-summary>，确定性。
+ *  - render_handoff：交接单正文（# 交接单 + 取代说明 + ## 需求背景 / 形成过程（brief 四点，可选、缺的省略）
+ *    + ## 任务 / ## 关键决策… / ## 继续工作要知道的），外层 <compacted-summary>，确定性。
  *  - tool_lands_handoff：写 compaction/start → user/message(replace + sourceEventSeqs + compact-checkpoint
  *    source) → compaction/end；render 只给简短结果、不重复交接单正文。
  *  - tool_noop_and_failures：没有可压的新内容 → compacted:false 且不写任何事件；追加失败 → 写 end(error)
@@ -244,6 +244,53 @@ describe('render_handoff — 交接单正文', () => {
     expect(renderTaskListCheckpoint({ tasks: [], notes: [] })).toContain('（没有任务记录）')
   })
 
+  it('brief 需求背景四点：齐全就渲染成一节，排在任务之前', () => {
+    const text = renderTaskListCheckpoint({
+      tasks: [base()],
+      notes: [],
+      brief: {
+        originalRequirement: '用户要把登录改成手机号登录',
+        motivation: '老密码登录投诉太多',
+        process: '先聊了两轮，定了只做手机号',
+        spec: 'REQ-123：手机号登录，验收见 Q&A',
+      },
+    })
+    expect(text).toContain('## 需求背景 / 形成过程')
+    expect(text).toContain('### 用户的原始需求')
+    expect(text).toContain('用户要把登录改成手机号登录')
+    expect(text).toContain('### 为什么要做这个任务')
+    expect(text).toContain('老密码登录投诉太多')
+    expect(text).toContain('### 任务形成过程')
+    expect(text).toContain('先聊了两轮，定了只做手机号')
+    expect(text).toContain('### 任务的规范化说明')
+    expect(text).toContain('REQ-123：手机号登录，验收见 Q&A')
+    expect(text.indexOf('## 需求背景 / 形成过程')).toBeLessThan(text.indexOf('## 任务（'))
+  })
+
+  it('brief 优雅降级：没给/空白的分点省略，全空或不传整节省略，不报错不留占位', () => {
+    const partial = renderTaskListCheckpoint({
+      tasks: [base()],
+      notes: [],
+      brief: { motivation: '   ', process: '中间过程', spec: '规范化说明' },
+    })
+    expect(partial).toContain('### 任务形成过程')
+    expect(partial).toContain('### 任务的规范化说明')
+    expect(partial).not.toContain('### 用户的原始需求')
+    expect(partial).not.toContain('### 为什么要做这个任务')
+    expect(partial).not.toContain('未提供')
+    const allBlank = renderTaskListCheckpoint({ tasks: [base()], notes: [], brief: { motivation: '  ', originalRequirement: '' } })
+    expect(allBlank).not.toContain('## 需求背景 / 形成过程')
+    const none = renderTaskListCheckpoint({ tasks: [base()], notes: [] })
+    expect(none).not.toContain('## 需求背景 / 形成过程')
+  })
+
+  it('brief 多行文本原样保留；确定性', () => {
+    const t1 = renderTaskListCheckpoint({ tasks: [base()], notes: [], brief: { originalRequirement: '第一行\n第二行' } })
+    expect(t1).toContain('第一行\n第二行')
+    const t2 = renderTaskListCheckpoint({ tasks: [base()], notes: [], brief: { originalRequirement: '第一行\n第二行' } })
+    expect(t1).toBe(t2)
+  })
+
   it('一句目标过长截断；确定性', () => {
     const long = 'x'.repeat(300)
     const t1 = renderTaskListCheckpoint({ tasks: [base({ body: long })], notes: [] })
@@ -307,6 +354,29 @@ describe('tool_lands_handoff — 按压缩事务协议落地', () => {
     expect(rendered[0]!.text).toContain('已交接 3 个节点、任务 2 条')
     expect(rendered[0]!.text).not.toContain('## 任务')
     expect(rendered[0]!.text).not.toContain('# 交接单')
+    // 不传 brief：没有背景一节（行为不变）
+    expect(text).not.toContain('## 需求背景')
+  })
+
+  it('brief 四点随交接单落地：checkpoint 里渲染「需求背景 / 形成过程」，缺的分点省略', async () => {
+    const { records } = await makeDeps()
+    const s = makeSession([
+      { type: 'system/message' }, { type: 'turn/start' }, { type: 'user/message' }, { type: 'assistant/message' }, { type: 'turn/end' },
+      { type: 'turn/start' }, { type: 'user/message' }, { type: 'tool/call' },
+    ])
+    const tool = buildCompactTool({ records, uuid: () => 'u', balancedBefore: alwaysBalanced })
+    const result = (await tool.execute({
+      rootSessionId: 'root-1',
+      brief: { originalRequirement: '原始需求一句话', spec: '规范化说明一句话' },
+    }, EXEC(s))) as Record<string, unknown>
+    const text = result.checkpoint as string
+    expect(text).toContain('## 需求背景 / 形成过程')
+    expect(text).toContain('### 用户的原始需求')
+    expect(text).toContain('原始需求一句话')
+    expect(text).toContain('### 任务的规范化说明')
+    expect(text).toContain('规范化说明一句话')
+    expect(text).not.toContain('### 为什么要做这个任务')
+    expect(text).not.toContain('### 任务形成过程')
   })
 
   it('反复交接：旧交接单连同它之前的对话一并被取代，sinceCheckpointSeq 带回旧交接单 seq', async () => {
@@ -329,6 +399,9 @@ describe('tool_lands_handoff — 按压缩事务协议落地', () => {
     await expect(tool.execute({ notes: [] }, EXEC(s))).rejects.toMatchObject({ code: 'INVALID_INPUT' })
     await expect(tool.execute({ rootSessionId: 'r', notes: 'x' }, EXEC(s))).rejects.toMatchObject({ code: 'INVALID_INPUT' })
     await expect(tool.execute({ rootSessionId: 'r', notes: [1] }, EXEC(s))).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    await expect(tool.execute({ rootSessionId: 'r', brief: 'x' }, EXEC(s))).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    await expect(tool.execute({ rootSessionId: 'r', brief: { spec: 1 } }, EXEC(s))).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    await expect(tool.execute({ rootSessionId: 'r', brief: [] }, EXEC(s))).rejects.toMatchObject({ code: 'INVALID_INPUT' })
     await expect(tool.execute({ rootSessionId: 'r' }, { agent: {} })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
     await expect(tool.execute({ rootSessionId: 'r' }, {})).rejects.toMatchObject({ code: 'INVALID_INPUT' })
     expect(s.appended).toHaveLength(0)

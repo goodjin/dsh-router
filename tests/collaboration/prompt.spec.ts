@@ -98,6 +98,10 @@ describe('routerPrompt — Router 视角的手册文本', () => {
     expect(routerPrompt).toMatch(/交接之前先把关键决策写进任务描述/)
     expect(routerPrompt).toContain('compacted:false')
     expect(routerPrompt).toContain('不需要重新组队')
+    // 需求背景四点（brief）：能写就写、不掌握可留空
+    expect(routerPrompt).toContain('brief')
+    expect(routerPrompt).toContain('需求背景四点')
+    expect(routerPrompt).toMatch(/不强求四点全有/)
     expect(routerPrompt).not.toContain('任务列表检查点')
     expect(routerPrompt).not.toContain('上一次压缩以来')
   })

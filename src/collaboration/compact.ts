@@ -176,6 +176,43 @@ export interface TaskLineInput {
   latestReportTitle?: string | undefined
 }
 
+/** 需求背景四点说明（可选；能写就写，不掌握可留空/不写，不强求四点全有）。 */
+export interface HandoffBrief {
+  /** 用户的原始需求是什么。 */
+  originalRequirement?: string
+  /** 有没有说过为什么要做这个任务。 */
+  motivation?: string
+  /** 中间经过了什么样的大致过程，形成了这个任务。 */
+  process?: string
+  /** 这个任务的规范化说明是什么。 */
+  spec?: string
+}
+
+/** 四点的固定小节标题（渲染顺序）。 */
+const BRIEF_SECTIONS: ReadonlyArray<{ key: keyof HandoffBrief; heading: string }> = [
+  { key: 'originalRequirement', heading: '### 用户的原始需求' },
+  { key: 'motivation', heading: '### 为什么要做这个任务' },
+  { key: 'process', heading: '### 任务形成过程' },
+  { key: 'spec', heading: '### 任务的规范化说明' },
+]
+
+/**
+ * 渲染「需求背景 / 形成过程」一节。优雅降级：没提供的分点直接省略；
+ * 四点都没有（含整段没传）就整节省略，不报错、不留空壳。
+ */
+function renderBriefSection(brief: HandoffBrief | undefined): string[] {
+  const parts: string[] = []
+  for (const { key, heading } of BRIEF_SECTIONS) {
+    const value = brief?.[key]
+    if (typeof value !== 'string') continue
+    const trimmed = value.trim()
+    if (trimmed === '') continue
+    parts.push(heading, trimmed)
+  }
+  if (parts.length === 0) return []
+  return ['## 需求背景 / 形成过程', ...parts]
+}
+
 /** 一句话目标：正文第一个非空行，过长截断。 */
 function gist(body: string, max = 120): string {
   for (const line of body.split('\n')) {
@@ -189,10 +226,12 @@ function gist(body: string, max = 120): string {
 /**
  * 渲染交接单正文。确定性纯函数：相同记录 → 逐字相同。
  * 子任务挂在父任务下缩进；根任务按创建序。取代旧对话的说明是统一措辞，不区分首次/再次交接。
+ * brief（需求背景四点）可选：能写就写，不掌握可留空/不写。
  */
 export function renderTaskListCheckpoint(input: {
   tasks: ReadonlyArray<TaskLineInput>
   notes: ReadonlyArray<string>
+  brief?: HandoffBrief | undefined
 }): string {
   const tasks = [...input.tasks].sort((left, right) => left.createdAt - right.createdAt)
   const byParent = new Map<string | undefined, TaskLineInput[]>()
@@ -217,12 +256,14 @@ export function renderTaskListCheckpoint(input: {
   }
   const taskLines = roots.flatMap((task) => renderTask(task, 0))
   const notes = input.notes.map((note) => note.trim()).filter((note) => note !== '')
+  const briefLines = renderBriefSection(input.brief)
   return [
     SUMMARY_OPEN_TAG,
     '# 交接单',
     '这是前一段对话的交接单，取代了之前全部对话（含更早的交接单）。',
     '把它当作已确立的背景，不要复述、不要确认；直接从后面的消息继续。',
     '',
+    ...(briefLines.length > 0 ? [...briefLines, ''] : []),
     `## 任务（共 ${String(tasks.length)} 条）`,
     ...(taskLines.length === 0 ? ['（没有任务记录）'] : taskLines),
     '',
@@ -269,7 +310,7 @@ export function buildCompactTool(deps: {
     description:
       '自交接（自己交给自己）：把本会话此前的全部工作对话（含更早的交接单）一次性替换成一份**交接单**（主会话用；由你决定何时调）。' +
       '范围：旧交接单一并被取代，当前这轮（含本次调用）一个字不动；工具调用/结果不会被切开。' +
-      '内容：从工作记录生成的任务列表（每条任务的状态、一句目标、子会话、最近报告；子任务挂在父任务下）+ 你用 notes 附上的关键决策 / 未决事项。' +
+      '内容：从工作记录生成的任务列表（每条任务的状态、一句目标、子会话、最近报告；子任务挂在父任务下）+ 需求背景四点（brief：用户的原始需求 / 为什么要做 / 任务形成过程 / 任务的规范化说明——能写就写、不掌握可留空，不强求四点全有）+ 你用 notes 附上的关键决策 / 未决事项。' +
       '它不花一次模型调用、不调宿主摘要器；被换掉的对话被这份交接单原位取代，之后每步都能看到。' +
       '调完同一会话继续：会话 ID、rootSessionId、子会话树、工作记录都不变，不需要重新组队。' +
       '什么时候调：历史很长、要开新阶段、上下文快满时；连续几轮拷问/讨论尘埃落定之后也可以——可反复调，每次都是把此前全部历史加旧交接单换成新的一份。' +
@@ -284,6 +325,19 @@ export function buildCompactTool(deps: {
           type: 'array',
           items: { type: 'string' },
           description: '可选：关键决策 / 发现 / 用户纠正 / 未决事项，每条一句。记录里没有的对话结论靠它带走。',
+        },
+        brief: {
+          type: 'object',
+          additionalProperties: false,
+          description:
+            '可选：需求背景四点说明，写进交接单「需求背景 / 形成过程」一节。' +
+            '能写就写、不掌握可留空（不写），不强求四点全有；哪点留空哪点就不出现，整份不传则整节省略。',
+          properties: {
+            originalRequirement: { type: 'string', description: '用户的原始需求是什么（可留空）' },
+            motivation: { type: 'string', description: '有没有说过为什么要做这个任务（可留空）' },
+            process: { type: 'string', description: '中间经过了什么样的大致过程，形成了这个任务（可留空）' },
+            spec: { type: 'string', description: '这个任务的规范化说明是什么（可留空）' },
+          },
         },
       },
       required: ['rootSessionId'],
@@ -330,6 +384,23 @@ export function buildCompactTool(deps: {
       if (!Array.isArray(notes) || notes.some((note) => typeof note !== 'string')) {
         throw new CollaborationError('INVALID_INPUT', 'notes 必须是字符串数组')
       }
+      let brief: HandoffBrief | undefined
+      if (a.brief !== undefined) {
+        const raw = a.brief
+        if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+          throw new CollaborationError('INVALID_INPUT', 'brief 必须是对象（四个可选字符串字段）')
+        }
+        const source = raw as Record<string, unknown>
+        const parsed: HandoffBrief = {}
+        for (const key of ['originalRequirement', 'motivation', 'process', 'spec'] as const) {
+          const value = source[key]
+          if (value !== undefined && typeof value !== 'string') {
+            throw new CollaborationError('INVALID_INPUT', `brief.${key} 必须是字符串（不掌握就留空或不写）`)
+          }
+          if (typeof value === 'string') parsed[key] = value
+        }
+        brief = parsed
+      }
       const session = sessionOf(exec)
       const range = findCompactRange(session, balancedBefore)
       if (range === null) {
@@ -361,7 +432,7 @@ export function buildCompactTool(deps: {
           latestReportTitle: latest?.title,
         })
       }
-      const text = renderTaskListCheckpoint({ tasks: lines, notes: notes as string[] })
+      const text = renderTaskListCheckpoint({ tasks: lines, notes: notes as string[], brief })
 
       // 按宿主压缩事务协议落地：start 锁 → 交接单（原位取代）→ end 释放。
       const compactionId = CompactionId(uuid())
