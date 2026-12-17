@@ -1,6 +1,6 @@
 /**
- * 角色 md 文件的三段结构（角色围栏 / 职责正文 / 候选围栏）：字节、往返、坏围栏、
- * 保存保留/清空、ID 派生，以及预置升级只看职责正文。
+ * 角色 md 文件结构（角色围栏 / 职责正文）与派发候选：字节、往返、坏围栏、
+ * 旧候选围栏剔除，以及预置升级只看职责正文。
  */
 
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -31,8 +31,8 @@ async function makeStore(): Promise<{ store: RoleStore; rolesDir: string }> {
 const START = '<!-- dsh-router:models -->'
 const END = '<!-- /dsh-router:models -->'
 
-describe('role models fence', () => {
-  it('无候选围栏：职责正文等于正文段，models 缺省；save 不写候选标记', async () => {
+describe('旧候选围栏剔除（候选模型已退役，派发按能力级别选模型）', () => {
+  it('无候选围栏：职责正文等于正文段；save 不写候选标记', async () => {
     const { store, rolesDir } = await makeStore()
     const duty = '第一行\n第二行'
     const saved = await store.save({ name: '执行者', description: duty })
@@ -40,103 +40,54 @@ describe('role models fence', () => {
     expect(text).toContain(ROLE_FENCE_START)
     expect(text.endsWith(duty)).toBe(true)
     expect(saved.description).toBe(duty)
-    expect(saved.models).toBeUndefined()
     const read = await store.read('执行者')
     expect(read.description).toBe(duty)
-    expect(read.models).toBeUndefined()
     expect(text).not.toContain('dsh-router:models')
   })
 
-  it('有围栏：职责切片不含标记和 JSON，往返稳定，存 trim 后的值', async () => {
+  it('读到旧候选围栏：整段剔除，职责正文不含标记与候选行；保存后围栏消失', async () => {
     const { store, rolesDir } = await makeStore()
-    const saved = await store.save({
-      name: '执行者',
-      description: '职责正文',
-      models: [{ provider: ' deepseek ', model: ' deepseek-chat ' }],
-    })
-    const text = await readFile(join(rolesDir, `${saved.id}.md`), 'utf8')
-    const parsed = parseRoleDocument(saved.id, text)
+    const saved = await store.save({ name: '执行者', description: '职责正文' })
+    const path = join(rolesDir, `${saved.id}.md`)
+    const fence = `<!-- dsh-router:role -->\n${JSON.stringify({ id: saved.id, name: '执行者' })}\n<!-- /dsh-router:role -->\n`
+    const legacy = `${fence}职责正文\n${START}\n{"provider":"deepseek","model":"deepseek-chat"}\n${END}\n`
+    await writeFile(path, legacy, 'utf8')
+    const parsed = parseRoleDocument(saved.id, legacy)
     expect(parsed.id).toBe(saved.id)
     expect(parsed.name).toBe('执行者')
     expect(parsed.description).toBe('职责正文\n')
     expect(parsed.description).not.toContain('dsh-router:models')
     expect(parsed.description).not.toContain('deepseek')
-    expect(parsed.models).toEqual([{ provider: 'deepseek', model: 'deepseek-chat' }])
-    expect(serializeRoleFile({ id: saved.id, name: '执行者', description: parsed.description, models: parsed.models })).toBe(text)
-    const again = await store.save({ id: saved.id, name: '执行者', description: parsed.description, models: parsed.models })
-    expect(await readFile(join(rolesDir, `${saved.id}.md`), 'utf8')).toBe(text)
-    expect(again.models).toEqual(parsed.models)
+    // 再次保存（如升级职责）会写出无候选围栏的新格式。
+    const again = await store.save({ id: saved.id, name: '执行者', description: parsed.description })
+    expect(await readFile(path, 'utf8')).not.toContain(START)
+    expect(again.description).toBe(parsed.description)
   })
 
-  it('坏围栏在 read 逐行容错（带 modelsIssue），save 仍严格拒绝', async () => {
+  it('坏围栏（缺结束标记/坏 JSON 行）也整段剔除，不抛、不进职责', async () => {
     const { store, rolesDir } = await makeStore()
-    const saved = await store.save({ name: '执行者', description: '原职责', models: [{ provider: 'p', model: 'm' }] })
+    const saved = await store.save({ name: '执行者', description: '原职责' })
     const path = join(rolesDir, `${saved.id}.md`)
-    const before = await readFile(path, 'utf8')
-    // 逐行容错：缺结束标记（围栏延伸到文末）、围栏内坏行（非法 JSON / 坏条目 / 空围栏）
-    // 均按「无候选 + modelsIssue 说明」返回，不抛；结束标记之后的多余内容照旧丢弃、围栏正常解析。
-    // （read 靠角色围栏的 name 匹配，故坏文本都保留角色围栏。）
     const fence = `<!-- dsh-router:role -->\n${JSON.stringify({ id: saved.id, name: '执行者' })}\n<!-- /dsh-router:role -->\n`
     const broken = [
-      `${before}尾部`, // 有效文档后拖尾：照旧解析
-      `${fence}职责\n<!-- dsh-router:models -->\n{`, // 缺结束标记：围栏延伸到文末，空围栏带 issue
-      `${fence}职责\n<!-- dsh-router:models -->\n{"provider":"p"}\n<!-- /dsh-router:models -->\n`, // 缺 model
-      `${fence}职责\n<!-- dsh-router:models -->\n{"provider":" ","model":"m"}\n<!-- /dsh-router:models -->\n`, // 空 provider
-      `${fence}职责\n<!-- dsh-router:models -->\n{"provider":"p","model":"m","extra":1}\n<!-- /dsh-router:models -->\n`, // extra 字段
-      `${fence}职责\n<!-- dsh-router:models -->\n[]\n<!-- /dsh-router:models -->\n`, // 空围栏
-      `${fence}职责\n<!-- dsh-router:models -->\n{"provider":"p","model":"m"}\n<!-- /dsh-router:models -->\n多余\n`, // 结束标记后多余内容：丢弃，围栏正常
+      `${fence}职责\n${START}\n{`, // 缺结束标记：围栏延伸到文末
+      `${fence}职责\n${START}\n{"provider":"p"}\n${END}\n`, // 围栏内坏行
+      `${fence}职责\n${START}\n[]\n${END}\n尾部多余\n`, // 结束标记后多余内容
     ]
-    await writeFile(path, broken[0]!, 'utf8')
-    expect((await store.read('执行者')).modelsIssue).toBeUndefined()
-    const withIssue = broken.slice(1, 6) // 缺结束标记 / 缺 model / 空 provider / extra 字段 / 空围栏
-    for (const text of withIssue) {
+    for (const text of broken) {
       await writeFile(path, text, 'utf8')
-      const parsed = await store.read('执行者')
-      expect(parsed.modelsIssue).toBeTruthy() // 逐行容错的说明
+      const read = await store.read('执行者')
+      expect(read.description).toBe('职责\n')
+      expect(read.description).not.toContain('dsh-router:models')
     }
-    // 结束标记之后的多余内容照旧丢弃、围栏正常解析（无 issue）。
-    await writeFile(path, broken[6]!, 'utf8')
-    expect((await store.read('执行者')).modelsIssue).toBeUndefined()
-    await writeFile(path, before, 'utf8')
-    for (const models of [null, 'x', [{ provider: 'p' }], [{ provider: ' ', model: 'm' }], [{ provider: 'p', model: 'm', extra: 1 }]]) {
-      await expect(store.save({ id: saved.id, name: '执行者', description: '改了', models })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
-      expect(await readFile(path, 'utf8')).toBe(before)
-    }
+    await writeFile(path, fence + '原职责', 'utf8')
   })
 
-  it('形状合法但不在清单里的 id 可以保存；存储不去重', async () => {
-    const { store } = await makeStore()
-    const models = [
-      { provider: 'not-registered', model: 'no-such' },
-      { provider: 'not-registered', model: 'no-such' },
-    ]
-    const saved = await store.save({ name: '执行者', description: '职责', models })
-    expect(saved.models).toEqual(models)
-    expect((await store.read('执行者')).models).toEqual(models)
-  })
-
-  it('models 缺省保留旧候选；models: [] 清空且文件不再含标记', async () => {
-    const { store, rolesDir } = await makeStore()
-    const saved = await store.save({ name: '执行者', description: '旧', models: [{ provider: 'p', model: 'm' }] })
-    const kept = await store.save({ id: saved.id, name: '执行者', description: '新职责' })
-    expect(kept.models).toEqual([{ provider: 'p', model: 'm' }])
-    expect(kept.description).not.toContain('dsh-router:models')
-    const cleared = await store.save({ id: saved.id, name: '执行者', description: '只剩职责', models: [] })
-    expect(cleared.models).toBeUndefined()
-    const text = await readFile(join(rolesDir, `${saved.id}.md`), 'utf8')
-    expect(text.endsWith('只剩职责')).toBe(true)
-    expect(text).not.toContain(START)
-    expect(text).not.toContain(END)
-  })
-
-  it('一个坏围栏不再拖垮 list：坏文件带 modelsIssue 返回，其余照常', async () => {
+  it('一个坏文件不再拖垮 list：其余角色照常', async () => {
     const { store, rolesDir } = await makeStore()
     await store.save({ name: '完好', description: '职责' })
-    await writeFile(join(rolesDir, '损坏.md'), `职责\n${START}\n{\n`, 'utf8')
+    await writeFile(join(rolesDir, '损坏.md'), '职责\n{坏json', 'utf8')
     const list = await store.list()
-    const broken = list.find((r) => r.name === '损坏')
-    expect(broken).toBeDefined()
-    expect(broken!.modelsIssue).toBeTruthy()
     expect(list.find((r) => r.name === '完好')).toBeDefined()
   })
 
@@ -167,11 +118,11 @@ describe('role models fence', () => {
 })
 
 describe('seedPresetRoles 与围栏', () => {
-  it('正文等于历史文本就升级（只看正文，忽略围栏）；带候选也照升，候选保留', async () => {
+  it('正文等于历史文本就升级（只看正文，忽略围栏）', async () => {
     const historical = HISTORICAL_PRESET_DESCRIPTIONS['执行者']![0]!
-    const saved: Array<{ id?: string; name: string; description: string; models?: unknown }> = []
+    const saved: Array<{ id?: string; name: string; description: string }> = []
     const roles: RoleTemplate[] = [
-      { id: 'zhixing-1a2b3c', name: '执行者', description: historical, models: [{ provider: 'p', model: 'm' }] },
+      { id: 'zhixing-1a2b3c', name: '执行者', description: historical },
     ]
     const store: Pick<RoleStore, 'list' | 'save' | 'remove'> = {
       list: async () => roles,
@@ -182,12 +133,11 @@ describe('seedPresetRoles 与围栏', () => {
       remove: async () => true,
     }
     await seedPresetRoles(store)
-    // 升级带同一个 ID（路径不变），且不带 models（候选保留）。
+    // 升级带同一个 ID（路径不变）。
     const executorSaves = saved.filter((input) => input.name === '执行者')
     expect(executorSaves).toHaveLength(1)
     expect(executorSaves[0]!.id).toBe('zhixing-1a2b3c')
     expect(executorSaves[0]!.description).not.toBe(historical)
-    expect('models' in executorSaves[0]!).toBe(false)
   })
 
   it('正文等于历史文本仍升级，写出的文件没有候选围栏', async () => {
@@ -199,7 +149,6 @@ describe('seedPresetRoles 与围栏', () => {
     const text = await readFile(join(rolesDir, `${saved.id}.md`), 'utf8')
     expect(text.endsWith(latest)).toBe(true)
     expect(text).not.toContain('dsh-router:models')
-    expect((await store.read('执行者')).models).toBeUndefined()
   })
 
   it('用户改过的职责仍不覆盖', async () => {
@@ -316,7 +265,6 @@ describe('角色围栏与 ID 派生', () => {
     expect(parsed.id).toBe(id)
     expect(parsed.name).toBe('执行者')
     expect(parsed.description).toBe('职责正文')
-    expect(parsed.models).toBeUndefined()
     // 旧格式：没有角色围栏 → id/name 缺省，职责就是全部字节。
     const legacy = parseRoleDocument('旧角色', '旧职责\n')
     expect(legacy.id).toBeUndefined()

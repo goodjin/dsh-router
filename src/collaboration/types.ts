@@ -62,16 +62,10 @@ export interface SavedRecord {
   path: string
 }
 
-/** 角色的一个有序候选模型。保存值是 trim 后的非空字符串。 */
-export interface RoleModelCandidate {
-  provider: string
-  model: string
-}
-
 /**
  * 角色模板：一个角色一个 md 文件。文件名 = 角色 ID（稳定，不随名称变）。
- * name 是角色名（可变，改名只改文件内容、路径不动）；description 是职责正文切片；
- * models 缺省表示文件里没有合法围栏。不持久化空数组。
+ * name 是角色名（可变，改名只改文件内容、路径不动）；description 是职责正文。
+ * 候选模型围栏已退役（派发按能力级别选模型），角色文件只存围栏 + 职责正文。
  */
 export interface RoleTemplate {
   /** 角色 ID（=md 文件名主干）。一经分配不再变化，改名也不变。 */
@@ -79,9 +73,6 @@ export interface RoleTemplate {
   /** 角色名（可改；全局唯一）。 */
   name: string
   description: string
-  models?: RoleModelCandidate[]
-  /** 候选围栏有坏行（缺结束标记/坏 JSON/坏条目）时的一句说明；正常时缺省（解析容错）。 */
-  modelsIssue?: string
 }
 
 /** 工作记录存储：模型主导读写，文件是唯一事实源，无全局索引/Markdown 副本。 */
@@ -106,10 +97,8 @@ export interface RoleStore {
    * 保存角色。带 id = 按该 ID 更新（改名只改文件内容、文件路径不动）；
    * 不带 id = 新建（按名称派生确定性 ID）。
    * 名称全局唯一：与别的角色重名整次拒绝（INVALID_INPUT），不静默产生两个同名角色。
-   * models 缺省保留盘上已有候选；models 为数组则整次校验后写入
-   * （空数组清空围栏）。形状不合法整次拒绝且不写文件。
    */
-  save(input: { id?: string; name: string; description: string; models?: unknown }): Promise<RoleTemplate>
+  save(input: { id?: string; name: string; description: string }): Promise<RoleTemplate>
   /**
    * 按角色名或 ID 删除角色模板文件；不存在时静默返回 false。只给「退役预置角色」用：
    * 职责正文仍等于某版预置文本（= 用户没改过）才删，用户改过的永不动。

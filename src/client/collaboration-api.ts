@@ -5,7 +5,7 @@
  *   listRecords(rootSessionId, query?) → WorkRecord[]
  *   readRecord(rootSessionId, taskId, recordId) → SavedRecord
  *   listRoles() → RoleTemplate[]
- *   saveRole({id?,name,description,models?}) → RoleTemplate（带 id 按 ID 更新；models 缺省不写入请求体）
+ *   saveRole({id?,name,description}) → RoleTemplate（带 id 按 ID 更新）
  *   listModelCatalog() → 已注册模型清单（GET /models）
  *   readRouterPrompt() / saveRouterPrompt(text) → Router 手册（GET/PUT /prompt）
  *
@@ -15,7 +15,7 @@
  * 引入新类型（types.ts 零 node 依赖），不 bundle node:path/fs/oldcore。
  */
 
-import type { RecordQuery, RoleModelCandidate, RoleTemplate, SavedRecord, WorkRecord } from '../collaboration/types.ts'
+import type { RecordQuery, RoleTemplate, SavedRecord, WorkRecord } from '../collaboration/types.ts'
 
 /** 宿主路由前缀（与 src/collaboration/routes.ts 逐字对齐；此处重复字符串，避免客户端 import 宿主 node 模块）。 */
 export const COLLABORATION_API_RECORDS_PATH = '/router/collaboration/records'
@@ -138,7 +138,7 @@ export interface CollaborationApi {
   listRecords(rootSessionId: string, query?: RecordQuery): Promise<WorkRecord[]>
   readRecord(rootSessionId: string, taskId: string, recordId: string): Promise<SavedRecord>
   listRoles(): Promise<RoleTemplate[]>
-  saveRole(input: { id?: string; name: string; description: string; models?: RoleModelCandidate[] }): Promise<RoleTemplate>
+  saveRole(input: { id?: string; name: string; description: string }): Promise<RoleTemplate>
   listModelCatalog(): Promise<CollaborationModelCatalog>
   readModelLevels(): Promise<CollaborationModelLevelsSnapshot>
   /** 设一个模型的能力级别（对全 provider 生效）；level=null 恢复预填/默认。 */
@@ -270,13 +270,12 @@ export function createCollaborationApi(deps: CollaborationApiDeps = {}): Collabo
       return body as RoleTemplate[]
     },
 
-    async saveRole(input: { id?: string; name: string; description: string; models?: RoleModelCandidate[] }): Promise<RoleTemplate> {
+    async saveRole(input: { id?: string; name: string; description: string }): Promise<RoleTemplate> {
       // 带 id = 按该角色 ID 更新（改名只改内容、文件路径不动）；不带 id = 新建。
-      const payload: { id?: string; name: string; description: string; models?: RoleModelCandidate[] } =
+      const payload: { id?: string; name: string; description: string } =
         input.id !== undefined && input.id !== ''
           ? { id: input.id, name: input.name, description: input.description }
           : { name: input.name, description: input.description }
-      if (input.models !== undefined) payload.models = input.models
       const body = await request(COLLABORATION_API_ROLES_PATH, {
         method: 'POST',
         headers: { accept: 'application/json', 'content-type': 'application/json' },

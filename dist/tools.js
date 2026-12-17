@@ -2310,23 +2310,7 @@ const SAVED_RECORD_SCHEMA = {
 	},
 	required: ["record", "path"]
 };
-/** 角色候选模型。 */
-const ROLE_MODEL_SCHEMA = {
-	type: "object",
-	additionalProperties: false,
-	properties: {
-		provider: {
-			type: "string",
-			description: "提供方 id"
-		},
-		model: {
-			type: "string",
-			description: "模型 id"
-		}
-	},
-	required: ["provider", "model"]
-};
-/** 角色模板 schema。models 可选：缺省表示没有候选围栏。 */
+/** 角色模板 schema。 */
 const ROLE_TEMPLATE_SCHEMA = {
 	type: "object",
 	additionalProperties: false,
@@ -2341,12 +2325,7 @@ const ROLE_TEMPLATE_SCHEMA = {
 		},
 		description: {
 			type: "string",
-			description: "职责说明（不含候选围栏）"
-		},
-		models: {
-			type: "array",
-			description: "有序候选模型。省略表示文件里没有围栏。",
-			items: ROLE_MODEL_SCHEMA
+			description: "职责说明"
 		}
 	},
 	required: [
@@ -2689,7 +2668,7 @@ function buildCollaborationTools(deps) {
 		},
 		{
 			name: "router_role_save",
-			description: "创建或修改角色模板（按名 upsert：同名覆盖职责说明，角色 ID 与文件路径不变）。角色模板是职责文本，一个角色一个 md 文件（文件名 = 角色 ID），可直接手工编辑。带 id 时按该 ID 更新（改名只改内容）；名称全局唯一，与别的角色重名会报错。models 可选：省略则保留盘上已有候选；空数组清空候选。",
+			description: "创建或修改角色模板（按名 upsert：同名覆盖职责说明，角色 ID 与文件路径不变）。角色模板是职责文本，一个角色一个 md 文件（文件名 = 角色 ID），可直接手工编辑。带 id 时按该 ID 更新（改名只改内容）；名称全局唯一，与别的角色重名会报错。",
 			parameters: {
 				type: "object",
 				additionalProperties: false,
@@ -2709,11 +2688,6 @@ function buildCollaborationTools(deps) {
 						description: {
 							type: "string",
 							description: "职责说明"
-						},
-						models: {
-							type: "array",
-							description: "有序候选。省略保留已有候选；空数组清空。形状不合法整次拒绝。",
-							items: ROLE_MODEL_SCHEMA
 						}
 					},
 					required: ["name", "description"]
@@ -2728,25 +2702,21 @@ function buildCollaborationTools(deps) {
 				const input = asObject(asObject(args, "参数").input, "input");
 				const name$1 = asNonEmptyString(input.name, "name");
 				const description = typeof input.description === "string" ? input.description : "";
-				const models = Object.prototype.hasOwnProperty.call(input, "models") ? input.models : void 0;
 				const id = typeof input.id === "string" && input.id.trim() !== "" ? input.id.trim() : void 0;
 				if (id !== void 0) return roles.save({
 					id,
 					name: name$1,
-					description,
-					...models !== void 0 ? { models } : {}
+					description
 				});
 				const existing = (await roles.list()).find((role) => role.name === name$1);
 				if (existing !== void 0) return roles.save({
 					id: existing.id,
 					name: name$1,
-					description,
-					...models !== void 0 ? { models } : {}
+					description
 				});
 				return roles.save({
 					name: name$1,
-					description,
-					...models !== void 0 ? { models } : {}
+					description
 				});
 			}
 		},

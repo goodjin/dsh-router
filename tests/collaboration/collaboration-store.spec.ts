@@ -372,17 +372,16 @@ describe('saveRole — 共享同一 RoleStore 路径；失败显示并保留草�
     expect(store.get().saveError).toBeNull()
   })
 
-  it('saveRole 把 models 原样交给 api；清单失败不写 rolesError', async () => {
+  it('saveRole 入参原样交给 api（不再带 models）；清单失败不写 rolesError', async () => {
     const { api, setSaveRole } = scriptedApi()
-    let seen: { models?: unknown } | undefined
+    let seen: { name: string; description: string } | undefined
     setSaveRole(async (input) => {
       seen = input
       return { id: input.id ?? `id-${input.name}`, name: input.name, description: input.description }
     })
     const store = startCollaborationStore({ api })
-    const models = [{ provider: 'p', model: 'm' }]
-    expect(await store.saveRole({ name: '执行者', description: '职责', models })).toBe(true)
-    expect(seen?.models).toEqual(models)
+    expect(await store.saveRole({ name: '执行者', description: '职责' })).toBe(true)
+    expect(seen).toEqual({ name: '执行者', description: '职责' })
     const failing = {
       ...api,
       listModelCatalog: async () => { throw new Error('llm down') },

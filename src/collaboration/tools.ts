@@ -128,30 +128,14 @@ const SAVED_RECORD_SCHEMA = {
   required: ['record', 'path'],
 }
 
-/** 角色候选模型。 */
-const ROLE_MODEL_SCHEMA = {
-  type: 'object',
-  additionalProperties: false,
-  properties: {
-    provider: { type: 'string', description: '提供方 id' },
-    model: { type: 'string', description: '模型 id' },
-  },
-  required: ['provider', 'model'],
-}
-
-/** 角色模板 schema。models 可选：缺省表示没有候选围栏。 */
+/** 角色模板 schema。 */
 const ROLE_TEMPLATE_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   properties: {
     id: { type: 'string', description: '角色 ID（=md 文件名；稳定，不随名称变）' },
     name: { type: 'string', description: '角色名（可改；全局唯一）' },
-    description: { type: 'string', description: '职责说明（不含候选围栏）' },
-    models: {
-      type: 'array',
-      description: '有序候选模型。省略表示文件里没有围栏。',
-      items: ROLE_MODEL_SCHEMA,
-    },
+    description: { type: 'string', description: '职责说明' },
   },
   required: ['id', 'name', 'description'],
 }
@@ -435,8 +419,7 @@ export function buildCollaborationTools(deps: {
       description:
         '创建或修改角色模板（按名 upsert：同名覆盖职责说明，角色 ID 与文件路径不变）。' +
         '角色模板是职责文本，一个角色一个 md 文件（文件名 = 角色 ID），可直接手工编辑。' +
-        '带 id 时按该 ID 更新（改名只改内容）；名称全局唯一，与别的角色重名会报错。' +
-        'models 可选：省略则保留盘上已有候选；空数组清空候选。',
+        '带 id 时按该 ID 更新（改名只改内容）；名称全局唯一，与别的角色重名会报错。',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -449,11 +432,6 @@ export function buildCollaborationTools(deps: {
               id: { type: 'string', description: '角色 ID（可选；给了就按该 ID 更新，ID 与文件路径不变）' },
               name: { type: 'string', description: '角色名（非空；与别的角色重名会报错）' },
               description: { type: 'string', description: '职责说明' },
-              models: {
-                type: 'array',
-                description: '有序候选。省略保留已有候选；空数组清空。形状不合法整次拒绝。',
-                items: ROLE_MODEL_SCHEMA,
-              },
             },
             required: ['name', 'description'],
           },
@@ -466,17 +444,16 @@ export function buildCollaborationTools(deps: {
         const input = asObject(a.input, 'input')
         const name = asNonEmptyString(input.name, 'name')
         const description = typeof input.description === 'string' ? input.description : ''
-        const models = Object.prototype.hasOwnProperty.call(input, 'models') ? input.models : undefined
         const id = typeof input.id === 'string' && input.id.trim() !== '' ? input.id.trim() : undefined
         if (id !== undefined) {
-          return roles.save({ id, name, description, ...(models !== undefined ? { models } : {}) })
+          return roles.save({ id, name, description })
         }
         // 按名 upsert：找到同名角色就原地更新（ID 与文件路径不变），找不到才新建。
         const existing = (await roles.list()).find((role) => role.name === name)
         if (existing !== undefined) {
-          return roles.save({ id: existing.id, name, description, ...(models !== undefined ? { models } : {}) })
+          return roles.save({ id: existing.id, name, description })
         }
-        return roles.save({ name, description, ...(models !== undefined ? { models } : {}) })
+        return roles.save({ name, description })
       },
     },
     // 压缩工具放最后：与 COLLABORATION_TOOL_NAMES 的顺序一致。

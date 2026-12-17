@@ -17,7 +17,8 @@
  * 这里按 `data` 读，不要读顶层。
  */
 
-import type { RecordStore, RoleModelCandidate } from './types.ts'
+import type { RecordStore } from './types.ts'
+import type { RoleModelCandidate } from './role-models.ts'
 import {
   breakerKey,
   clearBreaker,

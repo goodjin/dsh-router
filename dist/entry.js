@@ -450,11 +450,11 @@ function createRecordStore(dataDir, deps = {}) {
 
 //#endregion
 //#region src/collaboration/role-models.ts
-const MODEL_FENCE_START = "<!-- dsh-router:models -->";
-const MODEL_FENCE_END = "<!-- /dsh-router:models -->";
 /** 角色元数据围栏：记 id 与 name（文件名是 id，name 可变）。 */
 const ROLE_FENCE_START = "<!-- dsh-router:role -->";
 const ROLE_FENCE_END = "<!-- /dsh-router:role -->";
+/** 已退役的候选模型围栏标记：读到就整段剔除，不再解析、不报错。 */
+const LEGACY_MODEL_FENCE_START = "<!-- dsh-router:models -->";
 /**
 * 按角色原始名称派生稳定 ID：同一名称永远得到同一 ID（改名不变）。
 * 形式是「名字的可读片段 + 名称哈希前 6 位」——可读片段方便用户认文件，
@@ -490,25 +490,17 @@ function linesOf(text) {
 	return lines;
 }
 function invalid(name$1, detail) {
-	return new CollaborationError("INVALID_INPUT", `角色 ${name$1} 的候选模型围栏无效：${detail}`);
+	return new CollaborationError("INVALID_INPUT", `角色 ${name$1} 的文档无效：${detail}`);
 }
-function parseCandidate(name$1, value, where) {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) throw new CollaborationError("INVALID_INPUT", `角色 ${name$1} 的候选模型无效：${where} 必须是对象`);
-	const record = value;
-	if (Object.keys(record).length !== 2 || !Object.prototype.hasOwnProperty.call(record, "provider") || !Object.prototype.hasOwnProperty.call(record, "model")) throw new CollaborationError("INVALID_INPUT", `角色 ${name$1} 的候选模型无效：${where} 只能有 provider 与 model`);
-	const provider = record.provider;
-	const model = record.model;
-	if (typeof provider !== "string" || provider.trim() === "") throw new CollaborationError("INVALID_INPUT", `角色 ${name$1} 的候选模型无效：${where}.provider 必须是 trim 后的非空字符串`);
-	if (typeof model !== "string" || model.trim() === "") throw new CollaborationError("INVALID_INPUT", `角色 ${name$1} 的候选模型无效：${where}.model 必须是 trim 后的非空字符串`);
-	return {
-		provider: provider.trim(),
-		model: model.trim()
-	};
-}
-/** 保存入参里的 models。空数组合法（清空）。非数组、坏条目整次拒绝。 */
-function validateRoleModels(name$1, raw) {
-	if (!Array.isArray(raw)) throw new CollaborationError("INVALID_INPUT", `角色 ${name$1} 的候选模型无效：models 必须是数组`);
-	return raw.map((item, index) => parseCandidate(name$1, item, `models[${index}]`));
+/**
+* 剔除已退役的候选模型围栏：从起始标记行到结束标记行（含）整段删掉；
+* 缺结束标记时延伸到文件末尾。围栏行不是职责文本，不进 description。
+*/
+function stripLegacyModelsFence(text) {
+	const lines = linesOf(text);
+	const startIndex = lines.findIndex((line) => line.text === LEGACY_MODEL_FENCE_START);
+	if (startIndex < 0) return text;
+	return text.slice(0, lines[startIndex].start);
 }
 /** 读角色文件字节。fileBase 是文件名主干（新格式是 id，旧格式是角色名）。 */
 function parseRoleDocument(fileBase, text) {
@@ -535,76 +527,20 @@ function parseRoleDocument(fileBase, text) {
 		name$1 = record.name.trim();
 		body = roleEnd + 1 < lines.length ? text.slice(lines[roleEnd + 1].start) : "";
 	}
-	const { description, models, modelsIssue } = parseModelsSection(fileBase, body);
-	if (id === void 0) return {
-		description,
-		models,
-		modelsIssue
-	};
+	const description = stripLegacyModelsFence(body);
+	if (id === void 0) return { description };
 	return {
 		id,
 		name: name$1,
-		description,
-		models,
-		modelsIssue
+		description
 	};
 }
 /**
-* 正文段与候选围栏。**逐行容错**（角色围栏坏不让整个角色库读不出来，见 roles.ts 的逐文件容错）：
-* - 缺结束标记 → 围栏延伸到文件末尾（候选取到文末，正文 = 围栏开始行之前）；
-* - 围栏内空行 / 非法 JSON / 坏条目 → 跳过该行（个别行坏不拖垮其余候选）；
-* - 结束标记之后还有内容 → 该内容不进职责正文（照旧丢弃）。
-* 三种情况都带 `modelsIssue` 一句说明（保存仍严格——validateRoleModels 整次拒绝）。
-*/
-function parseModelsSection(fileBase, text) {
-	const lines = linesOf(text);
-	const startIndex = lines.findIndex((line) => line.text === MODEL_FENCE_START);
-	if (startIndex < 0) return { description: text };
-	const start = lines[startIndex];
-	const endIndex = lines.findIndex((line, index) => index > startIndex && line.text === MODEL_FENCE_END);
-	const lastIndex = endIndex < 0 ? lines.length : endIndex;
-	const models = [];
-	const issues = [];
-	let badLines = 0;
-	for (let index = startIndex + 1; index < lastIndex; index++) {
-		const line = lines[index].text;
-		if (line.trim() === "") continue;
-		let parsed;
-		try {
-			parsed = JSON.parse(line);
-		} catch (error) {
-			badLines += 1;
-			issues.push(`第 ${index - startIndex} 行不是合法 JSON：${error instanceof Error ? error.message : String(error)}`);
-			continue;
-		}
-		try {
-			models.push(parseCandidate(fileBase, parsed, `models[${index - startIndex}]`));
-		} catch (error) {
-			badLines += 1;
-			issues.push(error instanceof Error ? error.message : String(error));
-		}
-	}
-	if (models.length === 0) issues.unshift("候选围栏为空或没有可解析的条目");
-	const modelsIssue = issues.length === 0 ? void 0 : `${fileBase} 的候选模型围栏有 ${badLines} 行无法解析（已跳过），读取时按这些候选继续；保存时会恢复严格校验：${issues.join("；")}`;
-	return {
-		description: text.slice(0, start.start),
-		models,
-		modelsIssue
-	};
-}
-/**
-* 写回文件字节。角色围栏在最前面（id + name）；无候选不写候选围栏。
-* 有候选时正文不以换行结尾就先补一个，再写独占一行的标记。
+* 写回文件字节。角色围栏在最前面（id + name），之后是职责正文。
 * 读出来的 description 再写回是稳定的。
 */
 function serializeRoleFile(input) {
-	const head = roleFenceBlock(input.id, input.name);
-	const body = input.description;
-	if (input.models === void 0 || input.models.length === 0) return `${head}${body}`;
-	return `${head}${body.endsWith("\n") ? body : `${body}\n`}${MODEL_FENCE_START}\n${input.models.map((candidate) => JSON.stringify({
-		provider: candidate.provider,
-		model: candidate.model
-	})).join("\n")}\n${MODEL_FENCE_END}\n`;
+	return `${roleFenceBlock(input.id, input.name)}${input.description}`;
 }
 
 //#endregion
@@ -1661,25 +1597,13 @@ async function atomicWrite$1(fs, target, content) {
 		throw new CollaborationError("IO_ERROR", `写入失败: ${target}`, { cause: error });
 	}
 }
-/** 对外模板：models 为空数组时不出现（与存储口径一致）；modelsIssue 有才出现。 */
+/** 对外模板。 */
 function toTemplate(file) {
-	if (file.models !== void 0 && file.models.length > 0) {
-		const template$1 = {
-			id: file.id,
-			name: file.name,
-			description: file.description,
-			models: file.models
-		};
-		if (file.modelsIssue !== void 0) template$1.modelsIssue = file.modelsIssue;
-		return template$1;
-	}
-	const template = {
+	return {
 		id: file.id,
 		name: file.name,
 		description: file.description
 	};
-	if (file.modelsIssue !== void 0) template.modelsIssue = file.modelsIssue;
-	return template;
 }
 /** 创建 RoleStore。dataDir 为插件数据根，内部拼一次 collaboration 命名空间。 */
 function createRoleStore(dataDir, deps = {}) {
@@ -1709,26 +1633,18 @@ function createRoleStore(dataDir, deps = {}) {
 			throw new CollaborationError("IO_ERROR", `角色模板读取失败: ${path}`, { cause: error });
 		}
 		const parsed = parseRoleDocument(base$1, text);
-		if (parsed.id !== void 0 && parsed.name !== void 0) {
-			const file = {
-				id: parsed.id,
-				name: parsed.name,
-				description: parsed.description,
-				legacy: false
-			};
-			if (parsed.models !== void 0) file.models = parsed.models;
-			if (parsed.modelsIssue !== void 0) file.modelsIssue = parsed.modelsIssue;
-			return file;
-		}
-		const legacy = {
+		if (parsed.id !== void 0 && parsed.name !== void 0) return {
+			id: parsed.id,
+			name: parsed.name,
+			description: parsed.description,
+			legacy: false
+		};
+		return {
 			id: base$1,
 			name: base$1,
 			description: parsed.description,
 			legacy: true
 		};
-		if (parsed.models !== void 0) legacy.models = parsed.models;
-		if (parsed.modelsIssue !== void 0) legacy.modelsIssue = parsed.modelsIssue;
-		return legacy;
 	};
 	/**
 	* 读出全部角色文件（不做名字映射，不排序）。**逐文件容错**（照搬 migrateToIds 的做法）：
@@ -1830,7 +1746,6 @@ function createRoleStore(dataDir, deps = {}) {
 		async save(input) {
 			const name$1 = validateRoleName(input.name);
 			if (typeof input.description !== "string") throw new CollaborationError("INVALID_INPUT", "description 必须是字符串");
-			const explicit = input.models === void 0 ? void 0 : validateRoleModels(name$1, input.models);
 			const wantedId = input.id === void 0 ? void 0 : validateRoleId(input.id);
 			return enqueue(async () => {
 				const files = await readAll();
@@ -1844,42 +1759,33 @@ function createRoleStore(dataDir, deps = {}) {
 						throw new CollaborationError("NOT_FOUND", `角色不存在: ${wantedId}`);
 					}
 					if (files.find((file) => file.id !== wantedId && file.name === name$1) !== void 0) throw new CollaborationError("INVALID_INPUT", `角色名称已被占用: ${name$1}`);
-					const models$1 = explicit !== void 0 ? explicit : target.models;
 					const content$1 = serializeRoleFile({
 						id: target.id,
 						name: name$1,
-						description: input.description,
-						models: models$1
+						description: input.description
 					});
 					await atomicWrite$1(fs, rolePath(target.id), content$1);
-					const saved$1 = {
+					return toTemplate({
 						id: target.id,
 						name: name$1,
 						description: input.description,
 						legacy: false
-					};
-					if (models$1 !== void 0) saved$1.models = models$1;
-					if (target.modelsIssue !== void 0) saved$1.modelsIssue = target.modelsIssue;
-					return toTemplate(saved$1);
+					});
 				}
 				if (files.find((file) => file.name === name$1) !== void 0) throw new CollaborationError("INVALID_INPUT", `角色名称已存在: ${name$1}`);
 				const id = uniqueId(takenIds, deriveRoleId(name$1));
-				const models = explicit ?? [];
 				const content = serializeRoleFile({
 					id,
 					name: name$1,
-					description: input.description,
-					models
+					description: input.description
 				});
 				await atomicWrite$1(fs, rolePath(id), content);
-				const saved = {
+				return toTemplate({
 					id,
 					name: name$1,
 					description: input.description,
 					legacy: false
-				};
-				if (models.length > 0) saved.models = models;
-				return toTemplate(saved);
+				});
 			});
 		},
 		async remove(key) {
@@ -2003,7 +1909,6 @@ function createRoleStore(dataDir, deps = {}) {
 					const check = parseRoleDocument(id, written);
 					if (check.id !== id || check.name !== name$1) throw new CollaborationError("IO_ERROR", `角色迁移后校验失败: ${name$1}`);
 					if (check.description !== entry.parsed.description) throw new CollaborationError("IO_ERROR", `角色迁移后职责正文不一致: ${name$1}`);
-					if (JSON.stringify(check.models ?? null) !== JSON.stringify(entry.parsed.models ?? null)) throw new CollaborationError("IO_ERROR", `角色迁移后候选不一致: ${name$1}`);
 					await fs.remove(join(rolesDir, entry.file));
 					ids.set(id, name$1);
 					migrated += 1;

@@ -111,25 +111,21 @@ describe('createCollaborationApi — 四条方法与默认同源 fetch', () => {
     expect(capture[0]!.init!.body).toBe(JSON.stringify({ name: '前端', description: 'UI' }))
   })
 
-  it('saveRole 传入 models（含空数组）时请求体带上；listModelCatalog 走 GET /models', async () => {
+  it('saveRole 请求体只含 name/description（候选模型已退役）；listModelCatalog 走 GET /models', async () => {
     const capture: Call[] = []
-    const models = [{ provider: 'deepseek', model: 'deepseek-chat' }]
     const api = createCollaborationApi({
       fetch: fakeFetch({
         responses: [
-          { body: { name: '前端', description: 'UI', models } },
           { body: { name: '前端', description: 'UI' } },
           { body: { unavailable: false, providers: [{ id: 'deepseek', name: 'DeepSeek', models: [{ id: 'deepseek-chat', name: 'Chat' }] }] } },
         ],
         capture,
       }),
     })
-    await api.saveRole({ name: '前端', description: 'UI', models })
-    expect(capture[0]!.init!.body).toBe(JSON.stringify({ name: '前端', description: 'UI', models }))
-    await api.saveRole({ name: '前端', description: 'UI', models: [] })
-    expect(capture[1]!.init!.body).toBe(JSON.stringify({ name: '前端', description: 'UI', models: [] }))
+    await api.saveRole({ name: '前端', description: 'UI' })
+    expect(capture[0]!.init!.body).toBe(JSON.stringify({ name: '前端', description: 'UI' }))
     const catalog = await api.listModelCatalog()
-    expect(capture[2]!.url).toBe(COLLABORATION_API_MODELS_PATH)
+    expect(capture[1]!.url).toBe(COLLABORATION_API_MODELS_PATH)
     expect(catalog.unavailable).toBe(false)
     expect(catalog.providers[0]!.models[0]!.id).toBe('deepseek-chat')
   })

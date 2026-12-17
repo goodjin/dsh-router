@@ -14,7 +14,7 @@
  */
 
 import type { CollaborationApi, CollaborationModelCatalog, CollaborationRoleProblem } from './collaboration-api.ts'
-import type { RoleModelCandidate, RoleTemplate, SavedRecord, WorkRecord } from '../collaboration/types.ts'
+import type { RoleTemplate, SavedRecord, WorkRecord } from '../collaboration/types.ts'
 
 /** store 对外状态（React useSyncExternalStore 直接读）。 */
 export interface CollaborationState {
@@ -73,7 +73,7 @@ export interface CollaborationStore {
   refreshRoles(): Promise<void>
   refreshModelCatalog(): Promise<void>
   refreshRoleProblems(): Promise<void>
-  saveRole(input: { id?: string; name: string; description: string; models?: RoleModelCandidate[] }): Promise<boolean>
+  saveRole(input: { id?: string; name: string; description: string }): Promise<boolean>
   clearSaveError(): void
   refreshRouterPrompt(): Promise<void>
   saveRouterPrompt(text: string): Promise<boolean>
@@ -314,7 +314,7 @@ export function startCollaborationStore(deps: CollaborationStoreDeps): Collabora
       }
     },
 
-    async saveRole(input: { id?: string; name: string; description: string; models?: RoleModelCandidate[] }): Promise<boolean> {
+    async saveRole(input: { id?: string; name: string; description: string }): Promise<boolean> {
       try {
         await api.saveRole(input)
         saveError = null

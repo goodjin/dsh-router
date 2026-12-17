@@ -522,12 +522,10 @@ describe('dispatch role models', () => {
     await roles.save({
       name: '执行者',
       description: '职责',
-      models: [{ provider: 'g1', model: 'm1' }, { provider: 'g1', model: 'm2' }],
     })
     await roles.save({
       name: '调研员',
       description: '只读调查',
-      models: [{ provider: 'g1', model: 'm3' }, { provider: 'g1', model: 'm4' }],
     })
     const taskId = await makeTask(records)
     const seen: Array<Record<string, unknown>> = []
@@ -558,10 +556,6 @@ describe('dispatch role models', () => {
     await roles.save({
       name: '执行者',
       description: '只写职责',
-      models: [
-        { provider: 'deepseek', model: 'deepseek-chat' },
-        { provider: 'openai', model: 'gpt-4.1' },
-      ],
     })
     const taskId = await makeTask(records)
     const runs = new Map<string, { parentSessionId: string; sequence: Array<{ provider: string; model: string }> }>()
@@ -611,13 +605,6 @@ describe('dispatch role models', () => {
     await roles.save({
       name: '执行者',
       description: '职责',
-      models: [
-        { provider: 'g1', model: 'm1' },
-        { provider: 'g1', model: 'm2' },
-        { provider: 'g1', model: 'm3' },
-        { provider: 'g1', model: 'm4' },
-        { provider: 'g1', model: 'm5' },
-      ],
     })
     const taskId = await makeTask(records)
     const runs = new Map<string, { sequence: Array<{ provider: string; model: string }> }>()
@@ -645,11 +632,6 @@ describe('dispatch role models', () => {
     await roles.save({
       name: '执行者',
       description: '职责',
-      models: [
-        { provider: 'g1', model: 'm1' },
-        { provider: 'g1', model: 'm2' },
-        { provider: 'g1', model: 'm3' },
-      ],
     })
     const taskId = await makeTask(records)
     const orders = new Set<string>()
@@ -685,11 +667,6 @@ describe('dispatch role models', () => {
     await roles.save({
       name: '执行者',
       description: '职责',
-      models: [
-        { provider: 'g1', model: 'm1' },
-        { provider: 'g1', model: 'm2' },
-        { provider: 'g1', model: 'm3' },
-      ],
     })
     const taskId = await makeTask(records)
     const runs = new Map<string, { sequence: Array<{ provider: string; model: string }> }>()
@@ -718,10 +695,6 @@ describe('dispatch role models', () => {
     await roles.save({
       name: '执行者',
       description: '职责',
-      models: [
-        { provider: 'openai', model: 'gpt-4.1' },
-        { provider: 'deepseek', model: 'deepseek-chat' },
-      ],
     })
     let reads = 0
     const wrapped = {
@@ -797,7 +770,6 @@ describe('dispatch role models', () => {
     await roles.save({
       name: '执行者',
       description: '职责',
-      models: [{ provider: 'g1', model: 'm1' }, { provider: 'g1', model: 'm2' }],
     })
     const runs = new Map<string, unknown>()
     let calls = 0
@@ -820,7 +792,7 @@ describe('dispatch role models', () => {
 
   it('调用方没有 id 时游标里的 parentSessionId 是空串', async () => {
     const { records, roles } = await makeDeps()
-    await roles.save({ name: '执行者', description: '职责', models: [{ provider: 'g1', model: 'm' }] })
+    await roles.save({ name: '执行者', description: '职责' })
     const taskId = await makeTask(records)
     const runs = new Map<string, { parentSessionId: string }>()
     const tool = buildDispatchTool({
@@ -838,7 +810,7 @@ describe('dispatch role models', () => {
 describe('dispatch circuit breaker — 熔断中的候选被跳过，全熔断仍照常派', () => {
   async function setup(models: Array<{ provider: string; model: string }>) {
     const { records, roles } = await makeDeps()
-    await roles.save({ name: '执行者', description: '职责', models })
+    await roles.save({ name: '执行者', description: '职责' })
     const taskId = await makeTask(records)
     const breakers: BreakerTable = new Map()
     let request: { agentOptions?: Record<string, unknown>; prompt?: unknown; parent?: unknown; maxDepth?: number } | undefined
@@ -911,7 +883,6 @@ describe('推理强度按候选能力给（不强传一档模型不认的强度�
     await roles.save({
       name: '执行者',
       description: '职责',
-      models: [{ provider: 'acp:acp-zcode', model: 'GLM-5.3-Flash' }],
     })
     const taskId = await makeTask(records)
     let agentOptions: AgentOptions | undefined
@@ -958,7 +929,6 @@ describe('推理强度按候选能力给（不强传一档模型不认的强度�
     await roles.save({
       name: '执行者',
       description: '职责',
-      models: [{ provider: 'acp:acp-zcode', model: 'GLM-5.3-Flash' }],
     })
     const taskId = await makeTask(records)
     let agentOptions: AgentOptions | undefined
@@ -987,7 +957,6 @@ describe('推理强度按候选能力给（不强传一档模型不认的强度�
     await roles.save({
       name: '执行者',
       description: '职责',
-      models: [{ provider: 'g1', model: 'm' }],
     })
     const taskId = await makeTask(records)
     let agentOptions: AgentOptions | undefined
@@ -1029,7 +998,6 @@ describe('dispatch quota filter — 派发前额度预判（W2）', () => {
     await roles.save({
       name: '执行者',
       description: '职责',
-      models: [{ provider: 'g1', model: 'm1' }, { provider: 'g1', model: 'm2' }],
     })
     const taskId = await makeTask(records)
     const runs = new Map<string, { sequence: Array<{ provider: string; model: string }> }>()
@@ -1063,7 +1031,6 @@ describe('dispatch quota filter — 派发前额度预判（W2）', () => {
     await roles.save({
       name: '执行者',
       description: '职责',
-      models: [{ provider: 'g1', model: 'm1' }, { provider: 'g1', model: 'm2' }],
     })
     const taskId = await makeTask(records)
     const tool = buildDispatchTool({
@@ -1089,7 +1056,6 @@ describe('dispatch quota filter — 派发前额度预判（W2）', () => {
     await roles.save({
       name: '执行者',
       description: '职责',
-      models: [{ provider: 'g1', model: 'm1' }, { provider: 'g1', model: 'm2' }],
     })
     const taskId = await makeTask(records)
     let agentOptions: AgentOptions | undefined
@@ -1126,7 +1092,6 @@ describe('dispatch quota filter — 派发前额度预判（W2）', () => {
     await roles.save({
       name: '执行者',
       description: '职责',
-      models: [{ provider: 'g1', model: 'm1' }, { provider: 'g1', model: 'm2' }, { provider: 'g1', model: 'm3' }],
     })
     const taskId = await makeTask(records)
     const breakers: BreakerTable = new Map()

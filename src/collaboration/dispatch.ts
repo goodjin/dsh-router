@@ -32,7 +32,8 @@
  * 没候选时不出现 agentOptions。
  */
 
-import { CollaborationError, type RecordStore, type RoleModelCandidate, type RoleStore } from './types.ts'
+import { CollaborationError, type RecordStore, type RoleStore } from './types.ts'
+import type { RoleModelCandidate } from './role-models.ts'
 import type { ToolDefinition } from './tools.ts'
 import type { ChildIdReserver } from './child-id.ts'
 import type { ChildModelRun } from './model-switch.ts'

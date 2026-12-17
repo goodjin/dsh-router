@@ -1,8 +1,8 @@
 /**
  * 轻量角色模板存储 RoleStore（md 按 ID 键版）。
  *
- * 一个角色一个 md 文件：**文件名 = 角色 ID**（稳定，不随名称变），文件内容分三段——
- * 角色围栏（id + name）、职责正文、可选的候选模型围栏。名称可变：改名只改文件内容、
+ * 一个角色一个 md 文件：**文件名 = 角色 ID**（稳定，不随名称变），文件内容分两段——
+ * 角色围栏（id + name）、职责正文。名称可变：改名只改文件内容、
  * 文件路径不动，因此不会再出现「改名多出一个角色」。
  *
  * ID 按角色**原始名称**确定性派生（同一名称永远同一 ID），冲突时加后缀避让；
@@ -23,14 +23,13 @@ import {
   CollaborationError,
   type CollaborationFs,
   type RoleMigrationReport,
-  type RoleModelCandidate,
   type RoleProblem,
   type RoleStore,
   type RoleStoreDeps,
   type RoleTemplate,
 } from './types.ts'
 import { PathGuard } from './path-guard.ts'
-import { deriveRoleId, parseRoleDocument, roleFenceBlock, serializeRoleFile, validateRoleModels } from './role-models.ts'
+import { deriveRoleId, parseRoleDocument, roleFenceBlock, serializeRoleFile } from './role-models.ts'
 
 const ROLE_EXT = '.md'
 const LEGACY_EXT = '.json'
@@ -124,24 +123,15 @@ interface RoleFile {
   /** 角色名（新格式取围栏里的 name；旧格式取文件名主干）。 */
   name: string
   description: string
-  models?: RoleModelCandidate[]
-  modelsIssue?: string
   /** 旧格式文件（无角色围栏）：还没迁成 ID 命名。 */
   legacy: boolean
 }
 
 
 
-/** 对外模板：models 为空数组时不出现（与存储口径一致）；modelsIssue 有才出现。 */
+/** 对外模板。 */
 function toTemplate(file: RoleFile): RoleTemplate {
-  if (file.models !== undefined && file.models.length > 0) {
-    const template: RoleTemplate = { id: file.id, name: file.name, description: file.description, models: file.models }
-    if (file.modelsIssue !== undefined) template.modelsIssue = file.modelsIssue
-    return template
-  }
-  const template: RoleTemplate = { id: file.id, name: file.name, description: file.description }
-  if (file.modelsIssue !== undefined) template.modelsIssue = file.modelsIssue
-  return template
+  return { id: file.id, name: file.name, description: file.description }
 }
 
 /** 创建 RoleStore。dataDir 为插件数据根，内部拼一次 collaboration 命名空间。 */
@@ -176,16 +166,10 @@ export function createRoleStore(dataDir: string, deps: RoleStoreDeps = {}): Role
     }
     const parsed = parseRoleDocument(base, text)
     if (parsed.id !== undefined && parsed.name !== undefined) {
-      const file: RoleFile = { id: parsed.id, name: parsed.name, description: parsed.description, legacy: false }
-      if (parsed.models !== undefined) file.models = parsed.models
-      if (parsed.modelsIssue !== undefined) file.modelsIssue = parsed.modelsIssue
-      return file
+      return { id: parsed.id, name: parsed.name, description: parsed.description, legacy: false }
     }
     // 旧格式文件：文件名就是角色名（ID 暂用文件名主干，迁移后转成稳定 ID）。
-    const legacy: RoleFile = { id: base, name: base, description: parsed.description, legacy: true }
-    if (parsed.models !== undefined) legacy.models = parsed.models
-    if (parsed.modelsIssue !== undefined) legacy.modelsIssue = parsed.modelsIssue
-    return legacy
+    return { id: base, name: base, description: parsed.description, legacy: true }
   }
 
   /**
@@ -304,13 +288,11 @@ export function createRoleStore(dataDir: string, deps: RoleStoreDeps = {}): Role
       throw new CollaborationError('NOT_FOUND', `角色模板不存在: ${wanted}`)
     },
 
-    async save(input: { id?: string; name: string; description: string; models?: unknown }): Promise<RoleTemplate> {
+    async save(input: { id?: string; name: string; description: string }): Promise<RoleTemplate> {
       const name = validateRoleName(input.name)
       if (typeof input.description !== 'string') {
         throw new CollaborationError('INVALID_INPUT', 'description 必须是字符串')
       }
-      // 形状不合法在入队前拒绝，避免坏保存排到写队列里才失败。
-      const explicit = input.models === undefined ? undefined : validateRoleModels(name, input.models)
       const wantedId = input.id === undefined ? undefined : validateRoleId(input.id)
       return enqueue(async () => {
         const files = await readAll()
@@ -332,25 +314,17 @@ export function createRoleStore(dataDir: string, deps: RoleStoreDeps = {}): Role
           }
           const clash = files.find((file) => file.id !== wantedId && file.name === name)
           if (clash !== undefined) throw new CollaborationError('INVALID_INPUT', `角色名称已被占用: ${name}`)
-          // models 缺省 = 保留该角色盘上已有候选。
-          const models = explicit !== undefined ? explicit : target.models
-          const content = serializeRoleFile({ id: target.id, name, description: input.description, models })
+          const content = serializeRoleFile({ id: target.id, name, description: input.description })
           await atomicWrite(fs, rolePath(target.id), content)
-          const saved: RoleFile = { id: target.id, name, description: input.description, legacy: false }
-          if (models !== undefined) saved.models = models
-          if (target.modelsIssue !== undefined) saved.modelsIssue = target.modelsIssue
-          return toTemplate(saved)
+          return toTemplate({ id: target.id, name, description: input.description, legacy: false })
         }
         // 新建：名称必须没被别人占用（不静默产生两个同名角色）。
         const clash = files.find((file) => file.name === name)
         if (clash !== undefined) throw new CollaborationError('INVALID_INPUT', `角色名称已存在: ${name}`)
         const id = uniqueId(takenIds, deriveRoleId(name))
-        const models = explicit ?? []
-        const content = serializeRoleFile({ id, name, description: input.description, models })
+        const content = serializeRoleFile({ id, name, description: input.description })
         await atomicWrite(fs, rolePath(id), content)
-        const saved: RoleFile = { id, name, description: input.description, legacy: false }
-        if (models.length > 0) saved.models = models
-        return toTemplate(saved)
+        return toTemplate({ id, name, description: input.description, legacy: false })
       })
     },
 
@@ -478,9 +452,6 @@ export function createRoleStore(dataDir: string, deps: RoleStoreDeps = {}): Role
           }
           if (check.description !== entry.parsed.description) {
             throw new CollaborationError('IO_ERROR', `角色迁移后职责正文不一致: ${name}`)
-          }
-          if (JSON.stringify(check.models ?? null) !== JSON.stringify(entry.parsed.models ?? null)) {
-            throw new CollaborationError('IO_ERROR', `角色迁移后候选不一致: ${name}`)
           }
           await fs.remove(join(rolesDir, entry.file))
           ids.set(id, name)

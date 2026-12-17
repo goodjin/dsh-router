@@ -396,7 +396,7 @@ describe('一次性迁移：旧格式（文件名=角色名）→ ID 命名', ()
     await writeFile(join(h.rolesDir, `${name}.md`), text, 'utf8')
   }
 
-  it('旧文件迁成 <id>.md：正文与候选围栏逐字保留，旧文件删掉', async () => {
+  it('旧文件迁成 <id>.md：正文逐字保留（旧候选围栏已退役，读取时剔除），旧文件删掉', async () => {
     const h = await makeStore()
     await seedLegacyFile(h, '旧角色')
     const report = await h.store.migrateToIds()
@@ -414,7 +414,7 @@ describe('一次性迁移：旧格式（文件名=角色名）→ ID 命名', ()
     expect(role.id).toBe(id)
     expect(role.name).toBe('旧角色')
     expect(role.description).toBe('职责正文\n')
-    expect(role.models).toEqual([{ provider: 'p', model: 'm' }])
+    expect('models' in role).toBe(false)
   })
 
   it('幂等：再跑一次没有改动，也没有重复角色', async () => {

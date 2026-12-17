@@ -178,11 +178,14 @@ const ROW_STYLE: CSSProperties = {
   fontSize: 12,
 }
 
+/** provider 卡片：独立边框 + 轻微阴影 + 卡片间距，每家一眼可辨。 */
 const GROUP_STYLE: CSSProperties = {
-  marginTop: 8,
-  border: '1px solid var(--dsw-alias-border-l2, #e4e7ec)',
-  borderRadius: 6,
-  padding: '0 8px 4px',
+  marginTop: 12,
+  border: '1px solid var(--dsw-alias-border-l2, #dfe3ea)',
+  borderRadius: 10,
+  padding: '0 10px 6px',
+  background: 'var(--dsw-alias-bg-layer-2, #fff)',
+  boxShadow: '0 1px 2px rgba(16, 24, 40, 0.04)',
 }
 
 /**
@@ -196,29 +199,65 @@ const PLUGIN_PROVIDER_BAR_COLOR = 'var(--dsw-alias-bg-warn-soft, #fdf6e3)'
 /** 模型列表表头底色：第三种更浅的中性色，与横条区分。 */
 const HEADER_BAR_COLOR = 'var(--dsw-alias-bg-layer-1, #f7f8fa)'
 
-/** provider 横条：贴卡片上缘独占一行（负 margin 抵消卡片 padding，圆角随卡片）。 */
+/** provider 横条：贴卡片上缘独占一行（负 margin 抵消卡片 padding，圆角随卡片），底边分隔出模型区。 */
 const PROVIDER_BAR_STYLE: CSSProperties = {
   display: 'flex',
   alignItems: 'center',
   gap: 8,
-  padding: '6px 8px',
-  margin: '0 -8px 6px',
-  borderRadius: '6px 6px 0 0',
+  padding: '8px 10px',
+  margin: '0 -10px 6px',
+  borderRadius: '9px 9px 0 0',
+  borderBottom: '1px solid var(--dsw-alias-border-l2, #e6e8ee)',
   fontSize: 12,
 }
+
+/** 网格列宽（表头与数据行共用同一组固定宽度，列间距统一，两态逐列对齐）。 */
+const ENABLE_COL = '22px'
+const WEIGHT_COL = '64px'
+const LEVEL_COL = '72px'
+const ROW_COLUMN_GAP = 8
 
 /** 模型行 / 表头行共用的网格列：表头与数据列严格对齐（key 型多一列启用勾选）。 */
 function rowGridStyle(keyProvider: boolean): CSSProperties {
   return {
     display: 'grid',
-    gridTemplateColumns: keyProvider ? '22px minmax(0, 1fr) 64px auto' : 'minmax(0, 1fr) 64px auto',
-    columnGap: 8,
+    gridTemplateColumns: keyProvider
+      ? `${ENABLE_COL} minmax(0, 1fr) ${WEIGHT_COL} ${LEVEL_COL}`
+      : `minmax(0, 1fr) ${WEIGHT_COL} ${LEVEL_COL}`,
+    columnGap: ROW_COLUMN_GAP,
     alignItems: 'center',
     padding: '5px 0',
     borderTop: '1px solid var(--dsw-alias-border-l2, #eef0f4)',
     fontSize: 12,
   }
 }
+
+/** 数字输入框（权重 / 并发）：统一盒模型与宽度，固定列内不溢出；上下箭头由面板内 CSS 稳定显示。 */
+const NUMBER_INPUT_STYLE: CSSProperties = {
+  ...SELECT_STYLE,
+  boxSizing: 'border-box',
+  minWidth: 0,
+  flex: 'none',
+}
+
+/** macOS Safari 默认隐藏 type=number 的步进箭头：显式恢复 appearance 并强制可见（不改自定义按钮）。 */
+const PANEL_CSS = `
+[data-router-model-levels-panel] input[type="number"] {
+  -webkit-appearance: auto;
+  -moz-appearance: auto;
+  appearance: auto;
+}
+[data-router-model-levels-panel] input[type="number"]::-webkit-outer-spin-button,
+[data-router-model-levels-panel] input[type="number"]::-webkit-inner-spin-button {
+  -webkit-appearance: inner-spin-button;
+  appearance: auto;
+  opacity: 1;
+  display: block;
+  height: auto;
+  margin: 0 0 0 2px;
+  cursor: pointer;
+}
+`
 
 const ROW_LABEL_STYLE: CSSProperties = {
   minWidth: 0,
@@ -673,6 +712,7 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
 
   return (
     <div data-router-model-levels-panel style={PANEL_STYLE}>
+      <style data-router-model-levels-style>{PANEL_CSS}</style>
       <div style={HEAD_STYLE}>
         <span style={{ flex: 1 }}>模型能力级别</span>
         <button
@@ -751,7 +791,8 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
             defaultValue={String(concurrency.default)}
             key={`cc-default-${concurrency.default}`}
             disabled={concurrencyState.state === 'saving'}
-            style={{ ...SELECT_STYLE, width: 64, flex: 'none' }}
+            style={{ ...NUMBER_INPUT_STYLE, width: 64 }}
+            onFocus={(event) => { event.currentTarget.select() }}
             onBlur={(event) => {
               const value = Number(event.currentTarget.value)
               if (Number.isInteger(value) && value >= CONCURRENCY_MIN && value <= CONCURRENCY_MAX && value !== concurrency.default) {
@@ -867,8 +908,9 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
                       defaultValue={String(limit)}
                       key={`cc-${provider}-${limit}`}
                       disabled={concurrencyState.state === 'saving'}
-                      style={{ ...SELECT_STYLE, width: 64, flex: 'none' }}
+                      style={{ ...NUMBER_INPUT_STYLE, width: 64 }}
                       title="该家并发上限 0–20；0 = 不再派发到这家（失焦 / Enter 提交）"
+                      onFocus={(event) => { event.currentTarget.select() }}
                       onBlur={(event) => {
                         const raw = event.currentTarget.value.trim()
                         if (raw === '') { event.currentTarget.value = String(limit); return }
@@ -905,9 +947,10 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
                   启用开关保存失败，已回滚：{pluginEnableRows[provider]?.reason}
                 </div>
               ) : null}
-              {!cardCollapsed && cardRows.length > 0 ? (                <div
+              {!cardCollapsed && cardRows.length > 0 ? (
+                <div
                   data-router-model-levels-header
-                  style={{ ...rowGridStyle(keyProvider), background: HEADER_BAR_COLOR, fontSize: 11, color: '#6b7078', borderTop: 'none', padding: '4px 0' }}
+                  style={{ ...rowGridStyle(keyProvider), background: HEADER_BAR_COLOR, fontSize: 11, fontWeight: 600, color: '#6b7078', borderTop: 'none', borderRadius: 4, padding: '4px 0' }}
                 >
                   {keyProvider ? <span>启用</span> : null}
                   <span>模型</span>
@@ -967,7 +1010,8 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
                       title="该家权重 0–10；0 = 派发时永不选；留默认 5"
                       disabled={weightState?.state === 'saving'}
                       aria-invalid={weightState?.state === 'failed'}
-                      style={{ ...SELECT_STYLE, width: 64, flex: 'none' }}
+                      style={{ ...NUMBER_INPUT_STYLE, width: '100%' }}
+                      onFocus={(event) => { event.currentTarget.select() }}
                       onBlur={(event) => { commitWeight(entry, provider, event.currentTarget.value) }}
                       onKeyDown={(event) => { if (event.key === 'Enter') (event.currentTarget as HTMLInputElement).blur() }}
                     />
@@ -978,7 +1022,7 @@ export function ModelLevelsPanel(props: ModelLevelsPanelProps): ReactNode {
                       value={level}
                       disabled={levelState === 'saving'}
                       title={levelReason}
-                      style={SELECT_STYLE}
+                      style={{ ...SELECT_STYLE, boxSizing: 'border-box', width: '100%', minWidth: 0 }}
                       onChange={(event) => { void save(entry, event.target.value as ModelLevel) }}
                     >
                       <option value="high">高</option>
