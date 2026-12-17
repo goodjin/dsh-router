@@ -109,12 +109,11 @@ fallback{from, reason, skipped[], note}, note}`：`source` 按实际派出模型
 xhigh/extra_high < max，未知档排末尾），取排序后中间一档（偶数档取靠下那档）作为 `reasoningEffort`；查不到目录 / 空档位就
 不带该键（按该模型/通道自己的默认），派发与运行中失败回退两处共用；判定集中在 `src/collaboration/reasoning-effort.ts` 的
 `pickMidReasoningEffort`，传出的用模型自己声明的原档名（不改大小写）；没配候选时不传 `agentOptions`、不单独补强度）；
-`taskId` 可选，省略即自动建任务；含压缩工具 `router_compact`：只压上次检查点以来的已闭合回合、原位取代成
-任务列表检查点，走 `session.append(surfaceOp:replace)` 公开 API，**不自动压**）+ 协作上下文行（角色清单 + **活跃任务完整描述**注入）+ DSH 原生
+`taskId` 可选，省略即自动建任务；含压缩工具 `router_compact`：自交接——把此前的全部工作对话（含旧交接单）一次性原位替换成一份交接单，走 `session.append(surfaceOp:replace)` 公开 API，**不自动压**）+ 协作上下文行（角色清单 + **活跃任务完整描述**注入）+ DSH 原生
 执行/用户提问/项目指令/默认压缩/子代理控制（仅 `tool-subagent-control`；原生 spawn 工具行已删，
 防绕过职责注入；spawn 后端由 base 全局提供）。
 **压缩不走宿主摘要器**：宿主 `compactNow` 是累积的（每次从 surface 头重选、合并 PRIOR checkpoint），摘要器
-指令写死无注入口——做不出「只压上次以来」「任务列表」。`router_compact` 自己选范围、从记录生成检查点、
+指令写死无注入口——做不出「全量交接」「任务列表」。`router_compact` 自己选范围、从记录生成交接单、
 按压缩事务协议写 `compaction/start → user/message(replace) → compaction/end`；它 import
 `@deepseek-ai/dsh-compaction`、`/checkpoint`、`@deepseek-ai/dsh-llm`（宿主侧，build 外置、devDeps 只为类型）。
 Router 预设为静态行（id `dsh-router`），不再运行时动态注册；旧 supervisor/worker/executor

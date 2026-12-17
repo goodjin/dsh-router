@@ -87,16 +87,26 @@ describe('routerPrompt — Router 视角的手册文本', () => {
     }
   })
 
-  it('上下文与压缩：活跃任务完整描述 + router_compact 主动压', () => {
-    expect(routerPrompt).toContain('## 上下文与压缩')
+  it('上下文与自交接：活跃任务完整描述 + router_compact 全量交接', () => {
+    expect(routerPrompt).toContain('## 上下文与自交接')
     expect(routerPrompt).toMatch(/活跃任务[\s\S]*完整描述/)
     expect(routerPrompt).not.toContain('自动压缩')
     expect(routerPrompt).toContain('router_compact')
-    expect(routerPrompt).toContain('任务列表检查点')
-    expect(routerPrompt).toMatch(/上一次压缩以来/)
-    expect(routerPrompt).toMatch(/什么时候压/)
-    expect(routerPrompt).toMatch(/压之前先把关键决策写进任务描述/)
+    expect(routerPrompt).toContain('交接单')
+    expect(routerPrompt).toMatch(/含更早的交接单/)
+    expect(routerPrompt).toMatch(/什么时候调/)
+    expect(routerPrompt).toMatch(/交接之前先把关键决策写进任务描述/)
     expect(routerPrompt).toContain('compacted:false')
+    expect(routerPrompt).toContain('不需要重新组队')
+    expect(routerPrompt).not.toContain('任务列表检查点')
+    expect(routerPrompt).not.toContain('上一次压缩以来')
+  })
+
+  it('一次只服务一个任务（聚焦）：无关需求直接拒绝、请用户新开会话', () => {
+    expect(routerPrompt).toContain('## 一次只服务一个任务')
+    expect(routerPrompt).toMatch(/直接拒绝/)
+    expect(routerPrompt).toMatch(/新开一个会话/)
+    expect(routerPrompt).toMatch(/不要为它在本会话里建任务或派子会话/)
   })
 
   it('工具名准确：派发只走 router_dispatch，控制与发现用宿主原生工具', () => {

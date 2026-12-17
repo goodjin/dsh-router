@@ -1,28 +1,31 @@
 /**
- * 压缩工具 router_compact（模型主动调，2026-11-24 取代「子会话结束→自动压缩」触发器）。
+ * 自交接工具 router_compact（模型主动调；2026-12-17 起从「增量压缩」改为「自交接（自己交给自己）」）。
  *
- * 用户的两个硬要求，决定了不能走宿主自带的摘要器：
- * 1. **只压缩上一次压缩以来的多轮对话**。宿主 compactNow 每次都从 surface 第一个非系统节点
- *    重新选范围、并把上一份检查点合并成一份累积摘要——它是「累积」的，不是「增量」的。
- * 2. **用任务列表的形式表示**。宿主摘要器的指令是写死的八段英文结构，没有任何注入口。
+ * 硬要求决定了不能走宿主自带的摘要器：
+ * 1. **同一会话内把整段历史（含之前所有交接单、已闭合回合）一次性替换成一份「交接单」**（全量交接，
+ *    可反复调用）。宿主 compactNow 是累积摘要、摘要器指令写死八段英文结构没有注入口，做不出这个。
+ * 2. **用任务列表的形式表示**。
  *
- * 所以本工具自己做，三步，全部走公开 API：
- * - 选范围（findCompactRange）：起点 = 上一份检查点（`isCompactCheckpointSource` 认得的
- *   user/message）之后的第一个 surface 节点（没有检查点就是第一个非系统节点）；终点 = 当前回合
- *   之前的最后一个 surface 节点——**只压已闭合的回合**，当前这轮（含本工具调用）一个字不动。
- *   终点再按工具调用/结果配对回退（toolPairingBalancedBefore），不切开任何一对。
- * - 生成检查点正文（renderTaskListCheckpoint）：**任务列表**直接从工作记录生成（任务 + 状态 +
- *   子会话 + 最近报告，子任务挂在父任务下），这是确定性的、不花一次模型调用；模型可用 `notes`
- *   附上几条「自上次压缩以来的关键决策/发现」，补记录里没有的对话结论。外面套
- *   `<compacted-summary>` 标签：宿主摘要器之后若因压力再压，会按它的规则把它当 PRIOR checkpoint
- *   合并，而不是当普通内容重述。
+ * 自交接的意义：上下文过长时不必开新会话交接（新根会话发不了消息给旧子会话），交接后**同一会话继续**
+ * ——会话 ID / rootSessionId / 子会话树 / 工作记录都不变，不需要重新组队。
+ *
+ * 三步，全部走公开 API：
+ * - 选范围（findCompactRange）：全量交接——起点 = head 的 system/message（保留）与「第一个非系统
+ *   消息节点」（原始任务消息，保留）之后；旧交接单一并进范围、被新交接单取代（第一个非系统节点本身
+ *   就是旧交接单时没有可保留的消息，一并进范围）。终点 = 当前回合（最后一个 turn/start）之前的最后
+ *   一个 surface 节点——**当前轮（含本工具调用）一个字不动**；终点再按工具调用/结果配对回退
+ *   （toolPairingBalancedBefore），不切开任何一对。
+ * - 生成交接单（renderTaskListCheckpoint）：**任务列表**直接从工作记录生成（任务 + 状态 +
+ *   子会话 + 最近报告，子任务挂父任务下）+ 模型 notes 附的关键决策/未决事项，确定性、
+ *   不花一次模型调用。外面套 `<compacted-summary>`：宿主摘要器之后若因压力再压，会按它的规则
+ *   把它当 PRIOR checkpoint 合并，而不是当普通内容重述。
  * - 落地（land）：按宿主压缩事务的协议写三条事件——`compaction/start`（turn:null，独立手动尝试）
  *   → 一条带 `surfaceOp: {op:'replace', startSeq, endSeq}` 与 `sourceEventSeqs`（全部被遮蔽节点）
  *   的 user/message（source 用 `compactCheckpointSource(compactionId)`，UI/日志据此认成检查点）
  *   → `compaction/end`。中途失败也写 end(error)，不留悬空锁。
  *
- * 失败口径：没有可压范围（刚压过/当前是第一轮）→ `{compacted:false, reason}`，不是错误；
- * 范围/配对/追加失败 → 包成 IO_ERROR 上抛，锁已闭合。
+ * 失败口径：没有可压的新内容（第一轮 / 刚交接完且范围里只有旧交接单——别原样自我替换）→
+ * `{compacted:false, reason}`，不是错误；范围/配对/追加失败 → 包成 IO_ERROR 上抛，锁已闭合。
  */
 
 import { randomUUID } from 'node:crypto'
@@ -64,7 +67,7 @@ export interface SessionFace {
 /** 配对检查（宿主导出 toolPairingBalancedBefore；作为依赖注入，测试不碰宿主内部）。 */
 export type PairingCheck = (session: SessionFace, seq: number) => boolean
 
-/** 本次要压的范围。 */
+/** 本次要压的范围（全量交接：旧交接单一并被取代）。 */
 export interface CompactRange {
   /** 被遮蔽的第一个 surface 节点。 */
   startSeq: number
@@ -72,7 +75,7 @@ export interface CompactRange {
   endSeq: number
   /** 被遮蔽的全部 surface 节点，按 surface 顺序（= sourceEventSeqs）。 */
   shadowedSeqs: number[]
-  /** 上一份检查点的 seq；null = 这是本会话第一次压缩。 */
+  /** 被取代范围里最近一份旧交接单的 seq；null = 范围里没有旧交接单（本会话第一次交接）。 */
   sinceCheckpointSeq: number | null
 }
 
@@ -103,23 +106,21 @@ function isSystemMessageEvent(event: SessionEventLike | undefined): boolean {
 }
 
 /**
- * 选范围：上一份检查点之后 → 当前回合开始之前，只含已闭合回合；终点按配对回退。
- * 没有可压内容返回 null。
+ * 选范围：全量交接——第一个非系统消息节点（原始任务消息，保留）之后 → 当前回合开始之前，
+ * 只含已闭合回合；旧交接单一并进范围被取代。终点按配对回退。没有可压的新内容返回 null
+ * （第一轮 / 范围里只有旧交接单，别原样自我替换）。
  */
 export function findCompactRange(session: SessionFace, balancedBefore: PairingCheck): CompactRange | null {
   const nodes = session.surface.nodes
   if (nodes.length === 0) return null
 
-  // 起点：上一份检查点（surface 上可见的最后一个）之后；没有检查点 → 跳过 system/message 头。
+  // 起点：跳过 head 的 system/message（保留）；第一个非系统消息节点是「原始任务消息」，也保留——
+  // 范围从它之后开始，旧交接单（检查点）因此一并落在范围里被取代。它本身若是旧交接单
+  // （旧版增量压缩留下的、前面已无原始消息），没有可保留的消息，一并进范围。
   let startIndex = 0
-  let sinceCheckpointSeq: number | null = null
-  for (let index = 0; index < nodes.length; index++) {
-    if (isCheckpointEvent(eventAt(session, nodes[index]!))) {
-      startIndex = index + 1
-      sinceCheckpointSeq = nodes[index]!
-    }
-  }
-  if (sinceCheckpointSeq === null && isSystemMessageEvent(eventAt(session, nodes[0]!))) startIndex = 1
+  while (startIndex < nodes.length && isSystemMessageEvent(eventAt(session, nodes[startIndex]!))) startIndex += 1
+  if (startIndex >= nodes.length) return null
+  if (!isCheckpointEvent(eventAt(session, nodes[startIndex]!))) startIndex += 1
   if (startIndex >= nodes.length) return null
 
   // 终点：当前回合（最后一个 turn/start）之前的最后一个 surface 节点。
@@ -145,10 +146,20 @@ export function findCompactRange(session: SessionFace, balancedBefore: PairingCh
   }
   if (endIndex < startIndex) return null
 
+  // 「别原样自我替换」：范围里只有旧交接单、没有新内容 → 没有可压的内容。
+  const shadowedSeqs = nodes.slice(startIndex, endIndex + 1)
+  let sinceCheckpointSeq: number | null = null
+  let hasNewContent = false
+  for (const seq of shadowedSeqs) {
+    if (isCheckpointEvent(eventAt(session, seq))) sinceCheckpointSeq = seq
+    else hasNewContent = true
+  }
+  if (!hasNewContent) return null
+
   return {
     startSeq: nodes[startIndex]!,
     endSeq: nodes[endIndex]!,
-    shadowedSeqs: nodes.slice(startIndex, endIndex + 1),
+    shadowedSeqs,
     sinceCheckpointSeq,
   }
 }
@@ -176,13 +187,12 @@ function gist(body: string, max = 120): string {
 }
 
 /**
- * 渲染任务列表检查点。确定性纯函数：相同记录 → 逐字相同。
- * 子任务挂在父任务下缩进；根任务按创建序。
+ * 渲染交接单正文。确定性纯函数：相同记录 → 逐字相同。
+ * 子任务挂在父任务下缩进；根任务按创建序。取代旧对话的说明是统一措辞，不区分首次/再次交接。
  */
 export function renderTaskListCheckpoint(input: {
   tasks: ReadonlyArray<TaskLineInput>
   notes: ReadonlyArray<string>
-  sinceCheckpointSeq: number | null
 }): string {
   const tasks = [...input.tasks].sort((left, right) => left.createdAt - right.createdAt)
   const byParent = new Map<string | undefined, TaskLineInput[]>()
@@ -209,21 +219,20 @@ export function renderTaskListCheckpoint(input: {
   const notes = input.notes.map((note) => note.trim()).filter((note) => note !== '')
   return [
     SUMMARY_OPEN_TAG,
-    '# 任务列表检查点（自上次压缩以来）',
-    input.sinceCheckpointSeq === null
-      ? '这是本会话第一次压缩：下面的任务列表取代了之前的对话。'
-      : `下面的任务列表取代了上一份检查点（seq ${input.sinceCheckpointSeq}）之后的对话。`,
+    '# 交接单',
+    '这是前一段对话的交接单，取代了之前全部对话（含更早的交接单）。',
     '把它当作已确立的背景，不要复述、不要确认；直接从后面的消息继续。',
     '',
     `## 任务（共 ${String(tasks.length)} 条）`,
     ...(taskLines.length === 0 ? ['（没有任务记录）'] : taskLines),
     '',
-    '## 自上次压缩以来的关键决策 / 发现',
+    '## 关键决策 / 发现 / 未决事项',
     ...(notes.length === 0 ? ['（模型未附注）'] : notes.map((note) => `- ${note}`)),
     '',
     '## 继续工作要知道的',
     '- 活跃任务（未「已报告」）的完整描述每步都在协作上下文里，这里不重复；已报告的任务用 router_record_list 查。',
     '- 追加需求：router_record_list(taskId, kind=assignment) 查子会话 → router_dispatch(mode=continue, expectedChildId=…)。',
+    '- 同一会话继续：会话 ID、rootSessionId、子会话树、工作记录都没变，不需要重新组队；要完整记录正文用 router_record_read。',
     SUMMARY_CLOSE_TAG,
   ].join('\n')
 }
@@ -258,13 +267,14 @@ export function buildCompactTool(deps: {
   return {
     name: 'router_compact',
     description:
-      '把本会话「上一次压缩以来」的多轮对话压缩成一份**任务列表检查点**（主会话用；由你决定何时压）。' +
-      '范围：上一份检查点之后、当前这轮开始之前的全部已闭合回合——当前轮（含本次调用）一个字不动；工具调用/结果不会被切开。' +
-      '内容：从工作记录生成的任务列表（每条任务的状态、一句目标、子会话、最近报告；子任务挂在父任务下）+ 你用 notes 附上的关键决策。' +
-      '它不花一次模型调用、不调宿主摘要器；被压掉的对话被这条检查点原位取代，之后每步都能看到。' +
-      '什么时候压：一个任务收到报告并处理完之后；连续几轮拷问/讨论尘埃落定之后；感觉历史已经很长、但还不想结束时。' +
-      '压之前先把关键决策写进任务描述（router_record_update）——记录是检查点的来源，对话里没进记录的东西只有 notes 能带走。' +
-      '返回 compacted:false 表示没有可压的内容（刚压过 / 当前是第一轮），不是错误。',
+      '自交接（自己交给自己）：把本会话此前的全部工作对话（含更早的交接单）一次性替换成一份**交接单**（主会话用；由你决定何时调）。' +
+      '范围：旧交接单一并被取代，当前这轮（含本次调用）一个字不动；工具调用/结果不会被切开。' +
+      '内容：从工作记录生成的任务列表（每条任务的状态、一句目标、子会话、最近报告；子任务挂在父任务下）+ 你用 notes 附上的关键决策 / 未决事项。' +
+      '它不花一次模型调用、不调宿主摘要器；被换掉的对话被这份交接单原位取代，之后每步都能看到。' +
+      '调完同一会话继续：会话 ID、rootSessionId、子会话树、工作记录都不变，不需要重新组队。' +
+      '什么时候调：历史很长、要开新阶段、上下文快满时；连续几轮拷问/讨论尘埃落定之后也可以——可反复调，每次都是把此前全部历史加旧交接单换成新的一份。' +
+      '调之前先把关键决策写进任务描述（router_record_update）——记录是交接单的来源，对话里没进记录的东西只有 notes 能带走。' +
+      '返回 compacted:false 表示没有可压的新内容（刚交接完且没有新内容 / 当前是第一轮），不是错误。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -273,7 +283,7 @@ export function buildCompactTool(deps: {
         notes: {
           type: 'array',
           items: { type: 'string' },
-          description: '可选：自上次压缩以来的关键决策 / 发现 / 用户纠正，每条一句。记录里没有的对话结论靠它带走。',
+          description: '可选：关键决策 / 发现 / 用户纠正 / 未决事项，每条一句。记录里没有的对话结论靠它带走。',
         },
       },
       required: ['rootSessionId'],
@@ -284,25 +294,25 @@ export function buildCompactTool(deps: {
         additionalProperties: false,
         properties: {
           compacted: { type: 'boolean' },
-          reason: { type: 'string', description: 'compacted=false 时：为什么没有可压的内容' },
+          reason: { type: 'string', description: 'compacted=false 时：为什么没有可压的新内容' },
           compactionId: { type: 'string' },
-          checkpointSeq: { type: 'number', description: '落地的那条检查点消息的 seq' },
+          checkpointSeq: { type: 'number', description: '落地的那条交接单消息的 seq' },
           startSeq: { type: 'number' },
           endSeq: { type: 'number' },
           shadowedCount: { type: 'number', description: '被遮蔽的 surface 节点数' },
-          sinceCheckpointSeq: { type: 'number', description: '上一份检查点的 seq；缺席 = 本会话第一次压缩' },
+          sinceCheckpointSeq: { type: 'number', description: '被取代范围里最近一份旧交接单的 seq；缺席 = 范围里没有旧交接单' },
           taskCount: { type: 'number' },
-          checkpoint: { type: 'string', description: '写进去的检查点正文（原样）' },
+          checkpoint: { type: 'string', description: '写进去的交接单正文（原样；下一步在被替换的 user/message 里也能看到它）' },
         },
         required: ['compacted'],
       },
       render: (_args, value) => {
-        const v = value as { compacted: boolean; reason?: string; shadowedCount?: number; taskCount?: number; checkpoint?: string }
-        if (v.compacted !== true) return [{ type: 'text', text: `未压缩：${v.reason ?? '没有可压的内容'}` }]
+        const v = value as { compacted: boolean; reason?: string; shadowedCount?: number; taskCount?: number }
+        if (v.compacted !== true) return [{ type: 'text', text: `未交接：${v.reason ?? '没有可压的新内容'}` }]
         return [
           {
             type: 'text',
-            text: `已压缩 ${String(v.shadowedCount)} 个节点（任务 ${String(v.taskCount)} 条）。检查点正文：\n${v.checkpoint ?? ''}`,
+            text: `已交接 ${String(v.shadowedCount)} 个节点、任务 ${String(v.taskCount)} 条（交接单已原位取代此前对话）。`,
           },
         ]
       },
@@ -323,10 +333,13 @@ export function buildCompactTool(deps: {
       const session = sessionOf(exec)
       const range = findCompactRange(session, balancedBefore)
       if (range === null) {
-        return { compacted: false, reason: '上一份检查点之后、当前回合之前没有可压的已闭合内容（刚压过，或当前是第一轮）' }
+        return {
+          compacted: false,
+          reason: '没有可压的新内容：范围里只有旧交接单（刚交接完、没有新增已闭合内容），或当前是第一轮',
+        }
       }
 
-      // 任务列表：全部任务（含已报告——检查点要承载状态，不只是活跃的）+ 子会话 + 最近报告。
+      // 任务列表：全部任务（含已报告——交接单要承载状态，不只是活跃的）+ 子会话 + 最近报告。
       const tasks = await deps.records.list(rootSessionId, { kind: 'task' })
       const lines: TaskLineInput[] = []
       for (const task of tasks) {
@@ -348,9 +361,9 @@ export function buildCompactTool(deps: {
           latestReportTitle: latest?.title,
         })
       }
-      const text = renderTaskListCheckpoint({ tasks: lines, notes: notes as string[], sinceCheckpointSeq: range.sinceCheckpointSeq })
+      const text = renderTaskListCheckpoint({ tasks: lines, notes: notes as string[] })
 
-      // 按宿主压缩事务协议落地：start 锁 → 检查点（原位取代）→ end 释放。
+      // 按宿主压缩事务协议落地：start 锁 → 交接单（原位取代）→ end 释放。
       const compactionId = CompactionId(uuid())
       session.append('compaction/start', { turn: null }, { surfaceOp: 'append' })
       try {
@@ -378,7 +391,7 @@ export function buildCompactTool(deps: {
         } catch {
           // 释放锁失败也不覆盖原始错误。
         }
-        throw new CollaborationError('IO_ERROR', `压缩落地失败（锁已闭合）：${detail}`, { cause: error })
+        throw new CollaborationError('IO_ERROR', `交接落地失败（锁已闭合）：${detail}`, { cause: error })
       }
     },
   }
