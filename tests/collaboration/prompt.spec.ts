@@ -88,6 +88,21 @@ describe('routerPrompt — Router 视角的手册文本', () => {
     }
   })
 
+  it('手册含找茬员规则：中等及以上复杂度任务在关键节点加派，简单任务不必', () => {
+    expect(routerPrompt).toContain('## 找茬员')
+    // 加派条件：中等及以上复杂度（多步骤、涉及共享模块、跨模块/跨栈）
+    expect(routerPrompt).toMatch(/中等及以上复杂度[\s\S]*加派一名「找茬员」/)
+    expect(routerPrompt).toContain('简单任务不必')
+    expect(routerPrompt).toMatch(/方案定稿、实现完成/)
+    // 与代码评审员/评审员的区别：专门从反方找漏洞和不足、覆盖方案设计与实现
+    expect(routerPrompt).toMatch(/专门从反方找漏洞和不足/)
+    expect(routerPrompt).toContain('覆盖方案设计与实现')
+    // 只读不改、问题清单区分阻断与非阻断、指出应返回哪个环节
+    expect(routerPrompt).toContain('只读不改')
+    expect(routerPrompt).toContain('阻断与非阻断')
+    expect(routerPrompt).toContain('应返回哪个环节')
+  })
+
   it('上下文与自交接：活跃任务完整描述 + router_compact 全量交接', () => {
     expect(routerPrompt).toContain('## 上下文与自交接')
     expect(routerPrompt).toMatch(/活跃任务[\s\S]*完整描述/)

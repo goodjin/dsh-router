@@ -226,7 +226,7 @@ describe('旧 JSON 角色迁移（md 化）', () => {
 })
 
 describe('seedPresetRoles：预置角色按名幂等种入', () => {
-  it('空库种入全部预置角色（29 个：15 个既有 + 14 个 Orca 衍生，主管已退役）；重复调用不增不改', async () => {
+  it('空库种入全部预置角色（30 个：15 个既有 + 14 个 Orca 衍生 + 找茬员，主管已退役）；重复调用不增不改', async () => {
     const h = await makeStore()
     await seedPresetRoles(h.store)
     await seedPresetRoles(h.store)
@@ -274,11 +274,32 @@ describe('preset_roster_v2 — 专业角色扩容', () => {
     'PR审查员', '缺陷定位员', '依赖升级专员', '未审工作巡检员', '工作区清理员', '安全检查员',
     '发布就绪检查员', '发布说明撰写员', 'CI失败分诊员', '部署变更播报员',
     '规格草案撰写员', '文档巡检员', '需求分诊员', '组织者',
+    '找茬员',
   ].sort()
 
-  it('预置名单覆盖 29 个角色（15 个既有 + 14 个 Orca 衍生角色；主管已退役，Router 主会话直接担任主管），不多不少', () => {
+  it('预置名单覆盖 30 个角色（15 个既有 + 14 个 Orca 衍生角色 + 找茬员；主管已退役，Router 主会话直接担任主管），不多不少', () => {
     expect(PRESET_ROLE_TEMPLATES.map((r) => r.name).sort()).toEqual(EXPECTED_NAMES)
     expect(PRESET_ROLE_TEMPLATES.find((r) => r.name === '主管')).toBeUndefined()
+  })
+
+  it('找茬员预置存在：从反方视角找方案设计与实现的漏洞和不足，只读不改、问题清单区分阻断与非阻断', () => {
+    const role = PRESET_ROLE_TEMPLATES.find((r) => r.name === '找茬员')
+    expect(role).toBeDefined()
+    // 首行摘要点明反方视角找漏洞和不足、只报告不代改
+    expect(role!.description.split('\n')[0]).toMatch(/反方/)
+    expect(role!.description.split('\n')[0]).toMatch(/漏洞和不足/)
+    // 覆盖方案设计、实现、测试/验收覆盖、文档与边界条件
+    expect(role!.description).toContain('方案设计')
+    expect(role!.description).toContain('实现')
+    expect(role!.description).toMatch(/测试\/验收覆盖/)
+    expect(role!.description).toContain('文档')
+    expect(role!.description).toContain('边界条件')
+    // 只读不改；带证据/位置的问题清单，区分阻断与非阻断，指出应返回哪个环节
+    expect(role!.description).toContain('只读不改')
+    expect(role!.description).toContain('阻断与非阻断')
+    expect(role!.description).toMatch(/应返回哪个环节/)
+    // 报告链同其他角色
+    expect(role!.description).toContain('报告链：进度、问题与结果报给上级会话')
   })
 
   it('每个角色的职责都是「首行摘要 + 详细正文」两层结构：首行非空且 ≤ 80 字，正文 ≥ 4 行', () => {
