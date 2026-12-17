@@ -74,6 +74,11 @@ function requireNonEmptyString(value: unknown, what: string): string {
 
 /**
  * 构建协作上下文文本。纯函数：相同入参恒等输出，可安全在渲染期重复调用。
+ *
+ * **段落顺序按「共享在前、个体在后」排**（2026-12-17 起）：协作目录 / 工具清单 / 活跃任务 /
+ * 角色清单在同一任务树的各个会话里逐字节相同（子会话的活跃任务按根会话 ID 取，与 Router 同份），
+ * 放在前面就是所有成员共享的那段前缀；按会话/角色不同的内容（当前会话 ID、根会话信息、
+ * 你的角色与职责 / Router 手册）放在后面，不提前打断前缀。
  */
 export function buildCollaborationContext(input: CollaborationContextInput): string {
   if (typeof input !== 'object' || input === null || Array.isArray(input)) {
@@ -86,18 +91,19 @@ export function buildCollaborationContext(input: CollaborationContextInput): str
   const toolList = COLLABORATION_TOOL_NAMES.join(', ')
 
   return [
-    '当前会话 ID：' + sessionId,
-    ...renderRootSessionInfo(input),
-    '',
     '协作记录目录：' + collaborationDir,
     '所有工作记录与角色模板都存在该目录下的 JSON 文件里，文件是唯一事实源。',
     '',
-    ...renderRoleSection(input),
     '可用的协作工具（共 ' + String(COLLABORATION_TOOL_NAMES.length) + ' 个）：' + toolList,
     '记录种类：task（任务说明）、assignment（分工记录）、report（工作报告）、summary（汇总报告）。',
     '',
     ...renderTasks(input.tasks),
     ...renderRoles(input.roles),
+    '',
+    '当前会话 ID：' + sessionId,
+    ...renderRootSessionInfo(input),
+    '',
+    ...renderRoleSection(input),
   ].join('\n')
 }
 

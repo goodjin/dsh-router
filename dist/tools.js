@@ -517,9 +517,57 @@ const dispatchLifetime = new AbortController();
 const APPEND_MARKER = "[追加要求]";
 /** 级别退让写进分工记录正文的首行说明（记录是用户真正读的地方，不能只靠返回值转述）。 */
 const LEVEL_FALLBACK_MARKER = "【级别退让】";
-/** 拼装给子会话的初始指令：公共段 + 个体段（纯函数）。
+/** 共享任务背景块的标题（所有团队成员共享的那一段）。 */
+const TASK_BACKGROUND_HEADING = "## 任务背景（所有团队成员共享）";
+/**
+* 拼装共享任务背景块（纯函数）：任务树顶层任务的标题 + 完整说明。
 *
-*  两段式（B1 双轨装配，缓存友好）：
+* 同一任务树的成员拿到的是同一段文字（逐字一致）——它放在初始指令最前面，就是所有成员
+* 共享的那块前缀。背景来自顶层任务记录（见 resolveTaskBackground），不是调用方临场拼的。
+*/
+function formatTaskBackground(input) {
+	const body = input.body.trim();
+	return [
+		TASK_BACKGROUND_HEADING,
+		"这是本任务树共享的任务背景：同一任务树的成员拿到的是同一段文字（逐字一致）。先看它，再看你要做的这一件。",
+		`顶层任务：${input.title}（taskId：${input.taskId}）`,
+		"顶层任务说明（完整）：",
+		body === "" ? "（无描述）" : body
+	].join("\n");
+}
+/**
+* 沿 parentRecordId 上溯到任务树的顶层任务（parentRecordId 为空的那条），读它的标题与完整说明。
+*
+* 读不到（记录缺失、坏盘、层级成环）→ 返回 undefined（省略该块，不阻断派发）。
+* 任务的父只能是另一个任务（records.ts 的 create 校验），所以上溯路径上的每一跳都是任务记录。
+*/
+async function resolveTaskBackground(records, rootSessionId, taskId) {
+	const seen = /* @__PURE__ */ new Set();
+	let current = taskId;
+	for (;;) {
+		if (seen.has(current)) return void 0;
+		seen.add(current);
+		let record;
+		try {
+			record = (await records.read(rootSessionId, current, current)).record;
+		} catch {
+			return;
+		}
+		if (record.kind !== "task") return void 0;
+		const parent = record.parentRecordId;
+		if (parent === void 0) return formatTaskBackground({
+			taskId: current,
+			title: record.title,
+			body: record.body
+		});
+		current = parent;
+	}
+}
+/** 拼装给子会话的初始指令：共享任务背景（可选，最前）+ 公共段 + 个体段（纯函数）。
+*
+*  三段式（B1 双轨装配 + 共享背景，缓存友好）：
+*  - 共享任务背景（可选）：任务树顶层任务的标题与完整说明——**同一任务树的成员逐字节一致**，
+*    放在**最前面**（先知道整件事在做什么，再看自己这摊）；读不到任务记录时整段省略，不阻断派发；
 *  - 公共段：任务 + 任务/根会话 + 报告链要点——结构与顺序不变，同一任务派出的子会话逐字节一致；
 *  - 个体段：角色名 + 职责正文，放在**末尾**——每个角色不同，放末尾才不会打断前缀共享。
 *
@@ -538,10 +586,19 @@ function composeDispatchInstruction(input) {
 		"工作资料用记录工具保存（task/assignment/report/summary）；进度、问题与结果按报告链报给上级（worker→Router→用户）。",
 		"完成后保存报告记录（标注工作标签），并把结果与产物位置写清楚；不要等待额外系统确认。"
 	];
-	if (input.duty === void 0) return lines.join("\n");
-	const description = input.duty.description.trim();
-	lines.push("", "## 你的角色与职责", `你的角色：${input.duty.roleName}。`, "下面是你的职责说明（你的角色设定，按它行事）：", description === "" ? "（该角色模板未写职责说明）" : description);
-	return lines.join("\n");
+	const head = [];
+	const background = input.sharedBackground?.trim() ?? "";
+	if (background !== "") head.push(background, "");
+	const tail = [];
+	if (input.duty !== void 0) {
+		const description = input.duty.description.trim();
+		tail.push("", "## 你的角色与职责", `你的角色：${input.duty.roleName}。`, "下面是你的职责说明（你的角色设定，按它行事）：", description === "" ? "（该角色模板未写职责说明）" : description);
+	}
+	return [
+		...head,
+		...lines,
+		...tail
+	].join("\n");
 }
 /** 职责要点：职责正文第一段压成一行，超长截断（Agent Society roleDutySummary 同款口径）。 */
 function roleDutyGist(description, max = 160) {
@@ -573,7 +630,7 @@ function composeContinueMessage(input) {
 function buildDispatchTool(deps) {
 	return {
 		name: "router_dispatch",
-		description: "按角色派发子会话（职责由代码注入：系统提示词与初始指令末尾各一份）。传入角色名（须已存在于角色库）、任务内容与派发方式；创建成功自动登记一条分工记录（关联子会话、待处理标签）。归属任务两种给法：给 taskId → 在该任务下派发；省略 taskId → 自动新建一条任务（taskTitle 必填；parentTaskId 可选，新任务作为它的子任务，通常传主任务）。spawn=轻装新建（默认，材料自足，子会话不继承你的对话历史；子会话的背景由任务说明、交接单与工作记录传递，子会话自己读记录）；continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述，消息末尾附一行职责要点）。子会话模型可按能力级别自动选（level 参数，高/中/低，不传默认中），或显式指定 provider + model（必须成对提供），或用 models 传入显式模型列表（provider+model 对象数组）；自动选：从宿主可路由目录里该级别的模型（显式标签 > 内置预填 > 默认中）均匀随机选一个，排成回退链；熔断中的模型会被跳过（按提供方+模型逐个记，出错后一段时间内不参与回退），全部熔断时仍照常派；目录里已不存在的模型与额度不足的模型自动跳过（都不作为起点、不进回退链，目录/额度说明块写明）；所选级别没有可路由模型时退到「中」再派（level.fallback 写明原因）；「中」也没有可路由模型时拒绝派发并说明（建任务前拒绝，不留孤儿任务）。显式指定：传 provider + model（提供方 id + 模型 id，取值来自宿主模型目录），校验目录可路由后作为派发首项；失败后回退链去重续接既有按 level 得到的候选；不传则完全按 level 自动选。显式模型列表（models）：provider+model 对象数组，至少 1 项、无上限；与 provider/model 互斥，只在 spawn 生效；列表内按配置权重选首项，其余按同一顺序作为回退链；失败只在列表内回退，不从全局按 level 选候选。推理强度按换过去那个模型自己的中间档给：目录能查到它声明的档位时取中间一档，查不到就不带这一项（按模型/通道自己的默认）。rootSessionId 必须显式传入。",
+		description: "按角色派发子会话（职责由代码注入：系统提示词与初始指令末尾各一份；初始指令最前面还有一段所有成员共享的「任务背景」）。传入角色名（须已存在于角色库）、任务内容与派发方式；创建成功自动登记一条分工记录（关联子会话、待处理标签）。归属任务两种给法：给 taskId → 在该任务下派发；省略 taskId → 自动新建一条任务（taskTitle 必填；parentTaskId 可选，新任务作为它的子任务，通常传主任务）。spawn=轻装新建（默认，材料自足，子会话不继承你的对话历史；子会话的背景由任务说明、交接单与工作记录传递，子会话自己读记录）；continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述，消息末尾附一行职责要点）。子会话模型可按能力级别自动选（level 参数，高/中/低，不传默认中），或显式指定 provider + model（必须成对提供），或用 models 传入显式模型列表（provider+model 对象数组）；自动选：从宿主可路由目录里该级别的模型（显式标签 > 内置预填 > 默认中）均匀随机选一个，排成回退链；熔断中的模型会被跳过（按提供方+模型逐个记，出错后一段时间内不参与回退），全部熔断时仍照常派；目录里已不存在的模型与额度不足的模型自动跳过（都不作为起点、不进回退链，目录/额度说明块写明）；所选级别没有可路由模型时退到「中」再派（level.fallback 写明原因）；「中」也没有可路由模型时拒绝派发并说明（建任务前拒绝，不留孤儿任务）。显式指定：传 provider + model（提供方 id + 模型 id，取值来自宿主模型目录），校验目录可路由后作为派发首项；失败后回退链去重续接既有按 level 得到的候选；不传则完全按 level 自动选。显式模型列表（models）：provider+model 对象数组，至少 1 项、无上限；与 provider/model 互斥，只在 spawn 生效；列表内按配置权重选首项，其余按同一顺序作为回退链；失败只在列表内回退，不从全局按 level 选候选。推理强度按换过去那个模型自己的中间档给：目录能查到它声明的档位时取中间一档，查不到就不带这一项（按模型/通道自己的默认）。rootSessionId 必须显式传入。",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
@@ -1240,6 +1297,7 @@ function buildDispatchTool(deps) {
 				roleName: role.name,
 				description: role.description.trim()
 			};
+			const sharedBackground = await resolveTaskBackground(deps.records, rootSessionId, taskId);
 			const briefing = composeDispatchInstruction({
 				task,
 				taskId,
@@ -1252,7 +1310,8 @@ function buildDispatchTool(deps) {
 						task,
 						taskId,
 						rootSessionId,
-						duty
+						duty,
+						sharedBackground
 					})
 				}],
 				parent,

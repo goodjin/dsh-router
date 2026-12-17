@@ -3,7 +3,9 @@
  *
  * 模型传：角色名、任务内容、派发方式（spawn 轻装新建 / continue 向既有子会话追加）、
  * 归属任务（可选）。子会话的背景由任务说明、交接单与工作记录传递（子会话自己读记录），
- * 不靠继承 Router 的对话历史。职责注入由代码完成——读角色 md，把**职责注入子会话的系统提示词**
+ * 不靠继承 Router 的对话历史；派发时另有一段**共享任务背景**放在初始指令最前面——取自任务树
+ * 顶层任务的标题与完整说明，同一任务树的成员逐字节一致（见 resolveTaskBackground）。
+ * 职责注入由代码完成——读角色 md，把**职责注入子会话的系统提示词**
  * （上下文行按会话贡献，见 role-duty.ts；初始指令里不再带角色名与职责正文）、经宿主
  * subagents 服务创建子会话（完成通知 delivery:'parent' 由服务包办）、再自动登记一条分工
  * 记录（关联 childId 会话、待处理标签）。模型跳不过去：不调本工具就没有子会话，职责与
@@ -33,7 +35,7 @@
  * 没候选时不出现 agentOptions。
  */
 
-import { CollaborationError, type RecordStore, type RoleStore } from './types.ts'
+import { CollaborationError, type RecordStore, type RoleStore, type WorkRecord } from './types.ts'
 import type { RoleModelCandidate } from './role-models.ts'
 import type { ToolDefinition } from './tools.ts'
 import type { ChildIdReserver } from './child-id.ts'
@@ -176,9 +178,62 @@ export const APPEND_MARKER = '[追加要求]'
 /** 级别退让写进分工记录正文的首行说明（记录是用户真正读的地方，不能只靠返回值转述）。 */
 export const LEVEL_FALLBACK_MARKER = '【级别退让】'
 
-/** 拼装给子会话的初始指令：公共段 + 个体段（纯函数）。
+/** 共享任务背景块的标题（所有团队成员共享的那一段）。 */
+export const TASK_BACKGROUND_HEADING = '## 任务背景（所有团队成员共享）'
+
+/**
+ * 拼装共享任务背景块（纯函数）：任务树顶层任务的标题 + 完整说明。
  *
- *  两段式（B1 双轨装配，缓存友好）：
+ * 同一任务树的成员拿到的是同一段文字（逐字一致）——它放在初始指令最前面，就是所有成员
+ * 共享的那块前缀。背景来自顶层任务记录（见 resolveTaskBackground），不是调用方临场拼的。
+ */
+export function formatTaskBackground(input: { taskId: string; title: string; body: string }): string {
+  const body = input.body.trim()
+  return [
+    TASK_BACKGROUND_HEADING,
+    '这是本任务树共享的任务背景：同一任务树的成员拿到的是同一段文字（逐字一致）。先看它，再看你要做的这一件。',
+    `顶层任务：${input.title}（taskId：${input.taskId}）`,
+    '顶层任务说明（完整）：',
+    body === '' ? '（无描述）' : body,
+  ].join('\n')
+}
+
+/**
+ * 沿 parentRecordId 上溯到任务树的顶层任务（parentRecordId 为空的那条），读它的标题与完整说明。
+ *
+ * 读不到（记录缺失、坏盘、层级成环）→ 返回 undefined（省略该块，不阻断派发）。
+ * 任务的父只能是另一个任务（records.ts 的 create 校验），所以上溯路径上的每一跳都是任务记录。
+ */
+export async function resolveTaskBackground(
+  records: Pick<RecordStore, 'read'>,
+  rootSessionId: string,
+  taskId: string,
+): Promise<string | undefined> {
+  const seen = new Set<string>()
+  let current = taskId
+  for (;;) {
+    if (seen.has(current)) return undefined // 层级成环：宁缺勿错，不臆造背景
+    seen.add(current)
+    let record: WorkRecord
+    try {
+      record = (await records.read(rootSessionId, current, current)).record
+    } catch {
+      return undefined // 读不到就不给背景，绝不阻断派发
+    }
+    if (record.kind !== 'task') return undefined
+    const parent = record.parentRecordId
+    if (parent === undefined) {
+      return formatTaskBackground({ taskId: current, title: record.title, body: record.body })
+    }
+    current = parent
+  }
+}
+
+/** 拼装给子会话的初始指令：共享任务背景（可选，最前）+ 公共段 + 个体段（纯函数）。
+ *
+ *  三段式（B1 双轨装配 + 共享背景，缓存友好）：
+ *  - 共享任务背景（可选）：任务树顶层任务的标题与完整说明——**同一任务树的成员逐字节一致**，
+ *    放在**最前面**（先知道整件事在做什么，再看自己这摊）；读不到任务记录时整段省略，不阻断派发；
  *  - 公共段：任务 + 任务/根会话 + 报告链要点——结构与顺序不变，同一任务派出的子会话逐字节一致；
  *  - 个体段：角色名 + 职责正文，放在**末尾**——每个角色不同，放末尾才不会打断前缀共享。
  *
@@ -191,6 +246,11 @@ export function composeDispatchInstruction(input: {
   taskId: string
   rootSessionId: string
   duty?: { roleName: string; description: string }
+  /**
+   * 共享任务背景块（任务树顶层任务的标题 + 完整说明）。给了就放在最前面；不给就没有这一段。
+   * 纯函数：这段文本由调用方从工作记录读好后传入（读记录不在这里做）。
+   */
+  sharedBackground?: string
 }): string {
   const lines = [
     '本次任务：',
@@ -202,17 +262,22 @@ export function composeDispatchInstruction(input: {
     '工作资料用记录工具保存（task/assignment/report/summary）；进度、问题与结果按报告链报给上级（worker→Router→用户）。',
     '完成后保存报告记录（标注工作标签），并把结果与产物位置写清楚；不要等待额外系统确认。',
   ]
-  if (input.duty === undefined) return lines.join('\n')
-  // 个体段与系统层同一段式（见 collaboration/context.ts 的 renderDuty）：两轨措辞一致，模型读作同一件事。
-  const description = input.duty.description.trim()
-  lines.push(
-    '',
-    '## 你的角色与职责',
-    `你的角色：${input.duty.roleName}。`,
-    '下面是你的职责说明（你的角色设定，按它行事）：',
-    description === '' ? '（该角色模板未写职责说明）' : description,
-  )
-  return lines.join('\n')
+  const head: string[] = []
+  const background = input.sharedBackground?.trim() ?? ''
+  if (background !== '') head.push(background, '')
+  const tail: string[] = []
+  if (input.duty !== undefined) {
+    // 个体段与系统层同一段式（见 collaboration/context.ts 的 renderDuty）：两轨措辞一致，模型读作同一件事。
+    const description = input.duty.description.trim()
+    tail.push(
+      '',
+      '## 你的角色与职责',
+      `你的角色：${input.duty.roleName}。`,
+      '下面是你的职责说明（你的角色设定，按它行事）：',
+      description === '' ? '（该角色模板未写职责说明）' : description,
+    )
+  }
+  return [...head, ...lines, ...tail].join('\n')
 }
 
 /** 职责要点：职责正文第一段压成一行，超长截断（Agent Society roleDutySummary 同款口径）。 */
@@ -258,7 +323,8 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
   return {
     name: 'router_dispatch',
     description:
-      '按角色派发子会话（职责由代码注入：系统提示词与初始指令末尾各一份）。传入角色名（须已存在于角色库）、任务内容与派发方式；' +
+      '按角色派发子会话（职责由代码注入：系统提示词与初始指令末尾各一份；初始指令最前面还有一段所有成员共享的「任务背景」）。' +
+      '传入角色名（须已存在于角色库）、任务内容与派发方式；' +
       '创建成功自动登记一条分工记录（关联子会话、待处理标签）。' +
       '归属任务两种给法：给 taskId → 在该任务下派发；省略 taskId → 自动新建一条任务（taskTitle 必填；' +
       'parentTaskId 可选，新任务作为它的子任务，通常传主任务）。' +
@@ -820,9 +886,11 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       // 职责两轨同一源：同一份 duty 既进初始指令末尾的个体段，也进系统层的职责预热。
       const duties = deps.roleDuties
       const duty = { roleName: role.name, description: role.description.trim() }
-      // 分工记录正文 = 公共段（与 B1 之前逐字节一致）；给子会话的初始指令 = 公共段 + 个体段。
+      // 共享任务背景：从任务树顶层任务读（同树逐字节一致）。读不到就整段省略，不阻断派发。
+      const sharedBackground = await resolveTaskBackground(deps.records, rootSessionId, taskId)
+      // 分工记录正文 = 公共段（与 B1 之前逐字节一致）；给子会话的初始指令 = 共享背景 + 公共段 + 个体段。
       const briefing = composeDispatchInstruction({ task, taskId, rootSessionId })
-      const instruction = composeDispatchInstruction({ task, taskId, rootSessionId, duty })
+      const instruction = composeDispatchInstruction({ task, taskId, rootSessionId, duty, sharedBackground })
       // 创建子会话；失败原样上抛（不落记录，也不替剩下的候选再循环创建）。
       // signal 必传：宿主 startActivation 会 spec.signal.throwIfAborted()，缺席即 TypeError。
       // 序列为空时 request 不出现 agentOptions 键（D6，保持今天的调用形状）。

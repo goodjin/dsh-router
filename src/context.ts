@@ -15,6 +15,10 @@
  * 子会话注入真值（「你的根；本会话 ID」），根会话注入「rootSessionId = 本会话 ID」，
  * 取不到宁缺勿错——交给纯构建器按会话种类渲染（见 collaboration/context.ts）。
  *
+ * 活跃任务视图按**根会话 ID**取：视图缓存以根会话 ID 为键，子会话与 Router 查的是同一份
+ * （子会话按自己的会话 ID 查不到，会显示「没有活跃任务」）。根会话的本会话 ID 就是根会话 ID，
+ * 行为不变；会话种类还没查清时按本会话 ID 查（宁缺勿错）。
+ *
  * 没有职责段的会话（根会话 / Router 会话）拿的是 **Router 手册**：内容来自固定名文件
  * `<dataDir>/collaboration/prompts/router.md`（用户可改，改完 TTL 内或重启后生效），
  * 读文件失败就用内存里的内置默认渲染、不改盘（见 collaboration/router-prompt.ts）。
@@ -183,17 +187,6 @@ export function apply(ctx: ContextHost, config: RouterContextConfig): () => void
       }
       const sessionId = currentSessionId(assembly)
       if (sessionId === undefined) return diagnosticText(dataDir)
-      // 活跃任务视图：同步读缓存；写操作后由 tools/dispatch 行刷新过，通常已是最新。
-      // 缓存没有（刚启动/首次装配）就后台刷一次（fire-and-forget 就地兜底），本轮渲染「加载中」。
-      let tasks: readonly ActiveTaskView[] | undefined
-      try {
-        tasks = ctx.routerCollaboration.activeTasks?.get(sessionId)
-        if (tasks === undefined && ctx.routerCollaboration.activeTasks !== undefined) {
-          ctx.routerCollaboration.activeTasks.refresh(sessionId).catch(() => {})
-        }
-      } catch {
-        tasks = undefined // 读缓存失败按「加载中」渲染，绝不穿透组装路径
-      }
       // 角色职责（被派发的子会话才有）：同步读缓存；没有就后台解析一次（fire-and-forget），
       // 这一拍宁缺勿错——不渲染职责段，绝不穿透组装路径。
       let duty: RoleDuty | undefined
@@ -227,6 +220,24 @@ export function apply(ctx: ContextHost, config: RouterContextConfig): () => void
         rootSessionId = ctx.routerCollaboration.roleDuties?.rootSessionId?.(sessionId)
       } catch {
         rootSessionId = undefined
+      }
+      // 活跃任务视图：同步读缓存；写操作后由 tools/dispatch 行刷新过，通常已是最新。
+      // **子会话按 rootSessionId 查**（视图缓存以根会话 ID 为键，与 Router 查的是同一份，
+      // 否则子会话按自己的会话 ID 查不到、只能显示「没有活跃任务」）；根会话与还没查清的
+      // 仍按本会话 ID 查（根会话的本会话 ID 就是根会话 ID，行为不变）。
+      // 缓存没有（刚启动/首次装配）就后台刷一次（fire-and-forget 就地兜底），本轮渲染「加载中」。
+      const taskKey =
+        kind === 'child' && typeof rootSessionId === 'string' && rootSessionId !== ''
+          ? rootSessionId
+          : sessionId
+      let tasks: readonly ActiveTaskView[] | undefined
+      try {
+        tasks = ctx.routerCollaboration.activeTasks?.get(taskKey)
+        if (tasks === undefined && ctx.routerCollaboration.activeTasks !== undefined) {
+          ctx.routerCollaboration.activeTasks.refresh(taskKey).catch(() => {})
+        }
+      } catch {
+        tasks = undefined // 读缓存失败按「加载中」渲染，绝不穿透组装路径
       }
       const isRoot = kind === 'root'
       return buildCollaborationContext({
