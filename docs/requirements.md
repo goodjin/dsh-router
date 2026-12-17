@@ -129,7 +129,7 @@ Router 一次只服务一个任务：本会话只做当前这一棵任务树（�
 
 ### 派发建任务与追加需求
 
-`router_dispatch` 的 `taskId` 可选：给了就在该任务下派发（一个任务可挂多个子会话）；省略则自动新建一条任务（`taskTitle` 必填；`parentTaskId` 可选，新任务挂父任务下，通常传主任务）。派发有三种：`spawn`（新建子会话，任务说明材料自足）、`fork`（新建并继承父会话已完成轮次作为背景，由 Router 按自身上下文噪声自定是否用）与 `continue`（向既有子会话追加要求）；`fork` 会把父级历史每轮随请求重发、多烧令牌，只在 Router 自己会话上下文长、噪声多、子会话确实需要原始需求背景时才用，否则用 `spawn`。对同一交付物的追加或修改，先用 `router_record_list(taskId, kind=assignment)` 查出该任务下登记的子会话，再用 `mode=continue` 并提供 `expectedChildId` 投递——continue 把追加要求自动拼进归属任务的描述，再向该子会话发消息；归属必须唯一，零个或多个都拒绝、不猜；无回执时报失败，不换用新建模式或 Team 消息。
+`router_dispatch` 的 `taskId` 可选：给了就在该任务下派发（一个任务可挂多个子会话）；省略则自动新建一条任务（`taskTitle` 必填；`parentTaskId` 可选，新任务挂父任务下，通常传主任务）。派发只有两种：`spawn`（新建子会话，任务说明材料自足，子会话不继承 Router 的对话历史；背景靠任务说明、交接单与工作记录传递，子会话自己读记录）与 `continue`（向既有子会话追加要求）。`fork` 已撤掉（2026-12-17，见设计文档 §9.8）。对同一交付物的追加或修改，先用 `router_record_list(taskId, kind=assignment)` 查出该任务下登记的子会话，再用 `mode=continue` 并提供 `expectedChildId` 投递——continue 把追加要求自动拼进归属任务的描述，再向该子会话发消息；归属必须唯一，零个或多个都拒绝、不猜；无回执时报失败，不换用新建模式或 Team 消息。
 
 ### 自交接工具与任务描述驱动的上下文
 

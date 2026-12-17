@@ -500,15 +500,9 @@ function isTripped(table, provider, model, now = Date.now()) {
 
 //#endregion
 //#region src/collaboration/dispatch.ts
-/** 派发方式：spawn 轻装自足新建 / continue 向既有子会话追加 / fork 继承父级已完成轮次的新建。
-*  fork 走宿主 subagents 服务的 fork 提供方（@deepseek-ai/dsh-subagent-fork-in-process，
-*  inheritsParentContext=true：子会话继承父级已完成的对话轮次，每轮随请求重发、多烧令牌）；
-*  何时用由 Router 按自己会话的上下文长短与噪声多少决定。 */
-const DISPATCH_MODES = [
-	"spawn",
-	"continue",
-	"fork"
-];
+/** 派发方式：spawn 轻装自足新建 / continue 向既有子会话追加。
+*  子会话的背景由任务说明、交接单与工作记录传递（子会话自己读记录），不靠继承对话历史。 */
+const DISPATCH_MODES = ["spawn", "continue"];
 /** 能力级别（英文 id；界面显示高/中/低）。medium 是缺省与退让终点。 */
 const DISPATCH_LEVELS = [
 	"high",
@@ -579,7 +573,7 @@ function composeContinueMessage(input) {
 function buildDispatchTool(deps) {
 	return {
 		name: "router_dispatch",
-		description: "按角色派发子会话（职责由代码注入：系统提示词与初始指令末尾各一份）。传入角色名（须已存在于角色库）、任务内容与派发方式；创建成功自动登记一条分工记录（关联子会话、待处理标签）。归属任务两种给法：给 taskId → 在该任务下派发；省略 taskId → 自动新建一条任务（taskTitle 必填；parentTaskId 可选，新任务作为它的子任务，通常传主任务）。spawn=轻装新建（默认，材料自足，子会话不继承你的对话历史）；fork=像 spawn 一样新建子会话，但经宿主 fork 机制让子会话继承你已完成的对话轮次作为背景（继承的是 fork 那一刻的快照，之后父级新增内容不会到达子会话；父级历史每轮随请求重发，会多烧令牌、放大噪声）——只有你自己会话的上下文很长、噪声很多而子会话确实需要原始需求背景时才用，否则用 spawn；continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述，消息末尾附一行职责要点）。子会话模型可按能力级别自动选（level 参数，高/中/低，不传默认中），或显式指定 provider + model（必须成对提供），或用 models 传入显式模型列表（provider+model 对象数组）；自动选：从宿主可路由目录里该级别的模型（显式标签 > 内置预填 > 默认中）均匀随机选一个，排成回退链；熔断中的模型会被跳过（按提供方+模型逐个记，出错后一段时间内不参与回退），全部熔断时仍照常派；目录里已不存在的模型与额度不足的模型自动跳过（都不作为起点、不进回退链，目录/额度说明块写明）；所选级别没有可路由模型时退到「中」再派（level.fallback 写明原因）；「中」也没有可路由模型时拒绝派发并说明（建任务前拒绝，不留孤儿任务）。显式指定：传 provider + model（提供方 id + 模型 id，取值来自宿主模型目录），校验目录可路由后作为派发首项；失败后回退链去重续接既有按 level 得到的候选；不传则完全按 level 自动选。显式模型列表（models）：provider+model 对象数组，至少 1 项、无上限；与 provider/model 互斥，只在新建模式（spawn / fork）生效；列表内按配置权重选首项，其余按同一顺序作为回退链；失败只在列表内回退，不从全局按 level 选候选。推理强度按换过去那个模型自己的中间档给：目录能查到它声明的档位时取中间一档，查不到就不带这一项（按模型/通道自己的默认）。rootSessionId 必须显式传入。",
+		description: "按角色派发子会话（职责由代码注入：系统提示词与初始指令末尾各一份）。传入角色名（须已存在于角色库）、任务内容与派发方式；创建成功自动登记一条分工记录（关联子会话、待处理标签）。归属任务两种给法：给 taskId → 在该任务下派发；省略 taskId → 自动新建一条任务（taskTitle 必填；parentTaskId 可选，新任务作为它的子任务，通常传主任务）。spawn=轻装新建（默认，材料自足，子会话不继承你的对话历史；子会话的背景由任务说明、交接单与工作记录传递，子会话自己读记录）；continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述，消息末尾附一行职责要点）。子会话模型可按能力级别自动选（level 参数，高/中/低，不传默认中），或显式指定 provider + model（必须成对提供），或用 models 传入显式模型列表（provider+model 对象数组）；自动选：从宿主可路由目录里该级别的模型（显式标签 > 内置预填 > 默认中）均匀随机选一个，排成回退链；熔断中的模型会被跳过（按提供方+模型逐个记，出错后一段时间内不参与回退），全部熔断时仍照常派；目录里已不存在的模型与额度不足的模型自动跳过（都不作为起点、不进回退链，目录/额度说明块写明）；所选级别没有可路由模型时退到「中」再派（level.fallback 写明原因）；「中」也没有可路由模型时拒绝派发并说明（建任务前拒绝，不留孤儿任务）。显式指定：传 provider + model（提供方 id + 模型 id，取值来自宿主模型目录），校验目录可路由后作为派发首项；失败后回退链去重续接既有按 level 得到的候选；不传则完全按 level 自动选。显式模型列表（models）：provider+model 对象数组，至少 1 项、无上限；与 provider/model 互斥，只在 spawn 生效；列表内按配置权重选首项，其余按同一顺序作为回退链；失败只在列表内回退，不从全局按 level 选候选。推理强度按换过去那个模型自己的中间档给：目录能查到它声明的档位时取中间一档，查不到就不带这一项（按模型/通道自己的默认）。rootSessionId 必须显式传入。",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
@@ -599,19 +593,19 @@ function buildDispatchTool(deps) {
 				mode: {
 					type: "string",
 					enum: [...DISPATCH_MODES],
-					description: "spawn 新建子会话（默认，轻装不继承对话历史）；fork 像 spawn 一样新建，但经宿主 fork 机制继承父级已完成轮次作为背景（仅在父级上下文长、噪声多且子会话需要原始需求背景时用，否则用 spawn）；continue 向 expectedChildId 指定的既有子会话追加要求，失败不换模式"
+					description: "spawn 新建子会话（默认，轻装不继承对话历史，背景靠任务说明、交接单与记录传递）；continue 向 expectedChildId 指定的既有子会话追加要求，失败不换模式"
 				},
 				provider: {
 					type: "string",
-					description: "模型提供方 id（宿主模型目录里的提供方）；与 model 必须成对提供，只在新建模式（spawn / fork）生效；与 models 互斥；不传则按 level 自动选"
+					description: "模型提供方 id（宿主模型目录里的提供方）；与 model 必须成对提供，只在 spawn 生效；与 models 互斥；不传则按 level 自动选"
 				},
 				model: {
 					type: "string",
-					description: "模型 id（该提供方下的模型）；与 provider 必须成对提供，只在新建模式（spawn / fork）生效；与 models 互斥；不传则按 level 自动选"
+					description: "模型 id（该提供方下的模型）；与 provider 必须成对提供，只在 spawn 生效；与 models 互斥；不传则按 level 自动选"
 				},
 				models: {
 					type: "array",
-					description: "显式模型列表：provider+model 对象数组（至少 1 项，无上限）；与 provider/model 互斥，只在新建模式（spawn / fork）生效；列表内按配置权重选首项、其余按同一顺序回退，失败只在列表内回退，不从全局按 level 选候选",
+					description: "显式模型列表：provider+model 对象数组（至少 1 项，无上限）；与 provider/model 互斥，只在 spawn 生效；列表内按配置权重选首项、其余按同一顺序回退，失败只在列表内回退，不从全局按 level 选候选",
 					items: {
 						type: "object",
 						additionalProperties: false,
@@ -631,7 +625,7 @@ function buildDispatchTool(deps) {
 				level: {
 					type: "string",
 					enum: [...DISPATCH_LEVELS],
-					description: "能力级别：high/medium/low（界面显示 高/中/低），不传默认 medium；只对新建模式（spawn / fork）生效。不传 provider/model 时从该级别的候选里均匀随机选一个并自动排成回退链"
+					description: "能力级别：high/medium/low（界面显示 高/中/低），不传默认 medium；只对 spawn 生效。不传 provider/model 时从该级别的候选里均匀随机选一个并自动排成回退链"
 				},
 				taskId: {
 					type: "string",
@@ -940,7 +934,7 @@ function buildDispatchTool(deps) {
 			const roleName = nonEmpty(a.role, "role").trim();
 			const task = nonEmpty(a.task, "task");
 			const mode = a.mode;
-			if (mode !== "spawn" && mode !== "continue" && mode !== "fork") throw new CollaborationError("INVALID_INPUT", `mode 必须是 ${DISPATCH_MODES.join(" 或 ")}`);
+			if (mode !== "spawn" && mode !== "continue") throw new CollaborationError("INVALID_INPUT", `mode 必须是 ${DISPATCH_MODES.join(" 或 ")}`);
 			if (mode !== "continue" && a.expectedChildId !== void 0) throw new CollaborationError("INVALID_INPUT", "expectedChildId 只能配合 continue 使用，新建不需要");
 			const selection = validateModelSelection(a, mode);
 			const explicitModel = selection.kind === "single" ? {
@@ -1304,7 +1298,7 @@ function buildDispatchTool(deps) {
 			let startedActivation;
 			try {
 				startedActivation = await deps.subagents.startActivation({
-					provider: mode === "fork" ? "fork" : "spawn",
+					provider: "spawn",
 					label: `${role.name}·${taskId}`,
 					parent,
 					prompt: request.prompt,
@@ -1860,14 +1854,14 @@ function parseExplicitModelItem(value, index) {
 }
 /**
 * 校验显式模型选择：provider + model 必须成对；models 为非空对象数组、项内字段非空、无重复项；
-* models 与 provider/model 互斥；两者都只在新建模式（spawn / fork）生效（continue 携带则拒绝）。
+* models 与 provider/model 互斥；两者都只在 spawn 生效（continue 携带则拒绝）。
 * 全部校验都在任何副作用之前完成。
 */
 function validateModelSelection(args, mode) {
 	const hasProvider = args.provider !== void 0;
 	const hasModel = args.model !== void 0;
 	if (args.models !== void 0) {
-		if (mode === "continue") throw new CollaborationError("INVALID_INPUT", "models 只在新建模式（spawn / fork）生效，continue 模式不接受（向既有子会话追加要求不能改模型）");
+		if (mode === "continue") throw new CollaborationError("INVALID_INPUT", "models 只在 spawn 生效，continue 模式不接受（向既有子会话追加要求不能改模型）");
 		if (hasProvider || hasModel) throw new CollaborationError("INVALID_INPUT", "models 与 provider/model 互斥，不能同时提供");
 		if (!Array.isArray(args.models)) throw new CollaborationError("INVALID_INPUT", "models 必须是 {provider, model} 对象数组");
 		if (args.models.length === 0) throw new CollaborationError("INVALID_INPUT", "models 至少需要 1 个模型（空数组不接受）");
@@ -1886,7 +1880,7 @@ function validateModelSelection(args, mode) {
 		};
 	}
 	if (!hasProvider && !hasModel) return { kind: "none" };
-	if (mode === "continue") throw new CollaborationError("INVALID_INPUT", "provider/model 只在新建模式（spawn / fork）生效，continue 模式不接受（向既有子会话追加要求不能改模型）");
+	if (mode === "continue") throw new CollaborationError("INVALID_INPUT", "provider/model 只在 spawn 生效，continue 模式不接受（向既有子会话追加要求不能改模型）");
 	if (!hasProvider || !hasModel) throw new CollaborationError("INVALID_INPUT", "provider 和 model 必须成对提供（都传或都不传）");
 	return {
 		kind: "single",

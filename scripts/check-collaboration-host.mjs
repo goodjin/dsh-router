@@ -76,7 +76,7 @@ function assertCompositionInheritance(candidate, patch) {
   }
 
   // 原生子代理：只挂 subagent-control（控制与发现）；派发统一走 router_dispatch
-  // （2026-11-18 起原生 spawn 工具行删除——防绕过职责注入；spawn/fork 后端由 base 全局提供）。
+  // （2026-11-18 起原生 spawn 工具行删除——防绕过职责注入；spawn 后端由 base 全局提供）。
   const text = readFileSync(patch, 'utf8')
   if (!/@deepseek-ai\/dsh-tool-subagent-control'/.test(text)) {
     problems.push('缺少原生 subagent-control 行')

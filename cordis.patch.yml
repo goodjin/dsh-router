@@ -89,10 +89,9 @@
           # 用户提问（宿主原生浮窗）。
           - id: ask-user
             name: '@deepseek-ai/dsh-tool-ask-user'
-          # 子代理（宿主原生服务由 base 全局提供：subagents + spawn / fork 后端；
-          # 两个宿主 base 都已注册 providerName=spawn 与 providerName=fork，本 patch 无需新增行）。
-          # 控制与发现挂原生工具；派发走 router_dispatch（代码注入职责、内部按 mode 选
-          # spawn / fork），不再挂原生 spawn 工具——防绕过职责注入。
+          # 子代理（宿主原生服务由 base 全局提供：subagents + spawn 后端）。
+          # 控制与发现挂原生工具；派发走 router_dispatch（代码注入职责、内部选
+          # spawn），不再挂原生 spawn 工具——防绕过职责注入。
           # 2026-11-18 删 tool-subagent-list-agents 子路径行：桌面 0.2.2-rc.1 已把
           # list_agents 并进主包、./list-agents 导出被删，单挂此行会让预设整树回滚。
           # 2026-11-18 删 tool-subagent（provider spawn）行：派发统一走 router_dispatch。

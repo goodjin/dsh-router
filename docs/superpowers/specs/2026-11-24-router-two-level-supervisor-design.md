@@ -37,7 +37,7 @@
 参数：`rootSessionId`、`role`、`task`、`mode` 必填；`taskId` / `taskTitle` / `parentTaskId` /
 `expectedChildId` 按模式可选。
 
-- **spawn / fork（新建）**：先读角色（无副作用，角色不存在什么都不写）；再解析归属任务——给了
+- **spawn（新建；fork 已于 2026-12-17 撤掉，见 §9.8）**：先读角色（无副作用，角色不存在什么都不写）；再解析归属任务——给了
   `taskId` 用它（任务必须存在），省略则 `records.create(kind=task, parentRecordId=parentTaskId)`
   自动建一条；然后经 subagents 服务创建子会话（初始指令含任务、**本任务 taskId**、根会话、
   两级报告链——**不含角色名与职责正文**：职责由上下文行按会话注入子会话的系统提示词，
@@ -256,4 +256,19 @@ Router 收到的是用户原始需求，子会话若能共享这些背景有好�
 - **continue**：向既有子会话追加要求（不变）。
 
 宿主 fork 能力（`@deepseek-ai/dsh-subagent-fork-in-process`）始终在，`cordis.patch.yml` 无需新增
-声明行。§9.5/§9.6 的历史原文保留（记录当时的删除决策），以本节为最新口径。
+声明行。§9.5/§9.6 的历史原文保留（记录当时的删除决策）。
+
+> 2026-12-17 更新：用户改主意，fork 再次撤掉（派发回到 spawn / continue 两种）；本节只作历史记录，
+> 以 §9.8 为最新口径。
+
+### 9.8 增补：撤掉 fork 派发模式（2026-12-17）
+
+用户新决定：Router 加入交接单、任务记录与聚焦规范后，fork 已不合适——子会话的背景应由任务说明、
+交接单与工作记录传递（子会话自己读记录）；fork 会把父对话每轮重发、多烧 token、放大视角噪声。
+
+据此撤掉 fork（§3 派发契约的 mode 从 spawn/continue/fork 回到 spawn/continue）：
+- **spawn**：轻装新建，不继承父级历史（常规默认；背景靠任务说明、交接单与记录传递）。
+- **continue**：向既有子会话追加要求（不变）。
+- 新建子会话的 `provider` 固定传 `spawn`；`mode=fork` 被 `INVALID_INPUT` 拒绝（不创建子会话、
+  不落记录）；工具描述、Router 手册与文档里的现行 fork 措辞一并清掉。
+- §9.5（删除 fork）与 §9.7（恢复 fork）的历史原文保留，记录两次决策；以本节为最新口径。
