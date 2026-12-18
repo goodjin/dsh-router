@@ -312,3 +312,12 @@ Router 收到的是用户原始需求，子会话若能共享这些背景有好�
   归档/巡检/发布）、以及「由 Router 最终判断、来源已结束或拿不准就 spawn、共享背景块之上再带细节」。
 - 测试：`tests/collaboration/dispatch.spec.ts` 新增 `dispatch_fork_relay` 用例组；`prompt.spec.ts` 增补
   手册断言；`mode=fork` 仍被拒、`mode` 枚举仍只有两种。
+
+> 2026-12-18 更新：`fromChildId` / fork 接力实现已撤掉。宿主限制「已结束的子会话不能当 fork 来源」
+> （见上「关键限制」），按现有流程用不上，用户决定先撤掉这个参数与机制：`router_dispatch` 恢复原样
+> （只有 `spawn` / `continue`；`spawn` 的 `parent=调用方`、`provider='spawn'`、`maxDepth=2`、`delivery='parent'`），
+> 去掉 `fromChildId` 参数与校验、`liveAgent` 装配、`forkFrom` 返回值与初始指令过渡说明；现行口径回到
+> 「派发只有 spawn / continue；子会话背景靠任务说明、交接单与工作记录传递」。
+> 但 Router 手册里的**角色分类规范保留**：改写成「## 分工衔接参考（谁接谁的活）」——说明子会话之间不继承
+> 对话历史、上游产出靠工作报告记录/交接单/任务描述传递；列出哪些角色适合承接上游上下文、哪些需要独立视角，
+> 其余由 Router 按当前任务判断（不再指向任何 fork 参数）。本节实现描述只作历史记录。

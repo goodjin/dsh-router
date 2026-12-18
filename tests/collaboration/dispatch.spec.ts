@@ -261,20 +261,15 @@ describe('dispatch_spawns_and_records — 创建子会话并登记分工记录',
     expect(result.record.recordId).toBe(record.id)
   })
 
-  it('mode 枚举只有 spawn / continue；fork 接力是 spawn 的可选来源 fromChildId；工具描述说明背景靠任务说明、交接单与记录传递', async () => {
+  it('mode 枚举只有 spawn / continue（fork 已撤掉）；工具描述说明背景靠任务说明、交接单与记录传递', async () => {
     const { records, roles } = await makeDeps()
     const tool = buildDispatchTool({ records, roles })
-    const schema = tool.parameters as { properties?: { mode?: { enum?: unknown[]; description?: string }; fromChildId?: { type?: string; description?: string } } }
+    const schema = tool.parameters as { properties?: { mode?: { enum?: unknown[]; description?: string } } }
     expect(schema.properties?.mode?.enum).toEqual(['spawn', 'continue'])
     expect(schema.properties?.mode?.description).not.toContain('fork')
     expect(schema.properties?.mode?.description).toContain('spawn')
     expect(schema.properties?.mode?.description).toContain('continue')
-    // fromChildId：可选的 fork 接力来源（只在 spawn 生效），说明里写清来源须登记且仍在运行。
-    expect(schema.properties?.fromChildId?.type).toBe('string')
-    expect(schema.properties?.fromChildId?.description).toContain('fork')
-    expect(schema.properties?.fromChildId?.description).toContain('仍在运行')
-    expect(tool.description).toContain('fork 接力')
-    expect(tool.description).toContain('fromChildId')
+    expect(tool.description).not.toContain('fork')
     expect(tool.description).toContain('背景由任务说明、交接单与工作记录传递')
     expect(tool.description).toContain('只在 spawn 生效')
   })
@@ -291,126 +286,6 @@ describe('dispatch_spawns_and_records — 创建子会话并登记分工记录',
       .rejects.toThrow(/mode 必须是 spawn 或 continue$/)
     expect(sub.started()).toBeUndefined()
     expect(await records.list('root-1', { taskId, kind: 'assignment' })).toEqual([])
-  })
-})
-
-describe('dispatch_fork_relay — spawn 带 fromChildId 从上游子会话 fork 接力', () => {
-  /** 建一条分工记录，把来源子会话登记到任务树下（fork 来源须先登记）。 */
-  async function registerSource(records: ReturnType<typeof createRecordStore>, taskId: string, childId = 'child-src', label = '调研员'): Promise<void> {
-    await records.create('root-1', {
-      kind: 'assignment',
-      taskId,
-      title: `${label}：调研`,
-      body: '只读调研',
-      sessions: [{ sessionId: childId, label }],
-    })
-  }
-
-  it('来源已登记且仍在运行：provider=fork、parent=来源 live agent、maxDepth=3、delivery=caller，初始指令带过渡说明', async () => {
-    const { records, roles } = await makeDeps()
-    await roles.save({ name: '执行者', description: '拆解并汇总。' })
-    await roles.save({ name: '调研员', description: '只调研不改动。' })
-    const taskId = await makeTask(records)
-    await registerSource(records, taskId)
-    const sourceAgent = { id: 'child-src', session: 'child-src' }
-    const sub = fakeSubagents('child-fork')
-    const tool = buildDispatchTool({
-      records,
-      roles,
-      subagents: sub.face,
-      modelCatalog: dispatchableCatalog(),
-      liveAgent: (id) => (id === 'child-src' ? sourceAgent : undefined),
-    })
-    const result = (await run(tool, { ...BASE_ARGS, taskId, role: '执行者', fromChildId: 'child-src' })) as { childId: string; forkFrom?: { childId: string; role?: string } }
-    expect(result.childId).toBe('child-fork')
-    expect(result.forkFrom).toEqual({ childId: 'child-src', role: '调研员' })
-    const started = sub.started()!
-    expect(started.provider).toBe('fork')
-    expect(started.parent).toBe(sourceAgent)
-    expect(started.maxDepth).toBe(3)
-    // 来源 worker 不是 Router：完成通知用 caller（不吵醒来源会话），结果照旧走报告链。
-    expect(started.delivery).toBe('caller')
-    // 初始指令带过渡说明：这段上下文来自 调研员 的会话；现在你是 执行者。
-    expect(started.promptText).toContain('## fork 接力（从上游子会话继承上下文）')
-    expect(started.promptText).toContain('这段上下文来自 调研员（child-src）的会话；现在你是 执行者。')
-    expect(started.promptText).toContain('send_message 报给 Router')
-    // 其余照旧：职责个体段仍在、分工记录照常登记并关联新会话。
-    expect(started.promptText).toContain('你的角色：执行者。')
-    const list = await records.list('root-1', { taskId, kind: 'assignment' })
-    expect(list.some((row) => (row.sessions ?? []).some((link) => link.sessionId === 'child-fork'))).toBe(true)
-  })
-
-  it('来源未在本根会话的任务树登记 → INVALID_INPUT，不创建子会话、不落记录', async () => {
-    const { records, roles } = await makeDeps()
-    await roles.save({ name: '执行者', description: 'd' })
-    const taskId = await makeTask(records)
-    const sub = fakeSubagents()
-    const tool = buildDispatchTool({
-      records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog(),
-      liveAgent: () => ({ id: 'child-ghost' }),
-    })
-    const before = await records.list('root-1')
-    await expect(run(tool, { ...BASE_ARGS, taskId, fromChildId: 'child-ghost' }))
-      .rejects.toMatchObject({ code: 'INVALID_INPUT' })
-    expect(sub.started()).toBeUndefined()
-    expect(await records.list('root-1')).toEqual(before)
-  })
-
-  it('来源已登记但已结束（不在运行/liveAgent 取不到）→ INVALID_INPUT 并提示改用普通 spawn', async () => {
-    const { records, roles } = await makeDeps()
-    await roles.save({ name: '执行者', description: 'd' })
-    const taskId = await makeTask(records)
-    await registerSource(records, taskId)
-    const sub = fakeSubagents()
-    const tool = buildDispatchTool({
-      records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog(),
-      liveAgent: () => undefined,
-    })
-    const before = await records.list('root-1')
-    await expect(run(tool, { ...BASE_ARGS, taskId, fromChildId: 'child-src' }))
-      .rejects.toThrow(/不在运行[\s\S]*普通 spawn/)
-    expect(sub.started()).toBeUndefined()
-    expect(await records.list('root-1')).toEqual(before)
-  })
-
-  it('fromChildId 只配合 spawn：mode=continue 携带被拒', async () => {
-    const { records, roles } = await makeDeps()
-    const tool = buildDispatchTool({ records, roles })
-    await expect(run(tool, { ...BASE_ARGS, mode: 'continue', expectedChildId: 'child-src', fromChildId: 'child-src' }))
-      .rejects.toThrow(/fromChildId 只配合 spawn/)
-  })
-
-  it('宿主未注册 fork 提供方 → 清晰报错（IO_ERROR），不留分工记录', async () => {
-    const { records, roles } = await makeDeps()
-    await roles.save({ name: '执行者', description: 'd' })
-    await roles.save({ name: '调研员', description: 'd' })
-    const taskId = await makeTask(records)
-    await registerSource(records, taskId)
-    const sub = fakeSubagents()
-    sub.setFail(new Error('no subagent provider registered for "fork"'))
-    const tool = buildDispatchTool({
-      records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog(),
-      liveAgent: () => ({ id: 'child-src' }),
-    })
-    await expect(run(tool, { ...BASE_ARGS, taskId, fromChildId: 'child-src' }))
-      .rejects.toThrow(/宿主未注册 fork 提供方[\s\S]*普通 spawn/)
-    const list = await records.list('root-1', { taskId, kind: 'assignment' })
-    expect(list).toHaveLength(1) // 只有来源那一条，本次没落记录
-    expect(list[0]!.sessions).toEqual([{ sessionId: 'child-src', label: '调研员' }])
-  })
-
-  it('composeDispatchInstruction：给 forkFrom 时在公共段前插入过渡说明；不给时输出逐字节不变', () => {
-    const base = { task: '补测试', taskId: 'task-1', rootSessionId: 'root-1' }
-    const plain = composeDispatchInstruction(base)
-    const forked = composeDispatchInstruction({ ...base, forkFrom: { childId: 'child-src', sourceRole: '调研员', targetRole: '执行者' } })
-    expect(forked.startsWith('## fork 接力（从上游子会话继承上下文）')).toBe(true)
-    expect(forked).toContain('这段上下文来自 调研员（child-src）的会话；现在你是 执行者。')
-    expect(forked.endsWith(plain)).toBe(true)
-    expect(plain).not.toContain('fork 接力')
-    // 来源角色缺失时用中性说法，不出现空括号或 undefined。
-    const anonymous = composeDispatchInstruction({ ...base, forkFrom: { childId: 'child-x', targetRole: '执行者' } })
-    expect(anonymous).toContain('这段上下文来自 上游子会话（child-x）的会话；现在你是 执行者。')
-    expect(anonymous).not.toContain('undefined')
   })
 })
 

@@ -5,16 +5,6 @@
  * 归属任务（可选）。子会话的背景由任务说明、交接单与工作记录传递（子会话自己读记录），
  * 不靠继承 Router 的对话历史；派发时另有一段**共享任务背景**放在初始指令最前面——取自任务树
  * 顶层任务的标题与完整说明，同一任务树的成员逐字节一致（见 resolveTaskBackground）。
- *
- * fork 接力（spawn 的可选来源 fromChildId）：给了 fromChildId 就经宿主 fork 提供方、以该
- * 来源子会话为 parent 新建——新会话继承来源会话已完成的对话轮次（宿主 manager.startLocal
- * 按 provider.inheritsParentContext 取 parent.session.seq 作为 forkAsOf 播种）。来源必须
- * **仍在运行（resident）**：宿主在子会话空闲落地时立刻 dispose 并移出 resident，已结束的
- * 子会话既不在 ctx.agents 也不在 resident，rootOf/startActivation 都不接受它当 parent（没有
- * 不带消息冷恢复的公共入口），所以已结束的来源一律清晰拒绝、退回普通 spawn。fork 子会话的
- * parent 是来源 worker 而不是 Router，故 delivery 用 'caller'（不让完成通知吵醒来源 worker，
- * 结果照旧按既有报告链由 worker 用 send_message + 报告记录报给 Router）；maxDepth 提到 3
- * 以容纳「worker → fork 子会话 → 再 fork」的链。来源须在本根会话的任务树里有分工登记。
  * 职责注入由代码完成——读角色 md，把**职责注入子会话的系统提示词**
  * （上下文行按会话贡献，见 role-duty.ts；初始指令里不再带角色名与职责正文）、经宿主
  * subagents 服务创建子会话（完成通知 delivery:'parent' 由服务包办）、再自动登记一条分工
@@ -81,7 +71,7 @@ export interface SubagentsFace {
     maxDepth?: number
     agentOptions?: { provider: string; model: string; reasoningEffort?: ChildReasoningEffort }
     signal?: unknown
-    delivery: 'parent' | 'caller'
+    delivery: 'parent'
     /**
      * 预分配的子会话 ID（0.2.2-rc.1 起采纳为子会话 ID；与已有会话冲突时抛 DUPLICATE_CHILD）。
      * 更早的宿主忽略这个键、按自己的方式生成 ID——派发侧据返回值判断并补做绑定。
@@ -102,12 +92,6 @@ export interface DispatchDeps {
   records: RecordStore
   roles: RoleStore
   subagents?: SubagentsFace
-  /**
-   * 取某个子会话当前 live（resident）的 agent（fork 接力用；可选）。
-   * 缺席或取不到（子会话已结束被宿主 dispose / 不在注册表）→ 来源不可用，拒绝 fork。
-   * 宿主默认装配走 ctx.get('agents').get(childId)；测试里注入假对象即可。
-   */
-  liveAgent?: (childId: string) => unknown
   /** 写记录成功后的回调（刷新活跃任务视图缓存）；缺席时不调。失败只告警，不影响派发结果。 */
   afterWrite?: (rootSessionId: string) => Promise<void>
   /** 本次 apply 的子会话候选游标。缺席时仍按序列传 agentOptions，只是不登记切换。 */
@@ -178,13 +162,6 @@ interface DispatchExec {
 /** 派发方式：spawn 轻装自足新建 / continue 向既有子会话追加。
  *  子会话的背景由任务说明、交接单与工作记录传递（子会话自己读记录），不靠继承对话历史。 */
 const DISPATCH_MODES = ['spawn', 'continue'] as const
-
-/** 普通 spawn 的递归深度上限（与历史口径一致：Root→worker 一层）。 */
-const SPAWN_MAX_DEPTH = 2
-/** fork 接力的递归深度上限：容纳「worker（深度 1）→ fork 子会话（2）→ 再 fork（3）」的链。 */
-export const FORK_RELAY_MAX_DEPTH = 3
-/** fork 接力使用的宿主 provider 名（dsh-base 注册的 subagent-fork-in-process）。 */
-export const FORK_PROVIDER = 'fork'
 
 /** 能力级别（英文 id；界面显示高/中/低）。medium 是缺省与退让终点。 */
 export const DISPATCH_LEVELS = ['high', 'medium', 'low'] as const
@@ -274,11 +251,6 @@ export function composeDispatchInstruction(input: {
    * 纯函数：这段文本由调用方从工作记录读好后传入（读记录不在这里做）。
    */
   sharedBackground?: string
-  /**
-   * fork 接力来源（可选）：给了就在共享背景之后、公共段之前插入一段过渡说明——
-   * 「这段上下文来自 <来源角色> 的会话；现在你是 <角色>」。不给就没有这一段（普通 spawn 逐字节不变）。
-   */
-  forkFrom?: { childId: string; sourceRole?: string; targetRole: string }
 }): string {
   const lines = [
     '本次任务：',
@@ -293,7 +265,6 @@ export function composeDispatchInstruction(input: {
   const head: string[] = []
   const background = input.sharedBackground?.trim() ?? ''
   if (background !== '') head.push(background, '')
-  if (input.forkFrom !== undefined) head.push(formatForkRelayNote(input.forkFrom), '')
   const tail: string[] = []
   if (input.duty !== undefined) {
     // 个体段与系统层同一段式（见 collaboration/context.ts 的 renderDuty）：两轨措辞一致，模型读作同一件事。
@@ -307,21 +278,6 @@ export function composeDispatchInstruction(input: {
     )
   }
   return [...head, ...lines, ...tail].join('\n')
-}
-
-/**
- * fork 接力过渡说明（纯函数）：新会话继承的是来源会话已完成的轮次，必须一句话点明
- * 「这段上下文来自谁、你现在是谁」，并说明完成通知不经来源会话（直接上级是 Router）。
- */
-export function formatForkRelayNote(input: { childId: string; sourceRole?: string; targetRole: string }): string {
-  const source = input.sourceRole?.trim() === undefined || input.sourceRole.trim() === ''
-    ? `上游子会话（${input.childId}）`
-    : `${input.sourceRole.trim()}（${input.childId}）`
-  return [
-    '## fork 接力（从上游子会话继承上下文）',
-    `这段上下文来自 ${source}的会话；现在你是 ${input.targetRole}。上面是上游会话已完成的对话轮次，接着做你这一棒。`,
-    '你的直接上级是 Router（根会话）：进度与结果照旧用 send_message 报给 Router、并写工作报告记录；来源会话不会收到你的完成通知。',
-  ].join('\n')
 }
 
 /** 职责要点：职责正文第一段压成一行，超长截断（Agent Society roleDutySummary 同款口径）。 */
@@ -374,7 +330,6 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       'parentTaskId 可选，新任务作为它的子任务，通常传主任务）。' +
       'spawn=轻装新建（默认，材料自足，子会话不继承你的对话历史；子会话的背景由任务说明、交接单与工作记录传递，子会话自己读记录）；' +
       'continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述，消息末尾附一行职责要点）。' +
-      'fork 接力（spawn 的可选来源 fromChildId）：spawn 时给 fromChildId（同一任务树分工记录里登记、且仍在运行中的子会话）就从该来源 fork 新建——宿主 fork 提供方以来源会话为 parent，新会话继承来源已完成的对话轮次，初始指令注明上下文来自哪个角色；来源已结束/未登记/不在运行则拒绝并说明（退回普通 spawn）。' +
       '子会话模型可按能力级别自动选（level 参数，高/中/低，不传默认中），或显式指定 provider + model（必须成对提供），或用 models 传入显式模型列表（provider+model 对象数组）；' +
       '自动选：从宿主可路由目录里该级别的模型（显式标签 > 内置预填 > 默认中）均匀随机选一个，排成回退链；熔断中的模型会被跳过（按提供方+模型逐个记，出错后一段时间内不参与回退），' +
       '全部熔断时仍照常派；目录里已不存在的模型与额度不足的模型自动跳过（都不作为起点、不进回退链，目录/额度说明块写明）；' +
@@ -396,10 +351,6 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           type: 'string',
           enum: [...DISPATCH_MODES],
           description: 'spawn 新建子会话（默认，轻装不继承对话历史，背景靠任务说明、交接单与记录传递）；continue 向 expectedChildId 指定的既有子会话追加要求，失败不换模式',
-        },
-        fromChildId: {
-          type: 'string',
-          description: '可选，fork 接力来源：指定来源子会话 childId（须在本任务树分工记录里登记、且仍在运行/未结束）。给定则走 fork 新建——以来源会话为 parent，继承它已完成的对话轮次，初始指令注明「这段上下文来自 <来源角色> 的会话；现在你是 <角色>」；来源已结束（宿主已释放）或未登记会拒绝并说明，退回普通 spawn。只配合 spawn 使用（continue 不接受）；不给则普通 spawn',
         },
         provider: { type: 'string', description: '模型提供方 id（宿主模型目录里的提供方）；与 model 必须成对提供，只在 spawn 生效；与 models 互斥；不传则按 level 自动选' },
         model: { type: 'string', description: '模型 id（该提供方下的模型）；与 provider 必须成对提供，只在 spawn 生效；与 models 互斥；不传则按 level 自动选' },
@@ -607,9 +558,6 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       if (mode !== 'continue' && a.expectedChildId !== undefined) {
         throw new CollaborationError('INVALID_INPUT', 'expectedChildId 只能配合 continue 使用，新建不需要')
       }
-      if (mode === 'continue' && a.fromChildId !== undefined) {
-        throw new CollaborationError('INVALID_INPUT', 'fromChildId 只配合 spawn（fork 接力）使用；continue 直接向 expectedChildId 指定的子会话追加要求')
-      }
       // 显式模型参数（provider/model 与 models 互斥）：形状、互斥与模式校验都在任何副作用之前。
       const selection = validateModelSelection(a, mode)
       const explicitModel = selection.kind === 'single' ? { provider: selection.provider, model: selection.model } : undefined
@@ -676,42 +624,9 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         }
       }
 
-      // ── spawn：新建子会话（可带 fromChildId 走 fork 接力） ─────────────────────
-      // 新建默认走 spawn：子会话背景靠任务说明、交接单与工作记录传递（子会话自己读记录），
-      // 不继承 Router 的对话历史。给了 fromChildId 则走宿主 fork 提供方：以该来源子会话为
-      // parent，继承它已完成的轮次。级别参数：只在 spawn 生效（continue 在上面已直接返回），缺省 medium。
-      // fork 来源校验（只读、无副作用）：必须在同一根会话的任务树里有分工登记，且仍活着
-      // （resident）——宿主在子会话结束时 dispose 并移出 resident，已结束的来源当不了 parent。
-      let forkSource: { childId: string; agent: unknown; roleLabel?: string } | undefined
-      if (a.fromChildId !== undefined) {
-        const fromChildId = nonEmpty(a.fromChildId, 'fromChildId')
-        const assignments = await deps.records.list(rootSessionId, { kind: 'assignment' })
-        let sourceRole: string | undefined
-        let registered = false
-        for (const row of assignments) {
-          const link = (row.sessions ?? []).find((item) => item.sessionId === fromChildId)
-          if (link === undefined) continue
-          registered = true
-          if (sourceRole === undefined && typeof link.label === 'string' && link.label.trim() !== '') sourceRole = link.label
-        }
-        if (!registered) {
-          throw new CollaborationError(
-            'INVALID_INPUT',
-            `来源子会话 ${fromChildId} 没有在本根会话（${rootSessionId}）的任务树里登记（查 assignment 记录），已停止；请用 router_record_list(kind=assignment) 核对 fromChildId，不得臆造；不用 fork 就去掉 fromChildId 走普通 spawn。`,
-          )
-        }
-        const sourceAgent = deps.liveAgent?.(fromChildId)
-        if (sourceAgent === undefined || sourceAgent === null) {
-          throw new CollaborationError(
-            'INVALID_INPUT',
-            `来源子会话 ${fromChildId} 当前不在运行（已结束或未激活），无法从它 fork——宿主只允许活着的子会话作为 fork 来源，已结束的子会话已被宿主释放。请改用普通 spawn（它的产出靠工作报告记录、交接单与任务描述传递）。`,
-          )
-        }
-        if (sourceAgent === parent) {
-          throw new CollaborationError('INVALID_INPUT', `来源子会话 ${fromChildId} 就是调用方自己，不能从自己 fork`)
-        }
-        forkSource = { childId: fromChildId, agent: sourceAgent, ...(sourceRole === undefined ? {} : { roleLabel: sourceRole }) }
-      }
+      // ── spawn：新建子会话 ────────────────────────────────────────────────────
+      // 新建只走 spawn：子会话背景靠任务说明、交接单与工作记录传递（子会话自己读记录），
+      // 不继承 Router 的对话历史。级别参数：只在 spawn 生效（continue 在上面已直接返回），缺省 medium。
       const level = a.level === undefined ? 'medium' : a.level
       if (level !== 'high' && level !== 'medium' && level !== 'low') {
         throw new CollaborationError('INVALID_INPUT', `level 必须是 ${DISPATCH_LEVELS.join(' / ')}`)
@@ -975,32 +890,16 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       const sharedBackground = await resolveTaskBackground(deps.records, rootSessionId, taskId)
       // 分工记录正文 = 公共段（与 B1 之前逐字节一致）；给子会话的初始指令 = 共享背景 + 公共段 + 个体段。
       const briefing = composeDispatchInstruction({ task, taskId, rootSessionId })
-      const instruction = composeDispatchInstruction({
-        task,
-        taskId,
-        rootSessionId,
-        duty,
-        sharedBackground,
-        ...(forkSource === undefined
-          ? {}
-          : { forkFrom: { childId: forkSource.childId, ...(forkSource.roleLabel === undefined ? {} : { sourceRole: forkSource.roleLabel }), targetRole: role.name } }),
-      })
+      const instruction = composeDispatchInstruction({ task, taskId, rootSessionId, duty, sharedBackground })
       // 创建子会话；失败原样上抛（不落记录，也不替剩下的候选再循环创建）。
       // signal 必传：宿主 startActivation 会 spec.signal.throwIfAborted()，缺席即 TypeError。
       // 序列为空时 request 不出现 agentOptions 键（D6，保持今天的调用形状）。
-      // fork 接力：parent 换成来源子会话的 live agent，provider 用 fork，maxDepth 提到 3 容纳链。
-      const creatingParent = forkSource === undefined ? parent : forkSource.agent
-      const creatingProvider = forkSource === undefined ? 'spawn' : FORK_PROVIDER
-      const creatingMaxDepth = forkSource === undefined ? SPAWN_MAX_DEPTH : FORK_RELAY_MAX_DEPTH
-      // delivery：普通 spawn 通知 Router（parent = Router）；fork 的 parent 是来源 worker，用
-      // 'caller' 免得完成通知去吵醒来源 worker（结果照旧由 worker 用 send_message + 报告记录报 Router）。
-      const creatingDelivery: 'parent' | 'caller' = forkSource === undefined ? 'parent' : 'caller'
       const request: {
         prompt: Array<{ type: 'text'; text: string }>
         parent: unknown
         maxDepth: number
         agentOptions?: { provider: string; model: string; reasoningEffort?: ChildReasoningEffort }
-      } = { prompt: [{ type: 'text', text: instruction }], parent: creatingParent, maxDepth: creatingMaxDepth }
+      } = { prompt: [{ type: 'text', text: instruction }], parent, maxDepth: 2 }
       const first = finalSequence[0]
       // 推理强度：换过去的候选取它自己声明的中间档；目录读不到就不出现该键——硬传一档
       // 模型不认的强度会让子会话第一轮就死（UNSUPPORTED_REASONING_EFFORT）。没候选时不补强度。
@@ -1054,18 +953,17 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       let startedActivation: { childId: string; result?: Promise<unknown> }
       try {
         startedActivation = await deps.subagents.startActivation({
-        // 普通 spawn 走 spawn 提供方（背景靠任务说明、交接单与工作记录传递，子会话自己读记录）；
-        // fork 接力走 fork 提供方（parent = 来源子会话，继承它已完成的轮次）。
-        provider: creatingProvider,
+        // 新建只走 spawn 提供方；背景靠任务说明、交接单与工作记录传递（子会话自己读记录）。
+        provider: 'spawn',
         label: `${role.name}·${taskId}`,
         // 扁平字段：宿主 0.2.2-rc.5 起从 spec 顶层读 parent/prompt/maxDepth/agentOptions，
         // 缺 parent 会直接 `spec.parent.id` 抛 TypeError（本轮现场）。
-        parent: creatingParent,
+        parent,
         prompt: request.prompt,
         maxDepth: request.maxDepth,
         ...(request.agentOptions === undefined ? {} : { agentOptions: request.agentOptions }),
         signal,
-        delivery: creatingDelivery,
+        delivery: 'parent',
         // 预分配的子会话 ID（只在预分配成功时出现）：宿主采纳它，绑定与职责就都赶在启动前落定了。
         ...(reservedChildId === undefined ? {} : { childId: reservedChildId }),
           // 嵌套字段：旧宿主（rc.4 及更早）仍读 request。
@@ -1076,13 +974,6 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         // 启动失败（含 DUPLICATE_CHILD）：只撤销本次预留的这一个 ID，序号不回退，错误原样上抛。
         if (reservedChildId !== undefined) await revokeReservedChild(deps, reservedChildId)
         if (createdTask) await discardCreatedTask(deps, rootSessionId, taskId)
-        if (forkSource !== undefined && error instanceof Error && /no subagent provider registered for "fork"/.test(error.message)) {
-          throw new CollaborationError(
-            'IO_ERROR',
-            `宿主未注册 fork 提供方（${FORK_PROVIDER}），无法从来源子会话 ${forkSource.childId} fork；请改用普通 spawn（检查宿主 subagent-fork-in-process 装载）：${error.message}`,
-            { cause: error },
-          )
-        }
         throw error
       }
       const childId = startedActivation.childId
@@ -1134,9 +1025,6 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         await bindRoleDuty(deps, childId, rootSessionId, taskId)
       }
       const sentModel = first === undefined ? {} : { model: { provider: first.provider, model: first.model } }
-      const forkInfo = forkSource === undefined
-        ? {}
-        : { forkFrom: { childId: forkSource.childId, ...(forkSource.roleLabel === undefined ? {} : { role: forkSource.roleLabel }) } }
       // 退回「启动后绑定」时序必须看得见：除了控制台告警，返回值也带说明（模型与界面都看得到），
       // 否则首轮缺职责的回归会沿这条路悄悄回来。预分配命中时不带这个字段。
       const dutyBindingInfo = dutyBindingFallbackReason === undefined ? {} : {
@@ -1208,7 +1096,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           sessions: [{ sessionId: childId, label: role.name }],
         })
         await afterWrite()
-        return { childId, taskId, createdTask, record: { taskId: saved.record.taskId, recordId: saved.record.id, path: saved.path }, ...sentModel, ...explicitModelInfo, ...explicitModelsInfo, ...forkInfo, level: levelInfo, ...breakerInfo, ...catalogInfo, ...quotaInfo, ...dutyBindingInfo }
+        return { childId, taskId, createdTask, record: { taskId: saved.record.taskId, recordId: saved.record.id, path: saved.path }, ...sentModel, ...explicitModelInfo, ...explicitModelsInfo, level: levelInfo, ...breakerInfo, ...catalogInfo, ...quotaInfo, ...dutyBindingInfo }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         return {
@@ -1219,7 +1107,6 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           ...sentModel,
           ...explicitModelInfo,
           ...explicitModelsInfo,
-          ...forkInfo,
           level: levelInfo,
           ...breakerInfo,
           ...catalogInfo,

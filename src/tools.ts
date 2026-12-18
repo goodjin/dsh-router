@@ -61,8 +61,6 @@ interface ToolsContext {
     modelQuotas?: QuotaService
   }
   subagents?: Parameters<typeof buildCollaborationTools>[0]['subagents']
-  /** 宿主 agents 注册表（机会式读取，见 apply）：fork 接力取来源子会话 live agent 用。 */
-  get?(name: string): unknown
 }
 
 /** dataDir 缺失的告警只出一次（进程内）：配置级问题用启动级告警，不在每次派发时刷屏。 */
@@ -81,12 +79,6 @@ export function apply(ctx: ToolsContext): () => void {
     records: ctx.routerCollaboration.records,
     roles: ctx.routerCollaboration.roles,
     subagents: ctx.subagents,
-    // fork 接力：取来源子会话当前 live（resident）的 agent。机会式读宿主 agents 服务
-    // （与 entry.ts 名额看护同款）；取不到就是「来源不在运行」，由 dispatch 拒绝并说明。
-    liveAgent: (childId) => {
-      const registry = (ctx as { get?: (name: string) => unknown }).get?.('agents') as { get?: (id: string) => unknown } | undefined
-      return registry?.get?.(childId)
-    },
     // 写记录后同步刷新活跃任务视图：下一步装配上下文段时已是最新（零滞后）。
     afterWrite: ctx.routerCollaboration.activeTasks === undefined
       ? undefined
