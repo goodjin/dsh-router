@@ -272,3 +272,43 @@ Router 收到的是用户原始需求，子会话若能共享这些背景有好�
 - 新建子会话的 `provider` 固定传 `spawn`；`mode=fork` 被 `INVALID_INPUT` 拒绝（不创建子会话、
   不落记录）；工具描述、Router 手册与文档里的现行 fork 措辞一并清掉。
 - §9.5（删除 fork）与 §9.7（恢复 fork）的历史原文保留，记录两次决策；以本节为最新口径。
+
+### 9.9 增补：fork 接力（spawn 的可选来源 fromChildId，2026-12-18）
+
+§9.8 撤掉了 `mode=fork`，但「从上游 worker 继承上下文」的诉求换了个落点：`mode` 仍只有
+`spawn` / `continue` 两种，`spawn` 增加可选参数 `fromChildId`——从既有子会话 fork 新建。
+
+- **宿主前提（读 0.3.0-rc.2 解包源码核实）**：
+  - fork 种子 = `parent.session.seq`：`manager.startLocal` 在 `provider.inheritsParentContext` 为真时取
+    `forkAsOf = parent.session.seq`，`materialize` 读 `parent.session.readEvents(0, forkAsOf)` 取最后一个
+    `turn/end` 播种给子会话；`fork` 提供方（`dsh-subagent-fork-in-process`，dsh-base 默认注册）即此类。
+  - `startActivation` 只校验 `spec.parent` 是 exact live agent（`agents.get(parent.id) === parent`），
+    `rootOf(parent)` 对 `origin: subagent` 的委托会话要求它在 `resident` 表里；**没有**「parent 必须是调用方」的校验。
+  - `resolveChildDepth`：子深度 = parent 深度 + 1，超过 `maxDepth` 抛 `SubagentDepthError`。
+  - **关键限制**：子会话空闲落地时 `finishDisposal` 会 `handle.dispose()`（从 `ctx.agents` 注销）并
+    `resident.delete(childId)`；已结束（settled）的子会话既不在 `agents` 也不在 `resident`，
+    `rootOf` 直接 `UNAUTHORIZED`。也没有「不带消息的冷恢复」公共入口（`sendMessage`/`deliverPrompt`
+    会把消息投进去跑一轮，`selectModel` 的恢复是维护态、返回前即关闭）。→ **只有仍在运行（resident）的
+    子会话能当 fork 来源**；已结束的来源无法 fork，只能普通 spawn（上下文靠报告记录/交接单/任务描述传递）。
+  - `delivery: 'parent'` 的完成通知送给 `ancestors.at(-1)`（直接 parent）；fork 的 parent 是来源 worker 而
+    不是 Router，故 fork 分支用 `delivery: 'caller'`（不通知 parent，也不吵醒来源 worker；结果照旧由
+    worker 用 `send_message` + 报告记录报给 Router）。`delivery: 'caller'` 时宿主不追加
+    「final answer delivered automatically」指引，`startActivation` 照常落本地子会话。
+- **实现落点**：
+  - `router_dispatch` 新增可选参数 `fromChildId`（只配合 `spawn`，`continue` 携带被拒）。校验：形状非空 →
+    在本根会话 `assignment` 记录的 `sessions` 里能查到 → `deps.liveAgent(fromChildId)` 取得到 live agent
+    （`src/tools.ts` 经 `ctx.get('agents').get(id)` 提供）→ 不是调用方自己。未登记 / 不在运行都
+    `INVALID_INPUT` 并说明，且在任何副作用之前拒绝（不建任务、不落记录）。
+  - 走 fork 时：`provider: 'fork'`、`parent: 来源 live agent`、`maxDepth: 3`（容纳 worker→fork→再 fork 链）、
+    `delivery: 'caller'`；其余（角色读取、模型选级、职责预热/绑定、任务归属、分工登记、失败清理）照旧。
+  - 初始指令在共享任务背景之后、公共段之前插一段过渡说明：「## fork 接力（从上游子会话继承上下文）——
+    这段上下文来自 <来源角色>（childId）的会话；现在你是 <角色>」，并说明直接上级是 Router、完成通知
+    不经来源会话（`composeDispatchInstruction` 的 `forkFrom`、`formatForkRelayNote`）。
+  - 宿主未注册 `fork` 提供方时把 `NO_PROVIDER` 包成清晰的 `IO_ERROR`（提示改用普通 spawn）。
+  - 返回值在 fork 时多一个 `forkFrom: { childId, role? }`。
+- **Router 手册**（`src/collaboration/prompt.ts`）新增「## fork 接力（从上游 worker 继承上下文）」：
+  适合接力的分工（实现类←调研/架构/缺陷定位；设计类←调研；测试类←执行者/实现者；评审挑错类←实现者；
+  修复类←缺陷定位）、不适合接力的清单（需求/PRD、独立验收/审核、事实调查/定位、用户视角设计、
+  归档/巡检/发布）、以及「由 Router 最终判断、来源已结束或拿不准就 spawn、共享背景块之上再带细节」。
+- 测试：`tests/collaboration/dispatch.spec.ts` 新增 `dispatch_fork_relay` 用例组；`prompt.spec.ts` 增补
+  手册断言；`mode=fork` 仍被拒、`mode` 枚举仍只有两种。

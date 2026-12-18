@@ -200,6 +200,8 @@ export function buildCollaborationTools(deps: {
   records: RecordStore
   roles: RoleStore
   subagents?: SubagentsFace
+  /** 取子会话 live agent（fork 接力来源校验用；缺席/取不到则来源不可用）。 */
+  liveAgent?: (childId: string) => unknown
   afterWrite?: AfterRecordWrite
   childModelRuns?: Map<string, ChildModelRun>
   /** 角色职责服务：派发后预热缓存与落盘会话绑定（缺席则不做）。 */
@@ -240,6 +242,7 @@ export function buildCollaborationTools(deps: {
       records,
       roles,
       subagents: deps.subagents,
+      liveAgent: deps.liveAgent,
       afterWrite,
       childModelRuns: deps.childModelRuns,
       roleDuties: deps.roleDuties,

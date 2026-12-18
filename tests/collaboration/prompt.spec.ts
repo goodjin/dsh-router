@@ -4,7 +4,8 @@
  * 2026-11-30 起提示词分家：Router 手册独立成固定名文件（collaboration/prompts/router.md），
  * 预设级 persona 只剩一句中性兜底身份。本文件盯住：
  *  - routerPrompt 是 Router 视角（不再是「两个角色共用」的底稿、不再有 worker 向导句）；
- *  - 派发只有 spawn / continue 两种（fork 已撤掉），并写明背景靠任务说明、交接单与记录传递；
+ *  - 派发只有 spawn / continue 两种，并写明背景靠任务说明、交接单与记录传递；fork 接力是 spawn 的
+ *    可选来源（fromChildId），手册含「fork 接力」小节与角色分类（适合 / 不适合 / 由 Router 判断）；
  *  - 记录协议、报告链、拷问式对齐、组队、压缩等 Router 纪律一条不少；
  *  - personaPrompt 是一句中性身份，不承载协作规则；
  *  - 两者都不含宿主插值语法（{{ 或 ${）。
@@ -30,14 +31,48 @@ describe('routerPrompt — Router 视角的手册文本', () => {
     expect(routerPrompt).not.toContain('你的具体角色由')
   })
 
-  it('派发只有 spawn / continue 两种（fork 已撤掉），背景靠任务说明、交接单与记录传递', () => {
+  it('派发只有 spawn / continue 两种，背景靠任务说明、交接单与记录传递；fork 接力是 spawn 的可选来源', () => {
     expect(routerPrompt).toContain('spawn')
     expect(routerPrompt).toContain('continue')
-    expect(routerPrompt).not.toContain('fork')
     expect(routerPrompt).toMatch(/派发方式只有两种/)
     expect(routerPrompt).toContain('子会话的背景由任务说明、交接单与工作记录传递')
     expect(routerPrompt).not.toContain('新建模式（spawn / fork）')
     expect(routerPrompt).toContain('只在 spawn 生效')
+    // fork 接力：不是第三种 mode，而是 spawn 的可选来源 fromChildId。
+    expect(routerPrompt).toContain('fromChildId')
+    expect(routerPrompt).toContain('## fork 接力（从上游 worker 继承上下文）')
+    expect(routerPrompt).toContain('派发方式仍只有 spawn 与 continue 两种')
+    expect(routerPrompt).toMatch(/仍在运行/)
+    expect(routerPrompt).toMatch(/已经结束的子会话[\s\S]*不能 fork/)
+  })
+
+  it('fork 接力小节：角色分类（适合 / 不适合 / 由 Router 判断）齐全', () => {
+    const start = routerPrompt.indexOf('## fork 接力（从上游 worker 继承上下文）')
+    const end = routerPrompt.indexOf('## 协作纪律')
+    expect(start).toBeGreaterThan(-1)
+    expect(end).toBeGreaterThan(start)
+    const section = routerPrompt.slice(start, end)
+    // 适合：各类上游 → 下游
+    expect(section).toMatch(/实现类[\s\S]*调研员 \/ 架构设计工程师 \/ 缺陷定位员/)
+    expect(section).toMatch(/设计类（架构设计工程师）← 调研员/)
+    expect(section).toMatch(/测试类（测试工程师等）← 执行者 \/ 实现者/)
+    expect(section).toMatch(/评审挑错类[\s\S]*判断仍要独立/)
+    expect(section).toMatch(/修复类[\s\S]*缺陷定位员/)
+    // 不适合：需求/PRD、独立验收/审核、事实调查/定位、用户视角设计、归档/巡检/发布
+    for (const name of [
+      '需求与PRD工程师', '需求分诊员', '规格草案撰写员', 'PRD审核员',
+      '评审员', 'MR审核员', '发布就绪检查员',
+      '调研员', '缺陷定位员', 'CI失败分诊员',
+      '交互设计师', '可视设计系统设计师',
+      '文档资料归档工程师', '文档巡检员', '未审工作巡检员', '工作区清理员',
+      '发布说明撰写员', '部署运维工程师', '部署变更播报员', '依赖升级专员',
+    ]) {
+      expect(section).toContain(name)
+    }
+    // 最终由 Router 判断；与共享背景块的关系写明。
+    expect(section).toMatch(/最终由你按当前任务判断/)
+    expect(section).toMatch(/不是硬规则/)
+    expect(section).toMatch(/共享任务背景块/)
   })
 
   it('报告链：worker 报给 Router、Router 交给用户、不越级', () => {
