@@ -25,6 +25,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 
 import { CollaborationError, type RecordQuery, type RecordStore, type RoleProblem, type RoleStore } from './types.ts'
+import { emptyDispatchedSessionsSnapshot, type DispatchedSessionsSource } from './dispatched-sessions.ts'
 import type { RouterPromptService } from './router-prompt.ts'
 import { createModelWeightsStore, DEFAULT_MODEL_WEIGHT } from './model-weights.ts'
 import { createProviderConcurrencyStore, createProviderConcurrencyGate } from './provider-concurrency.ts'
@@ -63,6 +64,11 @@ export const COLLABORATION_PROMPT_PATH = '/router/collaboration/prompt'
 export const COLLABORATION_MODEL_LEVELS_PATH = '/router/collaboration/model-levels'
 /** 坏角色文件清单（只读；不改 GET /roles 响应）。 */
 export const COLLABORATION_ROLE_PROBLEMS_PATH = '/router/collaboration/role-problems'
+/**
+ * Router 派出的子会话汇总（左侧会话树形列表的数据源，设计文档 §5.1）。
+ * GET → { rows, generatedAt }，带 ETag；If-None-Match 命中返回 304。只读。
+ */
+export const COLLABORATION_DISPATCHED_SESSIONS_PATH = '/router/collaboration/dispatched-sessions'
 
 /** 模型切换（派发时自动选模型）用的 llm 最小面。不要放进 webServer 那组必需 inject。 */
 export interface CollaborationLlm {
@@ -155,6 +161,8 @@ export interface CollaborationRouteDeps {
   concurrency?: { store: ReturnType<typeof createProviderConcurrencyStore>; gate: ReturnType<typeof createProviderConcurrencyGate> }
   /** 坏角色文件清单（GET role-problems 用）。缺省 = 空清单。 */
   roleProblems?: () => Promise<RoleProblem[]>
+  /** 派发子会话汇总来源（GET dispatched-sessions 用）。缺省 = 空清单（带空清单 ETag）。 */
+  dispatchedSessions?: DispatchedSessionsSource
 }
 
 /** CollaborationError.code → HTTP 状态。 */
@@ -192,13 +200,21 @@ function errorCodeOf(error: unknown, status: number): string {
   return 'INTERNAL_ERROR'
 }
 
-/** JSON 应答：no-store + 显式长度。 */
-function respondJson(response: ServerResponse, status: number, body: string): void {
-  response.writeHead(status, {
-    'content-type': 'application/json',
+/** JSON 应答：no-store + 显式长度；可带额外响应头（如 ETag）。304 无体。 */
+function respondJson(response: ServerResponse, status: number, body: string, headers?: Record<string, string>): void {
+  const base: Record<string, string | number> = {
     'cache-control': 'no-store',
-    'content-length': Buffer.byteLength(body),
-  })
+    ...(headers ?? {}),
+  }
+  if (status !== 304) {
+    base['content-type'] = 'application/json'
+    base['content-length'] = Buffer.byteLength(body)
+  }
+  response.writeHead(status, base)
+  if (status === 304) {
+    response.end()
+    return
+  }
   response.end(body)
 }
 
@@ -248,7 +264,7 @@ export function registerCollaborationRoutes(
   const handle = (
     path: string,
     methods: readonly ('GET' | 'POST' | 'PUT')[],
-    logic: (request: IncomingMessage) => Promise<{ status: number; body: string }>,
+    logic: (request: IncomingMessage) => Promise<{ status: number; body: string; headers?: Record<string, string> }>,
     options?: { optional?: boolean },
   ): void => {
     const allow = methods.join(', ')
@@ -276,8 +292,8 @@ export function registerCollaborationRoutes(
             }
             // 3) 逻辑（store IO 在准入之后）。
             try {
-              const { status, body } = await logic(request)
-              respondJson(response, status, body)
+              const { status, body, headers } = await logic(request)
+              respondJson(response, status, body, headers)
             } catch (error) {
               const status = errorStatus(error)
               // 5xx 原始 message 可能带绝对路径/堆栈，对外只给通用文案；4xx 域错误 message 受控。
@@ -651,6 +667,31 @@ export function registerCollaborationRoutes(
   handle(COLLABORATION_ROLE_PROBLEMS_PATH, ['GET'], async () => {
     const problems = deps.roleProblems === undefined ? [] : await deps.roleProblems()
     return { status: 200, body: JSON.stringify({ problems }) }
+  })
+
+  /**
+   * 派发子会话汇总（左侧会话树形列表数据源，设计文档 §5.1）。
+   * 覆盖全部根会话的一次性薄路由（浏览器不按会话行逐个请求）；只读。
+   * ETag 是 rows 的稳定哈希；If-None-Match 命中返回 304（无体，仅带 ETag）。
+   */
+  handle(COLLABORATION_DISPATCHED_SESSIONS_PATH, ['GET'], async (request) => {
+    const snapshot = deps.dispatchedSessions === undefined
+      ? emptyDispatchedSessionsSnapshot()
+      : await deps.dispatchedSessions.list()
+    const etag = snapshot.etag
+    const rawHeader = request.headers?.['if-none-match']
+    const ifNoneMatch = Array.isArray(rawHeader) ? rawHeader.join(',') : rawHeader
+    if (typeof ifNoneMatch === 'string' && ifNoneMatch.trim() !== '') {
+      const candidates = ifNoneMatch.split(',').map((value) => value.trim().replace(/^W\//, ''))
+      if (candidates.includes(etag)) {
+        return { status: 304, body: '', headers: { etag } }
+      }
+    }
+    return {
+      status: 200,
+      body: JSON.stringify({ rows: snapshot.rows, generatedAt: snapshot.generatedAt }),
+      headers: { etag },
+    }
   })
 }
 

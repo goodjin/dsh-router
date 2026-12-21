@@ -87,7 +87,8 @@ node /Users/good/github/dsh-plugins/scripts/check-host-rows.mjs dsh-router   # �
 patch 现含：裸包名根服务行（`@goodjin2/dsh-router`）+ 独立工作台行（`@goodjin2/dsh-router/workbench`，
 模块级必需 inject ['webServer','connection','routerCollaboration'] 挂协作 HTTP 路由
 （/router/collaboration/{records,record,roles,models}，以及能力级别读写与角色坏文件清单
-/router/collaboration/{model-levels,role-problems}），与工具行共享同一 RecordStore/RoleStore 单实例，
+/router/collaboration/{model-levels,role-problems}，以及左侧会话树数据源
+/router/collaboration/dispatched-sessions），与工具行共享同一 RecordStore/RoleStore 单实例，
 工作台行捕获宿主 sessionController（可选能力），/router/collaboration/models 取 sessionController.modelCatalog() 的可路由分组（与界面模型选择器同源），failures 不进清单；拿不到目录时 models 路由返回 unavailable:true，绝不退回全量枚举）+ 一条静态「Router」预设行（`dsh-router`/`Router`，
 persona `complete:true`，prefix 只是**一句中性兜底身份**（`personaPrompt` 单一来源）——**Router 手册不在 persona 里**，它是固定名文件 `collaboration/prompts/router.md` 的内容，由协作上下文行按会话注入）+ 十条协作工具行（含派发工具
 `router_open_session`：无关新任务确认后分流到独立 Router 根会话的工具——工具自己弹窗，用户同意后新建同预设、同位置的 Router 根会话，投入用户原话并留痕（仍在工具行里，不新增插件行）；

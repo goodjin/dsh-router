@@ -237,7 +237,7 @@ describe('派发：绑定与职责先于启动', () => {
     // 启动成功后分工记录关联的是同一个 ID。
     const assignments = await records.list('root-1', { taskId, kind: 'assignment' })
     expect(assignments).toHaveLength(1)
-    expect(assignments[0]!.sessions).toEqual([{ sessionId: seen!.childId, label: '执行者' }])
+    expect(assignments[0]!.sessions).toEqual([{ sessionId: seen!.childId, label: '执行者', parentSessionId: 'parent-1' }])
   })
 
   it('宿主拒绝预分配 ID（DUPLICATE_CHILD）：错误原样上抛，只撤销本次预留，序号不回退', async () => {
@@ -436,7 +436,7 @@ describe('派发：绑定与职责先于启动', () => {
     })
     expect(duties.get('host-generated-1')).toEqual({ roleName: '执行者', description: '接受分工后独立完成具体工作。' })
     const assignments = await records.list('root-1', { taskId, kind: 'assignment' })
-    expect(assignments[0]!.sessions).toEqual([{ sessionId: 'host-generated-1', label: '执行者' }])
+    expect(assignments[0]!.sessions).toEqual([{ sessionId: 'host-generated-1', label: '执行者', parentSessionId: 'parent-1' }])
   })
 
   it('发号器缺席：走旧时序（启动时没有 childId、也没有绑定）', async () => {

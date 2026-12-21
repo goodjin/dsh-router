@@ -24,7 +24,8 @@ import type { RoleProblem } from '../../src/collaboration/types.ts'
 import { CollaborationError, type RecordStore, type RoleStore } from '../../src/collaboration/types.ts'
 import { createRouterPromptService, type RouterPromptService } from '../../src/collaboration/router-prompt.ts'
 import { registerCollaborationRoutes, type CollaborationRouteContext } from '../../src/collaboration/routes.ts'
-import { COLLABORATION_RECORDS_PATH, COLLABORATION_RECORD_PATH, COLLABORATION_ROLES_PATH, COLLABORATION_MODELS_PATH, COLLABORATION_PROMPT_PATH, COLLABORATION_MODEL_LEVELS_PATH, COLLABORATION_ROLE_PROBLEMS_PATH, type CollaborationSessionController, type CollaborationLlm } from '../../src/collaboration/routes.ts'
+import { COLLABORATION_RECORDS_PATH, COLLABORATION_RECORD_PATH, COLLABORATION_ROLES_PATH, COLLABORATION_MODELS_PATH, COLLABORATION_PROMPT_PATH, COLLABORATION_MODEL_LEVELS_PATH, COLLABORATION_ROLE_PROBLEMS_PATH, COLLABORATION_DISPATCHED_SESSIONS_PATH, type CollaborationSessionController, type CollaborationLlm } from '../../src/collaboration/routes.ts'
+import { createDispatchedSessionsSource, type DispatchedSessionsSource } from '../../src/collaboration/dispatched-sessions.ts'
 
 const scratch: string[] = []
 afterAll(async () => {
@@ -38,15 +39,17 @@ async function freshDir(): Promise<string> {
 }
 
 /** 把 POST 体拆成任意块序列喂给 handler 的假请求（可逐字节拆字、可末尾追加 end）。 */
-function fakeReqChunks(method: string, url: string, chunks: Buffer[]): {
+function fakeReqChunks(method: string, url: string, chunks: Buffer[], headers?: Record<string, string>): {
   method: string | undefined
   url: string | undefined
+  headers?: Record<string, string>
   on(event: string, listener: (chunk?: Buffer) => void): unknown
 } {
   const listeners: Record<string, Array<(chunk?: Buffer) => void>> = {}
   const req = {
     method,
     url,
+    ...(headers === undefined ? {} : { headers }),
     on(event: string, listener: (chunk?: Buffer) => void) {
       ;(listeners[event] ??= []).push(listener)
       return req
@@ -95,12 +98,13 @@ function harness(opts: {
   admit?: (request: unknown) => { rejection: number } | { peer: unknown }
   modelLevels?: ReturnType<typeof createModelLevelsStore>
   roleProblems?: () => Promise<RoleProblem[]>
+  dispatchedSessions?: DispatchedSessionsSource
   /** 已先被别的插件占用的 exact 路径：让假 webServer 按宿主的规则抛重复路由错误。 */
   takenPaths?: string[]
 }): {
   ctx: CollaborationRouteContext
   routes: RegisteredRoute[]
-  invoke(method: string, pathAndQuery: string, body?: string | Buffer[]): Promise<{ status: number; body: string; headers: Record<string, string> }>
+  invoke(method: string, pathAndQuery: string, body?: string | Buffer[], headers?: Record<string, string>): Promise<{ status: number; body: string; headers: Record<string, string> }>
 } {
   const routes: RegisteredRoute[] = []
   const ctx: CollaborationRouteContext = {
@@ -119,13 +123,13 @@ function harness(opts: {
       admit: (request) => opts.admit?.(request) ?? { peer: {} },
     },
   }
-  registerCollaborationRoutes(ctx, { records: opts.records, roles: opts.roles, routerPrompt: opts.routerPrompt, sessionController: opts.sessionController, llm: opts.llm, modelLevels: opts.modelLevels, roleProblems: opts.roleProblems })
-  const invoke = async (method: string, pathAndQuery: string, body?: string | Buffer[]) => {
+  registerCollaborationRoutes(ctx, { records: opts.records, roles: opts.roles, routerPrompt: opts.routerPrompt, sessionController: opts.sessionController, llm: opts.llm, modelLevels: opts.modelLevels, roleProblems: opts.roleProblems, dispatchedSessions: opts.dispatchedSessions })
+  const invoke = async (method: string, pathAndQuery: string, body?: string | Buffer[], headers?: Record<string, string>) => {
     const [path, query] = pathAndQuery.split('?')
     const route = routes.find((r) => r.path === path)
     if (route === undefined) return { status: 404, body: '', headers: {} }
     const chunks = body === undefined ? [] : (typeof body === 'string' ? [Buffer.from(body, 'utf8')] : body)
-    const req = fakeReqChunks(method, pathAndQuery, chunks)
+    const req = fakeReqChunks(method, pathAndQuery, chunks, headers)
     const res = fakeRes()
     await route.handler(req, res)
     // 等待 handler 内的异步逻辑（readBody 用 queueMicrotask 喂数据）。
@@ -136,11 +140,11 @@ function harness(opts: {
 }
 
 describe('routes_reuse_store — UI 模板保存与模型工具共享同一 RoleStore，控制路由不注册', () => {
-  it('注册七条协作路由 + 三条扩展路径，旧控制路由未注册', async () => {
+  it('注册协作路由（含派发子会话汇总）+ 三条扩展路径，旧控制路由未注册', async () => {
     const dataDir = await freshDir()
     const { routes } = harness({ records: createRecordStore(dataDir), roles: createRoleStore(dataDir) })
     const paths = routes.map((r) => r.path).sort()
-    expect(paths).toEqual([COLLABORATION_RECORDS_PATH, COLLABORATION_RECORD_PATH, COLLABORATION_ROLES_PATH, COLLABORATION_MODELS_PATH, COLLABORATION_PROMPT_PATH, COLLABORATION_MODEL_LEVELS_PATH, COLLABORATION_ROLE_PROBLEMS_PATH, '/model-levels/levels', '/router/collaboration/model-weights', '/router/collaboration/provider-concurrency'].sort())
+    expect(paths).toEqual([COLLABORATION_RECORDS_PATH, COLLABORATION_RECORD_PATH, COLLABORATION_ROLES_PATH, COLLABORATION_MODELS_PATH, COLLABORATION_PROMPT_PATH, COLLABORATION_MODEL_LEVELS_PATH, COLLABORATION_ROLE_PROBLEMS_PATH, COLLABORATION_DISPATCHED_SESSIONS_PATH, '/model-levels/levels', '/router/collaboration/model-weights', '/router/collaboration/provider-concurrency'].sort())
     // 旧事务协议控制路由一概不挂（首版工作台只读，记录修改由工具负责）。
     for (const legacy of ['/router/tasks/control', '/router/breaker/unfreeze', '/router/emergency-pause', '/router/state']) {
       expect(paths).not.toContain(legacy)
@@ -1007,6 +1011,106 @@ describe('GET /router/collaboration/role-problems — 角色页坏文件告警�
     const res = await invoke('POST', COLLABORATION_ROLE_PROBLEMS_PATH)
     expect(res.status).toBe(405)
     expect(res.headers['allow']).toContain('GET')
+  })
+})
+
+describe('GET /router/collaboration/dispatched-sessions — 派发子会话汇总（树形列表数据源）', () => {
+  /** 写一条 assignment 记录（真实 RecordStore 落盘）并返回数据根。 */
+  async function seed(): Promise<{ dataDir: string; records: RecordStore }> {
+    const dataDir = await freshDir()
+    const records = createRecordStore(dataDir)
+    const task = await records.create('root-a', { kind: 'task', title: '任务 A', body: '目标' })
+    await records.create('root-a', {
+      kind: 'assignment',
+      taskId: task.record.taskId,
+      title: '执行者：做一件事',
+      body: '正文',
+      workLabel: '进行中',
+      sessions: [{ sessionId: 'child-1', label: '执行者', parentSessionId: 'parent-a' }],
+    })
+    const taskB = await records.create('root-b', { kind: 'task', title: '任务 B', body: '目标' })
+    await records.create('root-b', {
+      kind: 'assignment',
+      taskId: taskB.record.taskId,
+      title: '调研员：查一件事',
+      body: '正文',
+      workLabel: '待处理',
+      // 旧记录：没有 parentSessionId（只增不改的可选字段缺省）。
+      sessions: [{ sessionId: 'child-2', label: '调研员' }],
+    })
+    return { dataDir, records }
+  }
+
+  it('跨全部根会话汇总，200 {rows, generatedAt} 且带 ETag', async () => {
+    const { dataDir } = await seed()
+    const { invoke } = harness({
+      records: createRecordStore(dataDir),
+      roles: createRoleStore(dataDir),
+      dispatchedSessions: createDispatchedSessionsSource({ dataDir }),
+    })
+    const res = await invoke('GET', COLLABORATION_DISPATCHED_SESSIONS_PATH)
+    expect(res.status).toBe(200)
+    const body = JSON.parse(res.body) as { rows: Array<Record<string, unknown>>; generatedAt: number }
+    expect(typeof body.generatedAt).toBe('number')
+    expect(body.rows.map((r) => r.childSessionId).sort()).toEqual(['child-1', 'child-2'])
+    const row1 = body.rows.find((r) => r.childSessionId === 'child-1')!
+    expect(row1).toMatchObject({ parentSessionId: 'parent-a', roleName: '执行者', workLabel: '进行中', rootSessionId: 'root-a' })
+    const row2 = body.rows.find((r) => r.childSessionId === 'child-2')!
+    expect(row2.parentSessionId).toBeUndefined()
+    expect(row2).toMatchObject({ roleName: '调研员', workLabel: '待处理', rootSessionId: 'root-b' })
+    expect(typeof res.headers.etag).toBe('string')
+    expect(res.headers.etag!.startsWith('"')).toBe(true)
+  })
+
+  it('If-None-Match 命中 ETag → 304 无体（仍带 ETag）；不命中 → 200', async () => {
+    const { dataDir } = await seed()
+    const { invoke } = harness({
+      records: createRecordStore(dataDir),
+      roles: createRoleStore(dataDir),
+      dispatchedSessions: createDispatchedSessionsSource({ dataDir }),
+    })
+    const first = await invoke('GET', COLLABORATION_DISPATCHED_SESSIONS_PATH)
+    const etag = first.headers.etag!
+    const second = await invoke('GET', COLLABORATION_DISPATCHED_SESSIONS_PATH, undefined, { 'if-none-match': etag })
+    expect(second.status).toBe(304)
+    expect(second.body).toBe('')
+    expect(second.headers.etag).toBe(etag)
+    // 弱 ETag 形状 W/"..." 也认。
+    const weak = await invoke('GET', COLLABORATION_DISPATCHED_SESSIONS_PATH, undefined, { 'if-none-match': `W/${etag}` })
+    expect(weak.status).toBe(304)
+    const stale = await invoke('GET', COLLABORATION_DISPATCHED_SESSIONS_PATH, undefined, { 'if-none-match': '"stale"' })
+    expect(stale.status).toBe(200)
+  })
+
+  it('来源缺席时返回空清单（200），坏方法 POST → 405 allow GET', async () => {
+    const dataDir = await freshDir()
+    const { invoke } = harness({ records: createRecordStore(dataDir), roles: createRoleStore(dataDir) })
+    const res = await invoke('GET', COLLABORATION_DISPATCHED_SESSIONS_PATH)
+    expect(res.status).toBe(200)
+    expect(JSON.parse(res.body).rows).toEqual([])
+    const wrong = await invoke('POST', COLLABORATION_DISPATCHED_SESSIONS_PATH)
+    expect(wrong.status).toBe(405)
+    expect(wrong.headers.allow).toBe('GET')
+  })
+
+  it('admit 拒绝时零 IO（不调用汇总来源）', async () => {
+    const dataDir = await freshDir()
+    let called = false
+    const source: DispatchedSessionsSource = {
+      list: async () => {
+        called = true
+        return { rows: [], generatedAt: 0, etag: '"x"' }
+      },
+    }
+    const { invoke } = harness({
+      records: createRecordStore(dataDir),
+      roles: createRoleStore(dataDir),
+      dispatchedSessions: source,
+      admit: () => ({ rejection: 403 }),
+    })
+    const res = await invoke('GET', COLLABORATION_DISPATCHED_SESSIONS_PATH)
+    expect(res.status).toBe(403)
+    expect(called).toBe(false)
   })
 })
 

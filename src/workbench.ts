@@ -25,6 +25,7 @@ import {
 import type { RecordStore, RoleStore } from './collaboration/types.ts'
 import type { RouterPromptService } from './collaboration/router-prompt.ts'
 import { createModelLevelsStore } from './collaboration/model-levels.ts'
+import { createDispatchedSessionsSource } from './collaboration/dispatched-sessions.ts'
 
 /** 本入口的插件名（诊断显示用）。 */
 export const name = 'router-workbench'
@@ -121,9 +122,11 @@ export function apply(ctx: WorkbenchContext): () => void {
       modelWeights: ctx.routerCollaboration.modelWeights,
       concurrency: ctx.routerCollaboration.providerConcurrency,
       roleProblems: ctx.routerCollaboration.roleProblems,
+      // 左侧会话树形列表的数据源（§5.1）：覆盖全部根会话的派发子会话汇总。
+      dispatchedSessions: createDispatchedSessionsSource({ dataDir: ctx.routerCollaboration.dataDir }),
     })
     console.log(
-      '[dsh-router] workbench routes registered: /router/collaboration/records, /router/collaboration/record, /router/collaboration/roles, /router/collaboration/models, /router/collaboration/prompt, /router/collaboration/model-levels, /router/collaboration/model-weights, /router/collaboration/provider-concurrency, /router/collaboration/role-problems',
+      '[dsh-router] workbench routes registered: /router/collaboration/records, /router/collaboration/record, /router/collaboration/roles, /router/collaboration/models, /router/collaboration/prompt, /router/collaboration/model-levels, /router/collaboration/model-weights, /router/collaboration/provider-concurrency, /router/collaboration/role-problems, /router/collaboration/dispatched-sessions',
     )
   } catch (error) {
     console.warn(

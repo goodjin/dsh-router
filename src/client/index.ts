@@ -21,6 +21,7 @@ import type { CollaborationStore } from './collaboration-store.ts'
 import { startCollaborationStore } from './collaboration-store.ts'
 import { registerCollaborationView } from './collaboration-view.tsx'
 import { ModelLevelsPanel, registerModelLevelsPanel } from './model-levels-panel.tsx'
+import { registerSessionTreeSource } from './sidebar-tree-source.ts'
 
 /** Loader 行与诊断里看到的插件名；与 cordis.patch.yml 的裸包名行一致。 */
 export const name = '@goodjin2/dsh-router'
@@ -44,7 +45,14 @@ export interface PluginContext {
   /** Cordis 取服务：插件家启用保存后经它取 modelDirectories 刷新目录快照（缺失时降级）。 */
   get?(key: string): unknown
   slots?: SlotsHost
-  sessions?: { refreshProjections?(sessionId: string): unknown }
+  sessions?: {
+    refreshProjections?(sessionId: string): unknown
+    /** 会话清单快照（SnapshotStore：subscribe + getSnapshot）；数据源条目据此补父会话 id、去抖刷新。 */
+    list?: {
+      subscribe?(listener: () => void): unknown
+      getSnapshot?(): unknown
+    }
+  }
   uiSession?: {
     adapter?: {
       current?: {
@@ -295,5 +303,20 @@ function applyWorkbench(ctx?: PluginContext): void {
     })
   } catch (error) {
     log.warn(`model-levels panel failed to register: ${errorMessageOf(error)}`)
+  }
+
+  // 左侧会话树形列表的数据源条目（threadharbor.sessionTree.sources 孔）。
+  // 槽位未声明（threadharbor 未装 / 旧版 / fork 关闭）时 slots.inject 静默等待：不注册、不取数、不报错。
+  // 会话清单快照用于补旧记录缺省的父会话 id，并在清单变化时去抖立即刷新。
+  try {
+    const sessions = safeGet(() => safeCtx.sessions)
+    const sessionsList = sessions === undefined ? undefined : safeGet(() => sessions.list)
+    registerSessionTreeSource(slots!, {
+      api: createCollaborationApi(),
+      ...(sessionsList === undefined ? {} : { sessionsList }),
+      report: (message) => { log.warn(message) },
+    })
+  } catch (error) {
+    log.warn(`session tree source failed to register: ${errorMessageOf(error)}`)
   }
 }

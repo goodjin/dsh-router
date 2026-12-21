@@ -80,7 +80,7 @@ function requireUuid(value: unknown, what: string): string {
   return value
 }
 
-/** sessions 形状：省略合法；存在须为数组，每项含非空 sessionId/label。 */
+/** sessions 形状：省略合法；存在须为数组，每项含非空 sessionId/label；可选 parentSessionId 出现时须非空字符串。 */
 function areSessionLinksValid(links: unknown): boolean {
   if (links === undefined) return true
   if (!Array.isArray(links)) return false
@@ -88,8 +88,19 @@ function areSessionLinksValid(links: unknown): boolean {
     if (typeof link !== 'object' || link === null) return false
     const l = link as Record<string, unknown>
     if (!isNonEmptyString(l.sessionId) || !isNonEmptyString(l.label)) return false
+    // parentSessionId 是只增不改的可选字段：旧记录缺省照常通过；出现时必须是字符串（空串按缺省处理更宽松，但形状校验拒绝坏类型）。
+    if (l.parentSessionId !== undefined && !isNonEmptyString(l.parentSessionId)) return false
   }
   return true
+}
+
+/** 会话关联深拷贝：保留可选 parentSessionId（旧记录没有它时不凭空补字段）。 */
+function copySessionLink(s: NonNullable<RecordDraft['sessions']>[number]): NonNullable<RecordDraft['sessions']>[number] {
+  return {
+    sessionId: s.sessionId,
+    label: s.label,
+    ...(s.parentSessionId === undefined ? {} : { parentSessionId: s.parentSessionId }),
+  }
 }
 
 /** artifacts 形状：省略合法；存在须为数组，每项含非空 location/label。 */
@@ -169,7 +180,7 @@ function isWorkRecordShape(value: unknown): value is WorkRecord {
   )
 }
 
-function parseRecord(text: string, path: string): WorkRecord {
+export function parseRecord(text: string, path: string): WorkRecord {
   let raw: unknown
   try {
     raw = JSON.parse(text)
@@ -282,7 +293,7 @@ export function createRecordStore(dataDir: string, deps: RecordStoreDeps = {}): 
       const body = input.body
       const workLabel = input.workLabel
       const sessions =
-        input.sessions === undefined ? undefined : input.sessions.map((s) => ({ sessionId: s.sessionId, label: s.label }))
+        input.sessions === undefined ? undefined : input.sessions.map(copySessionLink)
       const artifacts =
         input.artifacts === undefined
           ? undefined
@@ -404,7 +415,7 @@ export function createRecordStore(dataDir: string, deps: RecordStoreDeps = {}): 
         ...(patch.body !== undefined ? { body: patch.body } : {}),
         ...(patch.workLabel !== undefined ? { workLabel: patch.workLabel } : {}),
         ...(patch.sessions !== undefined
-          ? { sessions: patch.sessions.map((s) => ({ sessionId: s.sessionId, label: s.label })) }
+          ? { sessions: patch.sessions.map(copySessionLink) }
           : {}),
         ...(patch.artifacts !== undefined
           ? { artifacts: patch.artifacts.map((a) => ({ location: a.location, label: a.label })) }

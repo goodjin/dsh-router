@@ -600,6 +600,10 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       if (parent === undefined) {
         throw new CollaborationError('INVALID_INPUT', 'router_dispatch 需要调用方 agent（exec.agent 缺失）')
       }
+      // 父会话 id：派发时已知（调用方 agent 的 id）。写进分工记录的会话关联项（可选字段
+      // parentSessionId，只增不改），树形会话列表据此把子会话挂到父会话行下面；旧记录缺省时
+      // 由浏览器侧用会话清单的父子关系补。
+      const parentSessionId = agentId(parent)
       const execSignal = (exec as DispatchExec | undefined)?.signal
       const signal = execSignal instanceof AbortSignal ? execSignal : dispatchLifetime.signal
       // 写后刷新活跃任务视图：子会话与任务关联立刻进上下文段。失败只告警。
@@ -1045,7 +1049,6 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         }
       }
       if (first !== undefined && deps.childModelRuns !== undefined) {
-        const parentSessionId = agentId(parent)
         deps.childModelRuns.set(childId, {
           sequence: finalSequence,
           index: 0,
@@ -1141,7 +1144,12 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           title: `${role.name}：${task.slice(0, 40)}`,
           body: explicitNote || levelInfo.fallback === undefined ? `${explicitNote}${explicitNote && levelInfo.fallback !== undefined ? '\n\n' : ''}${levelInfo.fallback === undefined ? briefing : `${levelFallbackLine(levelInfo)}\n\n${briefing}`}` : `${levelFallbackLine(levelInfo)}\n\n${briefing}`,
           workLabel: '待处理',
-          sessions: [{ sessionId: childId, label: role.name }],
+          sessions: [{
+            sessionId: childId,
+            label: role.name,
+            // 派发时已知的父会话 id（可选字段，只增不改；旧记录没有它照常读）。
+            ...(parentSessionId === '' ? {} : { parentSessionId }),
+          }],
         })
         await afterWrite()
         return { childId, taskId, createdTask, record: { taskId: saved.record.taskId, recordId: saved.record.id, path: saved.path }, ...sentModel, ...explicitModelInfo, ...explicitModelsInfo, level: levelInfo, ...breakerInfo, ...catalogInfo, ...quotaInfo, ...dutyBindingInfo, ...titleInfo }

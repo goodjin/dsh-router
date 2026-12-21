@@ -1,6 +1,7 @@
 import Schema from "@deepseek-ai/schemastery";
+import { createHash } from "node:crypto";
+import { lstat, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import "node:fs/promises";
 
 //#region src/collaboration/types.ts
 /** 协作域统一错误。 */
@@ -13,6 +14,271 @@ var CollaborationError = class extends Error {
 		this.code = code;
 	}
 };
+
+//#endregion
+//#region src/collaboration/records.ts
+const RECORD_KINDS = new Set([
+	"task",
+	"assignment",
+	"report",
+	"summary"
+]);
+const WORK_LABELS = new Set([
+	"待处理",
+	"进行中",
+	"受阻",
+	"已报告"
+]);
+/** UUID v4 形态（含版本位 4、变体位 8/9/a/b）——taskId/recordId 必须匹配，拒绝任意路径。 */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+function isUuid(value) {
+	return UUID_RE.test(value);
+}
+/** 非空字符串判定（可选字段与必需字段共用同一规则，不 as 虚假类型掩盖检查）。 */
+function isNonEmptyString(value) {
+	return typeof value === "string" && value.length > 0;
+}
+/** sessions 形状：省略合法；存在须为数组，每项含非空 sessionId/label；可选 parentSessionId 出现时须非空字符串。 */
+function areSessionLinksValid(links) {
+	if (links === void 0) return true;
+	if (!Array.isArray(links)) return false;
+	for (const link of links) {
+		if (typeof link !== "object" || link === null) return false;
+		const l = link;
+		if (!isNonEmptyString(l.sessionId) || !isNonEmptyString(l.label)) return false;
+		if (l.parentSessionId !== void 0 && !isNonEmptyString(l.parentSessionId)) return false;
+	}
+	return true;
+}
+/** artifacts 形状：省略合法；存在须为数组，每项含非空 location/label。 */
+function areArtifactRefsValid(refs) {
+	if (refs === void 0) return true;
+	if (!Array.isArray(refs)) return false;
+	for (const ref of refs) {
+		if (typeof ref !== "object" || ref === null) return false;
+		const r = ref;
+		if (!isNonEmptyString(r.location) || !isNonEmptyString(r.label)) return false;
+	}
+	return true;
+}
+/** 落库记录的形状校验：JSON 合法但结构不符也算损坏。复用与入参同一套字段规则。 */
+function isWorkRecordShape(value) {
+	if (typeof value !== "object" || value === null) return false;
+	const r = value;
+	return typeof r.id === "string" && typeof r.taskId === "string" && typeof r.rootSessionId === "string" && isNonEmptyString(r.title) && typeof r.body === "string" && typeof r.createdAt === "number" && typeof r.updatedAt === "number" && RECORD_KINDS.has(r.kind) && (r.workLabel === void 0 || WORK_LABELS.has(r.workLabel)) && areSessionLinksValid(r.sessions) && areArtifactRefsValid(r.artifacts) && (r.parentRecordId === void 0 || typeof r.parentRecordId === "string" && isUuid(r.parentRecordId));
+}
+function parseRecord(text, path) {
+	let raw;
+	try {
+		raw = JSON.parse(text);
+	} catch (error) {
+		throw new CollaborationError("CORRUPT_RECORD", `记录 JSON 损坏: ${path}`, { cause: error });
+	}
+	if (!isWorkRecordShape(raw)) throw new CollaborationError("CORRUPT_RECORD", `记录结构不符: ${path}`);
+	return raw;
+}
+
+//#endregion
+//#region src/collaboration/dispatched-sessions.ts
+/** 整次扫描的复用窗口（毫秒）：2 秒内重复请求不再扫盘。 */
+const SCAN_REUSE_MS = 2e3;
+/** 汇总快照里 rows 的稳定哈希 → HTTP ETag（带双引号）。 */
+function etagOfRows(rows) {
+	return `"${createHash("sha256").update(JSON.stringify(rows)).digest("hex")}"`;
+}
+/** 空清单快照（来源缺席时的兜底；etag 与空 rows 一致）。 */
+function emptyDispatchedSessionsSnapshot(generatedAt = 0) {
+	const rows = [];
+	return {
+		rows,
+		generatedAt,
+		etag: etagOfRows(rows)
+	};
+}
+function nodeFs() {
+	return {
+		readdir: (path) => readdir(path),
+		lstat: async (path) => {
+			const stat = await lstat(path);
+			return {
+				isSymbolicLink: () => stat.isSymbolicLink(),
+				isDirectory: () => stat.isDirectory(),
+				isFile: () => stat.isFile(),
+				mtimeMs: stat.mtimeMs,
+				size: stat.size
+			};
+		},
+		readFile: (path) => readFile(path, "utf8")
+	};
+}
+function isEnoent(error) {
+	return typeof error === "object" && error !== null && error.code === "ENOENT";
+}
+function isRecord(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+/** 角色名：sessions[].label；缺失时回退 title 里「：」（或半角冒号）前的部分。 */
+function roleNameOf(label, title) {
+	if (typeof label === "string" && label.trim() !== "") return label;
+	const trimmed = title.trim();
+	const sep = trimmed.search(/[：:]/);
+	const head = sep >= 0 ? trimmed.slice(0, sep).trim() : trimmed;
+	return head !== "" ? head : trimmed;
+}
+/** 把一条 assignment 记录摊平成行（每条 sessions[] 项一行）。 */
+function rowsOfRecord(record) {
+	if (record.kind !== "assignment") return [];
+	const sessions = record.sessions ?? [];
+	const rows = [];
+	for (const link of sessions) {
+		if (!isRecord(link)) continue;
+		const childSessionId = typeof link.sessionId === "string" ? link.sessionId : "";
+		if (childSessionId === "") continue;
+		const parentSessionId = typeof link.parentSessionId === "string" && link.parentSessionId !== "" ? link.parentSessionId : void 0;
+		rows.push({
+			childSessionId,
+			...parentSessionId === void 0 ? {} : { parentSessionId },
+			rootSessionId: record.rootSessionId,
+			taskId: record.taskId,
+			roleName: roleNameOf(link.label, record.title),
+			workLabel: typeof record.workLabel === "string" ? record.workLabel : "",
+			createdAt: record.createdAt,
+			updatedAt: record.updatedAt
+		});
+	}
+	return rows;
+}
+/** 同一子会话出现多次（续派、多次分工）时取 updatedAt 最大者；并列时取 createdAt 大者、再按路径序。 */
+function preferRow(current, next) {
+	if (current === void 0) return next;
+	if (next.updatedAt !== current.updatedAt) return next.updatedAt > current.updatedAt ? next : current;
+	if (next.createdAt !== current.createdAt) return next.createdAt > current.createdAt ? next : current;
+	return current;
+}
+/** 稳定排序：createdAt 升序，再按 childSessionId。 */
+function sortRows(rows) {
+	return rows.sort((a, b) => a.createdAt - b.createdAt || (a.childSessionId < b.childSessionId ? -1 : a.childSessionId > b.childSessionId ? 1 : 0));
+}
+/** 创建汇总来源（缓存 + 并发保护；无 IO 直到首次 list()）。 */
+function createDispatchedSessionsSource(deps) {
+	const fs = deps.fs ?? nodeFs();
+	const now = deps.now ?? (() => Date.now());
+	const base = join(deps.dataDir, "collaboration");
+	const rootsDir = join(base, "roots");
+	/** 文件缓存：路径 → { mtimeMs, size, record }（record 为 null = 坏文件/非 assignment，跳过）。 */
+	let fileCache = /* @__PURE__ */ new Map();
+	let lastScan;
+	let inFlight;
+	/** 目录链上的组件不得是符号链接（沿用 PathGuard 口径）；返回 false 表示跳过该项。 */
+	const dirSafe = async (path) => {
+		try {
+			const stat = await fs.lstat(path);
+			return !stat.isSymbolicLink() && stat.isDirectory();
+		} catch (error) {
+			if (isEnoent(error)) return false;
+			return false;
+		}
+	};
+	const readFileCached = async (path) => {
+		let stat;
+		try {
+			stat = await fs.lstat(path);
+		} catch {
+			return null;
+		}
+		if (stat.isSymbolicLink() || !stat.isFile()) return null;
+		const cached = fileCache.get(path);
+		if (cached !== void 0 && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.record;
+		let record = null;
+		try {
+			record = parseRecord(await fs.readFile(path), path);
+		} catch {
+			record = null;
+		}
+		fileCache.set(path, {
+			mtimeMs: stat.mtimeMs,
+			size: stat.size,
+			record
+		});
+		return record;
+	};
+	const scan = async (at) => {
+		const nextCache = /* @__PURE__ */ new Map();
+		const byChild = /* @__PURE__ */ new Map();
+		let rootNames = [];
+		try {
+			if (!await dirSafe(base) || !await dirSafe(rootsDir)) {
+				fileCache = nextCache;
+				const rows$1 = [];
+				return {
+					rows: rows$1,
+					generatedAt: at,
+					etag: etagOfRows(rows$1)
+				};
+			}
+			rootNames = await fs.readdir(rootsDir);
+		} catch {
+			rootNames = [];
+		}
+		rootNames.sort();
+		for (const rootName of rootNames) {
+			const rootDir = join(rootsDir, rootName);
+			const tasksDir = join(rootDir, "tasks");
+			if (!await dirSafe(rootDir) || !await dirSafe(tasksDir)) continue;
+			let taskNames = [];
+			try {
+				taskNames = await fs.readdir(tasksDir);
+			} catch {
+				continue;
+			}
+			taskNames.sort();
+			for (const taskName of taskNames) {
+				const taskDir = join(tasksDir, taskName);
+				if (!await dirSafe(taskDir)) continue;
+				let fileNames = [];
+				try {
+					fileNames = await fs.readdir(taskDir);
+				} catch {
+					continue;
+				}
+				fileNames.sort();
+				for (const fileName of fileNames) {
+					if (!fileName.endsWith(".json")) continue;
+					const filePath = join(taskDir, fileName);
+					const record = await readFileCached(filePath);
+					const fresh = fileCache.get(filePath);
+					if (fresh !== void 0) nextCache.set(filePath, fresh);
+					if (record === null || record.kind !== "assignment") continue;
+					for (const row of rowsOfRecord(record)) byChild.set(row.childSessionId, preferRow(byChild.get(row.childSessionId), row));
+				}
+			}
+		}
+		fileCache = nextCache;
+		const rows = sortRows([...byChild.values()]);
+		return {
+			rows,
+			generatedAt: at,
+			etag: etagOfRows(rows)
+		};
+	};
+	const list = () => {
+		const at = now();
+		if (lastScan !== void 0 && at - lastScan.at < SCAN_REUSE_MS) return Promise.resolve(lastScan.snapshot);
+		if (inFlight !== void 0) return inFlight;
+		const run = scan(at).then((snapshot) => {
+			lastScan = {
+				at,
+				snapshot
+			};
+			return snapshot;
+		}).finally(() => {
+			inFlight = void 0;
+		});
+		inFlight = run;
+		return run;
+	};
+	return { list };
+}
 
 //#endregion
 //#region src/collaboration/model-levels.ts
@@ -207,6 +473,11 @@ const COLLABORATION_PROMPT_PATH = "/router/collaboration/prompt";
 const COLLABORATION_MODEL_LEVELS_PATH = "/router/collaboration/model-levels";
 /** 坏角色文件清单（只读；不改 GET /roles 响应）。 */
 const COLLABORATION_ROLE_PROBLEMS_PATH = "/router/collaboration/role-problems";
+/**
+* Router 派出的子会话汇总（左侧会话树形列表的数据源，设计文档 §5.1）。
+* GET → { rows, generatedAt }，带 ETag；If-None-Match 命中返回 304。只读。
+*/
+const COLLABORATION_DISPATCHED_SESSIONS_PATH = "/router/collaboration/dispatched-sessions";
 /** POST 体上限：1MiB（1024×1024）简单 UI 传输限（非源存储约束）；按累计字节计，非 string 长度。 */
 const BODY_LIMIT = 1024 * 1024;
 /**
@@ -244,13 +515,21 @@ function errorCodeOf(error, status) {
 	if (status === 413) return "BODY_TOO_LARGE";
 	return "INTERNAL_ERROR";
 }
-/** JSON 应答：no-store + 显式长度。 */
-function respondJson(response, status, body) {
-	response.writeHead(status, {
-		"content-type": "application/json",
+/** JSON 应答：no-store + 显式长度；可带额外响应头（如 ETag）。304 无体。 */
+function respondJson(response, status, body, headers) {
+	const base = {
 		"cache-control": "no-store",
-		"content-length": Buffer.byteLength(body)
-	});
+		...headers ?? {}
+	};
+	if (status !== 304) {
+		base["content-type"] = "application/json";
+		base["content-length"] = Buffer.byteLength(body);
+	}
+	response.writeHead(status, base);
+	if (status === 304) {
+		response.end();
+		return;
+	}
 	response.end(body);
 }
 /**
@@ -314,8 +593,8 @@ function registerCollaborationRoutes(ctx, deps) {
 							return;
 						}
 						try {
-							const { status, body } = await logic(request);
-							respondJson(response, status, body);
+							const { status, body, headers } = await logic(request);
+							respondJson(response, status, body, headers);
 						} catch (error) {
 							const status = errorStatus(error);
 							const code = errorCodeOf(error, status);
@@ -720,6 +999,32 @@ function registerCollaborationRoutes(ctx, deps) {
 			body: JSON.stringify({ problems })
 		};
 	});
+	/**
+	* 派发子会话汇总（左侧会话树形列表数据源，设计文档 §5.1）。
+	* 覆盖全部根会话的一次性薄路由（浏览器不按会话行逐个请求）；只读。
+	* ETag 是 rows 的稳定哈希；If-None-Match 命中返回 304（无体，仅带 ETag）。
+	*/
+	handle(COLLABORATION_DISPATCHED_SESSIONS_PATH, ["GET"], async (request) => {
+		const snapshot = deps.dispatchedSessions === void 0 ? emptyDispatchedSessionsSnapshot() : await deps.dispatchedSessions.list();
+		const etag = snapshot.etag;
+		const rawHeader = request.headers?.["if-none-match"];
+		const ifNoneMatch = Array.isArray(rawHeader) ? rawHeader.join(",") : rawHeader;
+		if (typeof ifNoneMatch === "string" && ifNoneMatch.trim() !== "") {
+			if (ifNoneMatch.split(",").map((value) => value.trim().replace(/^W\//, "")).includes(etag)) return {
+				status: 304,
+				body: "",
+				headers: { etag }
+			};
+		}
+		return {
+			status: 200,
+			body: JSON.stringify({
+				rows: snapshot.rows,
+				generatedAt: snapshot.generatedAt
+			}),
+			headers: { etag }
+		};
+	});
 }
 /** 权重路由路径（面板读写单个模型的权重）。 */
 const COLLABORATION_MODEL_WEIGHTS_PATH = "/router/collaboration/model-weights";
@@ -779,9 +1084,10 @@ function apply(ctx) {
 			modelLevels: ctx.routerCollaboration.modelLevels,
 			modelWeights: ctx.routerCollaboration.modelWeights,
 			concurrency: ctx.routerCollaboration.providerConcurrency,
-			roleProblems: ctx.routerCollaboration.roleProblems
+			roleProblems: ctx.routerCollaboration.roleProblems,
+			dispatchedSessions: createDispatchedSessionsSource({ dataDir: ctx.routerCollaboration.dataDir })
 		});
-		console.log("[dsh-router] workbench routes registered: /router/collaboration/records, /router/collaboration/record, /router/collaboration/roles, /router/collaboration/models, /router/collaboration/prompt, /router/collaboration/model-levels, /router/collaboration/model-weights, /router/collaboration/provider-concurrency, /router/collaboration/role-problems");
+		console.log("[dsh-router] workbench routes registered: /router/collaboration/records, /router/collaboration/record, /router/collaboration/roles, /router/collaboration/models, /router/collaboration/prompt, /router/collaboration/model-levels, /router/collaboration/model-weights, /router/collaboration/provider-concurrency, /router/collaboration/role-problems, /router/collaboration/dispatched-sessions");
 	} catch (error) {
 		console.warn("[dsh-router] workbench routes registration failed:", error instanceof Error ? error.message : String(error));
 	}
