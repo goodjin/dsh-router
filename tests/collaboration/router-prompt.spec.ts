@@ -8,10 +8,10 @@
  * 外加：路径形状 <dataDir>/collaboration/prompts/router.md、TTL 缓存刷新。
  */
 
-import { mkdtemp, readFile, rm, writeFile, mkdir } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile, mkdir, readdir, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it, vi } from 'vitest'
 
 import {
   createRouterPromptService,
@@ -182,6 +182,28 @@ describe('replaceLegacyFocusSection — 启动时旧「聚焦」整节一次性�
     const result = await replaceLegacyFocusSection(dir)
     expect(result.replaced).toBe(false)
     expect(result.warning).toBeUndefined()
+  })
+
+  it('手册读失败（路径被占成目录）→ 不改盘、记一条日志、replaced:false', async () => {
+    const dir = await makeDir()
+    const path = routerPromptPath(dir)
+    // 把本该是文件的手册路径占成目录：readFile 会抛 EISDIR，走「读失败不改盘」分支。
+    await mkdir(path, { recursive: true })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const result = await replaceLegacyFocusSection(dir)
+      expect(result.replaced).toBe(false)
+      expect(result.warning).toBeUndefined()
+      expect(warn).toHaveBeenCalledTimes(1)
+      const logged = String(warn.mock.calls[0]?.[0])
+      expect(logged).toContain('读取 Router 手册失败')
+      expect(logged).toContain('不改盘')
+      // 盘上没被动过：还是目录，目录里没有原子写留下的临时文件。
+      expect((await stat(path)).isDirectory()).toBe(true)
+      expect(await readdir(join(dir, 'collaboration', 'prompts'))).toEqual(['router.md'])
+    } finally {
+      warn.mockRestore()
+    }
   })
 
   it('含旧标题行但节内被改过 → 不动文件 + 警告', async () => {

@@ -346,6 +346,25 @@ describe('open_session_opens — 选「新开会话」的全链路', () => {
     expect(sc.create).toHaveBeenCalledWith({ agentPreset: 'dsh-router', cwd: '/repo' })
   })
 
+  it('工作区服务 list() 抛错 → 按「不在工作区」处理：只传 cwd，工具照常开成', async () => {
+    const sc = fakeSessionController()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const tool = await buildTool({
+        userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }),
+        sessionController: sc,
+        workspaceRegistry: { list: () => { throw new Error('workspace registry down') } },
+        kindOf: () => 'root',
+      })
+      const result = await runTool(tool, BASE_ARGS, BASE_EXEC)
+      expect(result).toMatchObject({ ok: true, value: { opened: true, sessionId: 's-new' } })
+      expect(sc.create).toHaveBeenCalledWith({ agentPreset: 'dsh-router', cwd: '/repo' })
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('workspaceRegistry.list failed'), 'workspace registry down')
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
   it('投出的消息 = 来源说明 + 原话原文（含首尾空白），requestId 唯一', async () => {
     const sc = fakeSessionController()
     const tool = await buildTool({

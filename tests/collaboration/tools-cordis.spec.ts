@@ -1,21 +1,24 @@
 /**
  * 工具行在真实 @deepseek-ai/cordis 上的装配测试（机会式注入，2026-12-21）。
  *
- * 用真 Context + 真 ctx.provide / ctx.inject（不用替身 ctx），验证：
+ * 用真 Context + 真 ctx.provide / ctx.inject（不用替身 ctx），工具行按它自己声明的 inject 经
+ * ctx.inject([...toolsInject], child => toolsApply(child)) 挂载——跑在带 inject 门控的子上下文里
+ * （直接读未声明的服务会抛 cannot get property without inject，整行装载失败），验证：
  *  - (a) 三个机会式服务（userQuestions / sessionController / workspaceRegistry）都没提供时，
  *    工具行照常装载、十条工具全部注册；调用 router_open_session 报 NO_QUESTIONS，不弹窗不建会话。
  *  - (b) 三个服务晚提供后，工具取到 live 引用，走完弹窗 → 建会话 → 改名 → 投消息。
  *  - (c) 撤销提供方（ctx.provide 返回的 disposer）后引用被置空：调用回到明确错误码。
- *  - (d) 工具行清理函数卸载十个工具与注入 fiber；之后再提供/撤销服务不再回调，工具仍报 NO_QUESTIONS。
+ *  - (d) 卸载工具行 fiber（apply 返回的清理函数交给 cordis 生命周期）→ 十个工具注销、注入 fiber
+ *    随之卸载；之后再提供/撤销服务不再回调，工具仍报 NO_QUESTIONS。
  */
 
 import { Context } from '@deepseek-ai/cordis'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { afterAll, describe, expect, it, vi } from 'vitest'
 
-import { apply as toolsApply } from '../../src/tools.ts'
+import { apply as toolsApply, inject as toolsInject } from '../../src/tools.ts'
 import { COLLABORATION_TOOL_NAMES, type ToolDefinition } from '../../src/collaboration/tools.ts'
 import { apply as entryApply } from '../../src/entry.ts'
 
@@ -70,29 +73,40 @@ async function flush(): Promise<void> {
 }
 
 describe('tools 行真实 cordis 装配 — router_open_session 的机会式注入', () => {
-  let dataDir = ''
-
-  beforeAll(async () => {
-    dataDir = await mkdtemp(join(tmpdir(), 'router-tools-cordis-'))
-  })
+  const roots: string[] = []
 
   afterAll(async () => {
-    if (dataDir !== '') await rm(dataDir, { recursive: true, force: true })
+    // 入口行种角色是后台异步链（entry.ts 里不 await）：清理时可能还在写文件，rm 撞上 ENOTEMPTY
+    // 就按内置重试等它写完（同 host-entry.spec.ts 的清理写法）。
+    await Promise.all(roots.map((root) => rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })))
   })
 
-  /** 真 Context 上先挂根服务行 entry（真实提供 routerCollaboration，含 roleDuties.kind），再提供 tools/subagents 后 apply 工具行。 */
+  /**
+   * 真 Context 上先挂根服务行 entry（真实提供 routerCollaboration，含 roleDuties.kind），再提供
+   * tools/subagents，然后按工具行自己声明的 inject 经 ctx.inject 挂载（apply / inject 都取自
+   * src/tools.ts 的真实导出）。工具行因此跑在带 inject 门控的子上下文里：若有人把机会式服务改回
+   * 「直接读 ctx.userQuestions」，这里会抛 cannot get property without inject、整行装载失败、
+   * 十个工具一个都注册不上——本文件三条用例都会变红。
+   *
+   * apply 外面包一层箭头函数：cordis 4.0.5 对「函数声明」形式的 apply 用 new 调用，只认实例上的
+   * init 钩子（lib/index.js 的 isConstructor 分支），直接传 toolsApply 时它返回的清理函数不会
+   * 被收进 fiber，用例 ③ 的「卸载后十个工具注销」就测不到；箭头函数没有 prototype，走普通调用。
+   */
   async function mount() {
     const ctx = new Context()
     const tools = recordingTools()
+    // 每次挂载各自的数据目录：共用一个目录时第二次起会出「角色名称已存在」的报错噪音。
+    const dataDir = await mkdtemp(join(tmpdir(), 'router-tools-cordis-'))
+    roots.push(dataDir)
     entryApply(ctx as never, { dataDir })
     ctx.provide('tools', tools)
     ctx.provide('subagents', {})
     await flush()
-    const dispose = toolsApply(ctx as never)
+    const fiber = await ctx.inject([...toolsInject], (child) => toolsApply(child as never))
     await flush()
     const open = tools.registered.find((tool) => tool.name === 'router_open_session')
     expect(open).toBeDefined()
-    return { ctx, tools, dispose, open: open! }
+    return { ctx, tools, fiber, open: open! }
   }
 
   it('三个机会式服务都没提供 → 工具行照常装载、十条工具全注册，调用 router_open_session 报 NO_QUESTIONS', async () => {
@@ -136,20 +150,29 @@ describe('tools 行真实 cordis 装配 — router_open_session 的机会式注�
     expect(services.create).toHaveBeenCalledTimes(1)
   })
 
-  it('工具行清理 → 十个工具注销、注入 fiber 随之卸载（之后再提供/撤销服务不再回调）', async () => {
-    const { ctx, tools, dispose, open } = await mount()
+  it('工具行清理 → 十个工具注销；卸载之后再提供/撤销服务不报错、不重新注册，残留工具对象调用不弹窗不建会话', async () => {
+    const { ctx, tools, fiber, open } = await mount()
     expect(tools.registered).toHaveLength(10)
-    dispose()
+    await fiber.dispose()
     await flush()
     expect(tools.registered).toHaveLength(0)
 
+    // 工具行已卸载（注入 fiber 随之卸载）：之后再提供 / 撤销三个机会式服务都不报错、不会重新注册任何工具。
     const services = hostServices()
     const offQuestions = ctx.provide('userQuestions', services.userQuestions)
+    const offController = ctx.provide('sessionController', services.sessionController)
+    const offRegistry = ctx.provide('workspaceRegistry', services.workspaceRegistry)
     await flush()
-    // fiber 已卸载：晚提供的服务不再写进 faces，工具仍报 NO_QUESTIONS、不弹窗。
-    await expect(open.execute(ARGS, EXEC)).rejects.toMatchObject({ code: 'NO_QUESTIONS' })
-    expect(services.ask).not.toHaveBeenCalled()
     offQuestions()
+    offController()
+    offRegistry()
     await flush()
+    expect(tools.registered).toHaveLength(0)
+
+    // 残留的工具对象落在已卸载的上下文里：cordis 直接拒绝（inactive context），不会弹窗、不会建会话。
+    // 宿主里这十件工具随工具行卸载一并注销，模型拿不到这种残留对象；这里只确认它不会误弹窗。
+    await expect(open.execute(ARGS, EXEC)).rejects.toThrow(/inactive context/)
+    expect(services.ask).not.toHaveBeenCalled()
+    expect(services.create).not.toHaveBeenCalled()
   })
 })

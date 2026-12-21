@@ -183,7 +183,7 @@ function formatTraceBody(input: {
  * 判定新会话建在哪（设计修订版 §1/§2）：工作区服务可用、且恰好一个工作区的成员含当前
  * 会话号 → 只传 workspaceId；否则有 cwd（当前会话的 exec.agent.session.header.cwd）→ 只传
  * cwd；两样都没有 → 空对象（调用方据此返回 NO_CWD，不弹窗不建会话）。命中多个工作区按传
- * cwd 处理；工作区服务没注入时直接走 cwd。
+ * cwd 处理；工作区服务没注入、或 list() 抛错（查不到工作区）时都按「不在工作区」处理、走 cwd。
  */
 export function resolveLocation(
   exec: OpenSessionExec,
@@ -191,8 +191,13 @@ export function resolveLocation(
 ): { workspaceId?: string; cwd?: string } {
   const sessionId = exec?.agent?.id
   if (typeof sessionId === 'string' && sessionId !== '' && workspaceRegistry !== undefined) {
-    const members = workspaceRegistry.list().filter((ws) => ws.sessionIds.includes(sessionId))
-    if (members.length === 1) return { workspaceId: members[0]!.id }
+    try {
+      const members = workspaceRegistry.list().filter((ws) => ws.sessionIds.includes(sessionId))
+      if (members.length === 1) return { workspaceId: members[0]!.id }
+    } catch (error) {
+      // 查不到工作区就按「不在工作区」处理：退回传 cwd，不让整个工具报错。
+      console.warn('[dsh-router] open-session workspaceRegistry.list failed (fallback to cwd):', error instanceof Error ? error.message : String(error))
+    }
   }
   const cwd = exec?.agent?.session?.header?.cwd
   if (typeof cwd === 'string' && cwd !== '') return { cwd }
@@ -302,7 +307,7 @@ export function buildOpenSessionTool(deps: OpenSessionDeps): ToolDefinition {
       '把与当前任务无关的用户请求分流到一个新开的 Router 会话：调用即弹宿主原生提问浮窗（只有「新开会话」「先不做」两个选项），' +
       '用户选「新开会话」就立即新建一个独立的 Router 根会话（同预设、同目录或同工作区），把用户原话发给它开工。' +
       '传入：title（新会话标题，≤120 字）、utterance（用户原话，逐字照抄，≤2万）、reason（判断「与当前任务无关」的理由，≤1000）。' +
-      '返回：opened:false 时带 choice（declined/custom/dismissed）；opened:true 时带新会话 sessionId 与标题，jumped 恒为 false' +
+      '返回：opened:false 时带 choice（declined/custom/dismissed/skipped）；opened:true 时带新会话 sessionId 与标题，jumped 恒为 false' +
       '（宿主不支持让插件切会话，请把会话号与标题告诉用户、指引从会话列表或工作台记录打开）。' +
       '只在确定请求与当前任务无关时调用；拿不准先在对话里用文字问一句，不要弹窗。',
     parameters: {
@@ -464,10 +469,10 @@ export function buildOpenSessionTool(deps: OpenSessionDeps): ToolDefinition {
 
       // 10. prompt（新 requestId，避免与历史请求撞车被静默接受；投用户原话原文）。
       //     信号在改名期间中止也走这里（投失败，promptAccepted 保持 false）。
-        //     宿主 prompt 第二参 signal 必填（进去先 signal.throwIfAborted()），exec.signal 缺席时
-        //     给一个永不中止的 signal，绝不把 undefined 传给宿主。
-        const opening = formatOpeningMessage({ sourceSessionId: currentSessionId, utterance })
-        const promptSignal = signal ?? new AbortController().signal
+      //     宿主 prompt 第二参 signal 必填（进去先 signal.throwIfAborted()），exec.signal 缺席时
+      //     给一个永不中止的 signal，绝不把 undefined 传给宿主。
+      const opening = formatOpeningMessage({ sourceSessionId: currentSessionId, utterance })
+      const promptSignal = signal ?? new AbortController().signal
       let promptAccepted = false
       try {
         await sessionController.prompt(
