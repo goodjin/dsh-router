@@ -36,6 +36,7 @@ import {
 } from './collaboration/model-switch.ts'
 import type { BreakerTable } from './collaboration/circuit-breaker.ts'
 import type { ModelCatalogFace, ModelCatalogLookup } from './collaboration/reasoning-effort.ts'
+import type { ChildTitleRenameResult } from './collaboration/dispatch.ts'
 import { buildCatalogFromLlm, type ModelCatalogReaderFace, type ModelListedLlm } from './collaboration/model-catalog.ts'
 import { createModelWeightsStore } from './collaboration/model-weights.ts'
 import { createSlotKeeper, SLOT_SWEEP_INTERVAL_MS } from './collaboration/slot-keeper.ts'
@@ -71,6 +72,11 @@ type EntryLlmFace = CollaborationLlm & ModelCatalogFace
 /** 宿主 sessionController 的最小面（可选注入；派发按级别选模型的候选全集）。 */
 interface SessionControllerFace {
   modelCatalog(): Promise<unknown>
+}
+
+/** 宿主会话标题服务的最小面：rename 等价于用户改名，会固定标题。 */
+interface SessionTitleFace {
+  rename(session: unknown, title: string): Promise<{ title?: unknown }> | { title?: unknown }
 }
 
 /**
@@ -130,6 +136,8 @@ export interface RouterCollaborationFace {
    * 并说明（没有目录就没有可路由集合，不盲派）。
    */
   modelCatalog?: () => ModelCatalogReaderFace | undefined
+  /** 新建子会话后设置固定标题（可选）；标题失败不影响已完成的派发。 */
+  renameChildTitle?: (childId: string, title: string) => Promise<ChildTitleRenameResult> | ChildTitleRenameResult
   /** 模型能力级别标签存储（共享单实例）：显式标签 + 预填；派发按级别选候选。 */
   modelLevels: { read(): Promise<import('./collaboration/model-levels.ts').ModelLevelsRead> }
   /** 模型权重存储（路由与派发共用）。 */
@@ -174,6 +182,8 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
   // 宿主 llm 面（机会式注入，可能晚于本行到达）：取用器形式，用时取值。
   let llmFace: EntryLlmFace | undefined
   let scFace: SessionControllerFace | undefined
+  let sessionTitleFace: SessionTitleFace | undefined
+  let agentsFace: ModelSwitchAgents | undefined
   // 名额看护：每 30 分钟扫一次，子会话不在注册表或空闲超 5 分钟就回收名额。
   // agentOf 走公开的 ctx.agents.get(id)（Agent.status: 'idle' | 'running'）。
   const slotKeeper = createSlotKeeper({
@@ -202,6 +212,22 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
     modelBreakers,
     modelQuotas,
     getLlm: () => llmFace,
+    // 子会话已创建后再取活 Session；标题服务、Session 或 rename 任一失败都只返回原因。
+    renameChildTitle: async (childId, title) => {
+      if (sessionTitleFace === undefined) {
+        return { ok: false, reason: '宿主会话标题服务不可用' }
+      }
+      const session = agentsFace?.get(childId)?.session
+      if (session === undefined) {
+        return { ok: false, reason: `无法取得子会话 ${childId} 的活 Session` }
+      }
+      try {
+        const snapshot = await sessionTitleFace.rename(session, title)
+        return { ok: true, ...(typeof snapshot?.title === 'string' ? { title: snapshot.title } : {}) }
+      } catch (error) {
+        return { ok: false, reason: error instanceof Error ? error.message : String(error) }
+      }
+    },
     // 按调用时读 live scFace：sessionController 晚注入也取得到；卸载后置 undefined → 取用器返回 undefined。
     // 取用顺序：先看注入回调维护的 scFace，再直接向 ctx 现取一次。
     // 后者是「服务在运行中被重挂/换实例」时的兜底：inject 回调没跟上（卸载与重注入之间的一瞬、
@@ -322,7 +348,6 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
   // 监听与 llm/agents 都是机会式的：缺了就跳过自动切换或清单，不挡派发和记录。
   // llm 不进任何必需 inject，否则缺 llm 时整行装载失败。
   const watcher = new AbortController()
-  let agentsFace: ModelSwitchAgents | undefined
   let subagentsFace: ModelSwitchSubagents | undefined
   const switcher = createModelSwitch({
     runs: childModelRuns,
@@ -389,10 +414,15 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
   // 超时后写「模型切换受阻」报告（不再静默）。
   track(ctx.inject?.(['agents'], (child) => {
     const agents = (child as { agents?: ModelSwitchAgents }).agents
+    const injected = agents
     if (agents !== undefined && typeof agents.get === 'function') {
       agentsFace = agents
       void switcher.onAgentsAvailable().catch(warnSwitch)
     }
+    const childCtx = child as { effect?: (factory: () => unknown) => (() => void) | undefined }
+    childCtx.effect?.(() => () => {
+      if (agentsFace === injected) agentsFace = undefined
+    })
   }))
   track(ctx.inject?.(['subagents'], (child) => {
     const subagents = (child as { subagents?: ModelSwitchSubagents }).subagents
@@ -400,6 +430,17 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
       subagentsFace = subagents
       void switcher.onAgentsAvailable().catch(warnSwitch)
     }
+  }))
+  track(ctx.inject?.(['sessionTitle'], (child) => {
+    const sessionTitle = (child as { sessionTitle?: SessionTitleFace }).sessionTitle
+    const injected = sessionTitle
+    if (sessionTitle !== undefined && typeof sessionTitle.rename === 'function') {
+      sessionTitleFace = sessionTitle
+    }
+    const childCtx = child as { effect?: (factory: () => unknown) => (() => void) | undefined }
+    childCtx.effect?.(() => () => {
+      if (sessionTitleFace === injected) sessionTitleFace = undefined
+    })
   }))
 
   const offs: Array<() => void> = []
@@ -426,9 +467,11 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
     if (disposed) return
     disposed = true
     watcher.abort()
-    // 撤销旧服务引用：scFace/llmFace 置空，face 上的取用器随即返回 undefined，不再残留旧引用。
+    // 撤销旧服务引用：取用器随即返回 undefined，不再残留旧服务引用。
     scFace = undefined
     llmFace = undefined
+    sessionTitleFace = undefined
+    agentsFace = undefined
     clearInterval(slotSweepTimer)
     slotKeeper.dispose()
     for (const off of offs) {

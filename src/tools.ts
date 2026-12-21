@@ -46,6 +46,8 @@ interface ToolsContext {
     modelBreakers?: BreakerTable
     /** 角色职责服务（共享单实例）：派发后预热缓存与落盘会话绑定。 */
     roleDuties?: Parameters<typeof buildCollaborationTools>[0]['roleDuties']
+    /** 设置新建子会话的固定标题（可选）；失败只随派发结果说明，不拦派发。 */
+    renameChildTitle?: Parameters<typeof buildCollaborationTools>[0]['renameChildTitle']
     /** 插件数据根（共享）：按它建子会话 ID 发号器；读不到就不预分配。 */
     dataDir?: string
     /**
@@ -87,6 +89,7 @@ export function apply(ctx: ToolsContext): () => void {
         },
     childModelRuns: ctx.routerCollaboration.childModelRuns,
     roleDuties: ctx.routerCollaboration.roleDuties,
+    renameChildTitle: ctx.routerCollaboration.renameChildTitle,
     // 子会话 ID 预分配：绑定与职责赶在启动前落定（序号落盘，只增不复用）。
     childIds: typeof dataDir === 'string' && dataDir !== ''
       ? createChildIdReserver({ dataDir })

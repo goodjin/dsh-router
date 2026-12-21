@@ -15,7 +15,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 import { CollaborationError, type RecordDraft, type RecordPatch, type RecordQuery, type RecordStore, type RoleStore } from './types.ts'
-import { buildDispatchTool, type RoleDutyBinder, type SubagentsFace } from './dispatch.ts'
+import { buildDispatchTool, type DispatchDeps, type RoleDutyBinder, type SubagentsFace } from './dispatch.ts'
 import type { ChildIdReserver } from './child-id.ts'
 import type { ChildModelRun } from './model-switch.ts'
 import type { BreakerTable } from './circuit-breaker.ts'
@@ -200,6 +200,8 @@ export function buildCollaborationTools(deps: {
   records: RecordStore
   roles: RoleStore
   subagents?: SubagentsFace
+  /** 新建子会话后设置固定标题（可选）；失败只说明原因，不拦派发。 */
+  renameChildTitle?: DispatchDeps['renameChildTitle']
   afterWrite?: AfterRecordWrite
   childModelRuns?: Map<string, ChildModelRun>
   /** 角色职责服务：派发后预热缓存与落盘会话绑定（缺席则不做）。 */
@@ -240,6 +242,7 @@ export function buildCollaborationTools(deps: {
       records,
       roles,
       subagents: deps.subagents,
+      renameChildTitle: deps.renameChildTitle,
       afterWrite,
       childModelRuns: deps.childModelRuns,
       roleDuties: deps.roleDuties,

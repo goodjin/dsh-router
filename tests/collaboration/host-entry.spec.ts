@@ -609,3 +609,98 @@ describe('entry：modelLevels 落在唯一事实源 $DSH_HOME/model-levels/level
     }
   })
 })
+
+describe('dispatch title host wiring — sessionTitle 与活 Session', () => {
+  async function titleHarness() {
+    const dir = await mkdtemp(join(tmpdir(), 'router-title-host-'))
+    seededRoots.push(dir)
+    const provided: Array<[string, unknown]> = []
+    const injects = new Map<string, (child: unknown) => unknown>()
+    const effects = new Map<string, Array<() => void>>()
+    let child: Record<string, unknown> = {}
+    const ctx = {
+      provide(name: string, value: unknown) { provided.push([name, value]); return () => {} },
+      effect: () => () => {},
+      inject(names: string[], cb: (child: unknown) => unknown) {
+        const key = names.join(',')
+        injects.set(key, cb)
+        cb(child)
+        return { dispose() {} }
+      },
+    }
+    const dispose = entryApply(ctx as never, { dataDir: dir })
+    const face = provided.find(([name]) => name === 'routerCollaboration')![1] as {
+      renameChildTitle: (childId: string, title: string) => Promise<{ ok: boolean; title?: string; reason?: string }>
+      roles: { list(): Promise<unknown[]> }
+    }
+    // entryApply 后台种入预置角色；等它落盘，避免 afterAll 清理时与写入竞争。
+    await waitUntil(async () => (await face.roles.list()).length >= PRESET_ROLE_TEMPLATES.length)
+    return {
+      face,
+      dispose,
+      inject(key: string, value: Record<string, unknown>) {
+        const registered: Array<() => void> = []
+        child = {
+          ...value,
+          effect(factory: () => unknown) {
+            const dispose = factory()
+            if (typeof dispose === 'function') registered.push(dispose as () => void)
+            return dispose
+          },
+        }
+        injects.get(key)!(child)
+        effects.set(key, registered)
+      },
+      runEffects(key: string) {
+        for (const fn of effects.get(key) ?? []) fn()
+      },
+    }
+  }
+
+  it('通过 agents.get(childId).session 取活 Session，再调用 sessionTitle.rename', async () => {
+    const h = await titleHarness()
+    const session = { id: 'session-child' }
+    const get = vi.fn(() => ({ session }))
+    const rename = vi.fn(async () => ({ title: '执行者.#12.修复登录' }))
+    h.inject('agents', { agents: { get } })
+    h.inject('sessionTitle', { sessionTitle: { rename } })
+    await expect(h.face.renameChildTitle('child-12', '执行者.#12.修复登录')).resolves.toEqual({
+      ok: true,
+      title: '执行者.#12.修复登录',
+    })
+    expect(get).toHaveBeenCalledWith('child-12')
+    expect(rename).toHaveBeenCalledWith(session, '执行者.#12.修复登录')
+    h.dispose()
+  })
+
+  it('标题服务缺席或活 Session 取不到：返回原因，不抛错', async () => {
+    const h = await titleHarness()
+    await expect(h.face.renameChildTitle('child-12', '标题')).resolves.toMatchObject({ ok: false, reason: expect.stringContaining('标题服务不可用') })
+    h.inject('agents', { agents: { get: () => undefined } })
+    const rename = vi.fn()
+    h.inject('sessionTitle', { sessionTitle: { rename } })
+    await expect(h.face.renameChildTitle('child-12', '标题')).resolves.toMatchObject({ ok: false, reason: expect.stringContaining('活 Session') })
+    expect(rename).not.toHaveBeenCalled()
+    h.dispose()
+  })
+
+  it('rename 抛错：返回原因，不抛错', async () => {
+    const h = await titleHarness()
+    h.inject('agents', { agents: { get: () => ({ session: { id: 'session-child' } }) } })
+    h.inject('sessionTitle', { sessionTitle: { rename: async () => { throw new Error('rename failed') } } })
+    await expect(h.face.renameChildTitle('child-12', '标题')).resolves.toEqual({ ok: false, reason: 'rename failed' })
+    h.dispose()
+  })
+
+  it('标题服务晚到可用；服务 effect 释放后不残留旧引用', async () => {
+    const h = await titleHarness()
+    await expect(h.face.renameChildTitle('child-12', '标题')).resolves.toMatchObject({ ok: false })
+    h.inject('agents', { agents: { get: () => ({ session: { id: 'session-child' } }) } })
+    h.inject('sessionTitle', { sessionTitle: { rename: async () => ({ title: '标题' }) } })
+    await expect(h.face.renameChildTitle('child-12', '标题')).resolves.toEqual({ ok: true, title: '标题' })
+    // 单独触发 sessionTitle 注入位置的清理，模拟宿主卸载该服务。
+    h.runEffects('sessionTitle')
+    await expect(h.face.renameChildTitle('child-12', '标题')).resolves.toMatchObject({ ok: false, reason: expect.stringContaining('标题服务不可用') })
+    h.dispose()
+  })
+})

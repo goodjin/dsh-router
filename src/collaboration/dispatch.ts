@@ -35,6 +35,8 @@
  * 没候选时不出现 agentOptions。
  */
 
+import { Buffer } from 'node:buffer'
+
 import { CollaborationError, type RecordStore, type RoleStore, type WorkRecord } from './types.ts'
 import type { RoleModelCandidate } from './role-models.ts'
 import type { ToolDefinition } from './tools.ts'
@@ -92,6 +94,8 @@ export interface DispatchDeps {
   records: RecordStore
   roles: RoleStore
   subagents?: SubagentsFace
+  /** 新建子会话后设置固定标题（可选）。失败返回原因，不拦派发。 */
+  renameChildTitle?: (childId: string, title: string) => Promise<ChildTitleRenameResult> | ChildTitleRenameResult
   /** 写记录成功后的回调（刷新活跃任务视图缓存）；缺席时不调。失败只告警，不影响派发结果。 */
   afterWrite?: (rootSessionId: string) => Promise<void>
   /** 本次 apply 的子会话候选游标。缺席时仍按序列传 agentOptions，只是不登记切换。 */
@@ -152,6 +156,16 @@ export interface RoleDutyBinder {
   /** 撤销本进程为该会话写下的绑定与预热（预分配 ID 启动失败时用）；没实现就只告警。 */
   unbind?(sessionId: string): Promise<void>
 }
+
+/** 子会话标题设置结果：失败只随结果说明，不拦派发。 */
+export type ChildTitleRenameResult =
+  | { ok: true; title?: string }
+  | { ok: false; reason: string }
+
+/** 派发结果的标题状态；未请求标题时整个字段不出现。 */
+export type DispatchTitleStatus =
+  | { requested: string; applied: true; title?: string }
+  | { requested: string; applied: false; reason: string }
 
 /** 工具执行上下文的最小面（宿主 execute(args, exec) 的 exec）。 */
 interface DispatchExec {
@@ -352,6 +366,10 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           enum: [...DISPATCH_MODES],
           description: 'spawn 新建子会话（默认，轻装不继承对话历史，背景靠任务说明、交接单与记录传递）；continue 向 expectedChildId 指定的既有子会话追加要求，失败不换模式',
         },
+        title: {
+          type: 'string',
+          description: '给新建子会话起的标题，去首尾空白后非空、最多 80 个 UTF-8 字节；设置后固定为子会话标题，不被自动生成覆盖。只在 spawn 生效，continue 不接受',
+        },
         provider: { type: 'string', description: '模型提供方 id（宿主模型目录里的提供方）；与 model 必须成对提供，只在 spawn 生效；与 models 互斥；不传则按 level 自动选' },
         model: { type: 'string', description: '模型 id（该提供方下的模型）；与 provider 必须成对提供，只在 spawn 生效；与 models 互斥；不传则按 level 自动选' },
         models: {
@@ -390,6 +408,18 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           },
           messageId: { type: 'string', description: 'continue：追加要求已投递到既有子会话的宿主回执' },
           recordError: { type: 'string' },
+          titleStatus: {
+            type: 'object',
+            additionalProperties: false,
+            description: '请求了 title 时才出现：子会话标题是否已固定；失败只说明原因，不影响派发',
+            properties: {
+              requested: { type: 'string', description: '去首尾空白后的请求标题' },
+              applied: { type: 'boolean', description: '是否已设置为固定标题' },
+              title: { type: 'string', description: '宿主实际保存的标题（设置成功时）' },
+              reason: { type: 'string', description: '标题未设置的原因（设置失败时）' },
+            },
+            required: ['requested', 'applied'],
+          },
           model: {
             type: 'object',
             additionalProperties: false,
@@ -560,6 +590,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       }
       // 显式模型参数（provider/model 与 models 互斥）：形状、互斥与模式校验都在任何副作用之前。
       const selection = validateModelSelection(a, mode)
+      const requestedTitle = validateDispatchTitle(a.title, mode)
       const explicitModel = selection.kind === 'single' ? { provider: selection.provider, model: selection.model } : undefined
       const explicitModelList = selection.kind === 'list' ? selection.models : undefined
       if (deps.subagents === undefined) {
@@ -977,6 +1008,23 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         throw error
       }
       const childId = startedActivation.childId
+      // 固定标题是派发后的可选增强：任何失败都只随结果说明，绝不丢掉已创建的子会话。
+      let titleStatus: DispatchTitleStatus | undefined
+      if (requestedTitle !== undefined) {
+        try {
+          if (deps.renameChildTitle === undefined) {
+            titleStatus = { requested: requestedTitle, applied: false, reason: '宿主会话标题服务不可用' }
+          } else {
+            const renamed = await deps.renameChildTitle(childId, requestedTitle)
+            titleStatus = renamed.ok
+              ? { requested: requestedTitle, applied: true, ...(typeof renamed.title === 'string' ? { title: renamed.title } : {}) }
+              : { requested: requestedTitle, applied: false, reason: renamed.reason }
+          }
+        } catch (error) {
+          titleStatus = { requested: requestedTitle, applied: false, reason: error instanceof Error ? error.message : String(error) }
+        }
+      }
+      const titleInfo = titleStatus === undefined ? {} : { titleStatus }
       if (release !== undefined) {
         const pending = startedActivation.result
         let released = false
@@ -1096,7 +1144,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           sessions: [{ sessionId: childId, label: role.name }],
         })
         await afterWrite()
-        return { childId, taskId, createdTask, record: { taskId: saved.record.taskId, recordId: saved.record.id, path: saved.path }, ...sentModel, ...explicitModelInfo, ...explicitModelsInfo, level: levelInfo, ...breakerInfo, ...catalogInfo, ...quotaInfo, ...dutyBindingInfo }
+        return { childId, taskId, createdTask, record: { taskId: saved.record.taskId, recordId: saved.record.id, path: saved.path }, ...sentModel, ...explicitModelInfo, ...explicitModelsInfo, level: levelInfo, ...breakerInfo, ...catalogInfo, ...quotaInfo, ...dutyBindingInfo, ...titleInfo }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         return {
@@ -1112,6 +1160,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           ...catalogInfo,
           ...quotaInfo,
           ...dutyBindingInfo,
+          ...titleInfo,
         }
       }
     },
@@ -1631,6 +1680,28 @@ function parseExplicitModelItem(value: unknown, index: number): RoleModelCandida
   const provider = nonEmpty(record.provider, `models[${index}].provider`).trim()
   const model = nonEmpty(record.model, `models[${index}].model`).trim()
   return { provider, model }
+}
+
+/** 标题最多占 80 个 UTF-8 字节，与宿主默认标题预算一致。 */
+const MAX_DISPATCH_TITLE_BYTES = 80
+
+/** 校验固定子会话标题：未提供则略过；只在 spawn 生效；按 UTF-8 字节计长，不自行截断。 */
+function validateDispatchTitle(value: unknown, mode: string): string | undefined {
+  if (value === undefined) return undefined
+  if (mode === 'continue') {
+    throw new CollaborationError('INVALID_INPUT', 'title 只在 spawn 生效，continue 模式不接受（向既有子会话追加要求不能改标题）')
+  }
+  if (typeof value !== 'string') {
+    throw new CollaborationError('INVALID_INPUT', 'title 必须是字符串')
+  }
+  const title = value.trim()
+  if (title === '') {
+    throw new CollaborationError('INVALID_INPUT', 'title 去首尾空白后不能为空')
+  }
+  if (Buffer.byteLength(title, 'utf8') > MAX_DISPATCH_TITLE_BYTES) {
+    throw new CollaborationError('INVALID_INPUT', `title 最多 ${MAX_DISPATCH_TITLE_BYTES} 个 UTF-8 字节（当前 ${Buffer.byteLength(title, 'utf8')} 字节），请截短后重试`)
+  }
+  return title
 }
 
 /**

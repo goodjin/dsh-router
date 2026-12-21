@@ -66,6 +66,8 @@ export interface ChildModelRun {
 export interface ModelSwitchAgent {
   id?: string
   status?: string
+  /** 宿主 Agent 持有的活 Session；派发后设置固定标题时使用。 */
+  session?: unknown
   model?: {
     select?: (selection: { provider: string; model: string; reasoningEffort?: ChildReasoningEffort }) => unknown
   }
