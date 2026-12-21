@@ -4,7 +4,7 @@
  * brief 命名断言：preset_one_entry。cordis.patch.yml 只有一条用户可选预设
  * id/name=dsh-router/Router，complete=true，persona 只剩一句中性兜底身份（personaPrompt
  * 单一来源；Router 手册改为固定名文件，由协作上下文行按会话注入）；
- * 七条 record/template 工具 + DSH 原生执行/用户提问/项目指令/默认压缩/子代理控制；
+ * 十条协作工具 + DSH 原生执行/用户提问/项目指令/默认压缩/子代理控制；
  * 无旧 executor/supervisor/worker 别名或 perrole 插件；spawn provider spawn、
  * toolName subagent、maxDepth 2。
  */

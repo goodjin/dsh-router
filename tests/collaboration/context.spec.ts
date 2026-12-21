@@ -2,7 +2,7 @@
  * 轻量协作上下文构建 buildCollaborationContext 测试（计划 Task 2A，Layer 2）。
  *
  * brief 断言：纯函数确定性 / 报告当前 sessionId（非推断 root）/ 协作目录 /
- * 父级须显式提供 rootSessionId（缺则提示向上级询问）/ 七个工具名齐全 /
+ * 父级须显式提供 rootSessionId（缺则提示向上级询问）/ 工具名齐全 /
  * 不同子会话 sessionId 不会改写（臆造）已传入的 task root / 无旧扫描 /
  * 无 DB/文件系统/宿主/时间戳/动态账本/推断归属访问。
  */

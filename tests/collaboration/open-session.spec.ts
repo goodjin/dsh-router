@@ -347,6 +347,24 @@ describe('open_session_opens — 选「新开会话」的全链路', () => {
     expect(promptArg?.content).toEqual([{ type: 'text', text: formatOpeningMessage({ sourceSessionId: CALLER, utterance }) }])
   })
 
+  it('两次调用 requestId 不同（宿主按会话去重，重复会被静默吞掉）', async () => {
+    const sc = fakeSessionController()
+    const tool = await buildTool({
+      userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }),
+      sessionController: sc,
+      workspaceRegistry: fakeWorkspaceRegistry([], () => '/repo'),
+      kindOf: () => 'root',
+    })
+    await runTool(tool, BASE_ARGS, BASE_EXEC)
+    await runTool(tool, BASE_ARGS, BASE_EXEC)
+    expect(sc.prompt).toHaveBeenCalledTimes(2)
+    const first = (sc.prompt.mock.calls[0]?.[0] as { requestId: string } | undefined)?.requestId
+    const second = (sc.prompt.mock.calls[1]?.[0] as { requestId: string } | undefined)?.requestId
+    expect(first).toBeTruthy()
+    expect(second).toBeTruthy()
+    expect(second).not.toBe(first)
+  })
+
   it('弹窗问题文案带标题，详情带原话前 200 字与理由', async () => {
     const uq = fakeUserQuestions({ respond: () => OPEN_ANSWER })
     const tool = await buildTool({ userQuestions: uq, sessionController: fakeSessionController(), workspaceRegistry: fakeWorkspaceRegistry([], () => '/repo'), kindOf: () => 'root' })
@@ -408,6 +426,21 @@ describe('open_session_opens — 选「新开会话」的全链路', () => {
     await runTool(tool, BASE_ARGS, BASE_EXEC)
     const list = await records.list(ROOT, { kind: 'report' })
     expect(list[0]!.taskId).toBe(taskIds['done-2']!)
+  })
+
+  it('多个活跃任务 → 留痕挂 updatedAt 最新的那一条', async () => {
+    // makeRecords 里 updatedAt 依次 +1s，a-2 的 updatedAt 最新（两条都是活跃任务）。
+    const { store: records, taskIds } = await makeRecords(['a-1', 'a-2'])
+    const tool = await buildTool({
+      userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }),
+      sessionController: fakeSessionController(),
+      workspaceRegistry: fakeWorkspaceRegistry([], () => '/repo'),
+      records,
+      kindOf: () => 'root',
+    })
+    await runTool(tool, BASE_ARGS, BASE_EXEC)
+    const list = await records.list(ROOT, { kind: 'report' })
+    expect(list[0]!.taskId).toBe(taskIds['a-2']!)
   })
 
   it('完全没有任务 → recorded:false，不凭空建任务', async () => {
@@ -488,6 +521,24 @@ describe('open_session_after_create — 改名/投消息/留痕失败的降级',
       kindOf: () => 'root',
     })
     await expect(runTool(tool, BASE_ARGS, BASE_EXEC)).resolves.toMatchObject({ ok: false, error: { code: 'CREATE_FAILED' } })
+  })
+
+  it('建会话抛错 → 不投消息、不写留痕（不留半成品）', async () => {
+    const sc = fakeSessionController()
+    sc.create = vi.fn(async () => { throw new Error('controller boom') })
+    const { store: records } = await makeOneRecordStore()
+    const tool = await buildTool({
+      userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }),
+      sessionController: sc,
+      workspaceRegistry: fakeWorkspaceRegistry([], () => '/repo'),
+      records,
+      kindOf: () => 'root',
+    })
+    const result = await runTool(tool, BASE_ARGS, BASE_EXEC)
+    expect(result).toMatchObject({ ok: false, error: { code: 'CREATE_FAILED' } })
+    expect(sc.prompt).not.toHaveBeenCalled()
+    expect(sc.rename).not.toHaveBeenCalled()
+    expect(await records.list(ROOT, { kind: 'report' })).toHaveLength(0)
   })
 })
 

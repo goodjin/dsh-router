@@ -16,7 +16,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { buildCollaborationTools } from '../../src/collaboration/tools.ts'
+import { buildCollaborationTools, COLLABORATION_TOOL_NAMES } from '../../src/collaboration/tools.ts'
 import { createRecordStore } from '../../src/collaboration/records.ts'
 import { createRoleStore } from '../../src/collaboration/roles.ts'
 import {
@@ -129,6 +129,8 @@ function makeFakeStores(): {
   return { records, roles, calls }
 }
 
+// 不传 openSession deps 时的九条（机会式分流工具 router_open_session 只在注入 openSession
+// 依赖时注册；全量十条名单以 src/collaboration/tools.ts 的 COLLABORATION_TOOL_NAMES 为准）。
 const TOOL_NAMES = [
   'router_dispatch',
   'router_record_create',
@@ -149,6 +151,18 @@ describe('buildCollaborationTools — names & schemas', () => {
 
   it('exposes exactly the nine fixed tool names in order (incl. router_compact)', () => {
     expect(tools.map((t) => t.name)).toEqual(TOOL_NAMES)
+  })
+
+  it('注入 openSession deps → 注册十条，顺序与 COLLABORATION_TOOL_NAMES 一致（open_session 在 role_save 与 compact 之间）', () => {
+    const { records } = makeFakeStores()
+    const ten = buildCollaborationTools({
+      ...makeFakeStores(),
+      openSession: { records, kindOf: () => 'root' as const },
+    })
+    expect(ten.map((t) => t.name)).toEqual([...COLLABORATION_TOOL_NAMES])
+    const names = ten.map((t) => t.name)
+    expect(names.indexOf('router_open_session')).toBeGreaterThan(names.indexOf('router_role_save'))
+    expect(names.indexOf('router_compact')).toBeGreaterThan(names.indexOf('router_open_session'))
   })
 
   it('every tool has description, parameters, output.schema, output.render, execute', () => {
@@ -324,7 +338,7 @@ describe('buildCollaborationTools — execute forwards to store', () => {
     expect(calls.filter((call) => call.method === 'roles.save')).toHaveLength(1)
   })
 
-  it('subagents 缺席时其余七条照常注册（派发工具在调用时才明确报错）', () => {
+  it('subagents 缺席时其余九条照常注册（派发工具在调用时才明确报错）', () => {
     const { records, roles } = makeFakeStores()
     const tools = buildCollaborationTools({ records, roles })
     expect(tools).toHaveLength(9)

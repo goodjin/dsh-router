@@ -13,7 +13,7 @@
  *
  * Task 2B 起 patch 只有一条静态预设 dsh-router/Router（persona complete 提示词 =
  * personaPrompt 单一来源——2026-11-30 起只剩一句中性兜底身份，Router 手册改为固定名
- * 文件 collaboration/prompts/router.md，由协作上下文行按会话注入；七条协作工具 +
+ * 文件 collaboration/prompts/router.md，由协作上下文行按会话注入；十条协作工具（其中 router_open_session 随 openSession 依赖注入注册）+
  * DSH 原生执行/用户提问/项目指令/默认压缩/子代理控制）。旧 ./prompt-section 与
  * ./compaction 子路径导出已退役。
  */
@@ -144,7 +144,7 @@ describe('cordis.patch.yml 的装载行', () => {
     expect(PATCH_TEXT).not.toMatch(/id:\s*dsh-router-worker\b/)
   })
 
-  it('tools 行无 role 配置（角色闸已退役；注册七条协作工具）', () => {
+  it('tools 行无 role 配置（角色闸已退役；注册十条协作工具，含随依赖注入的 router_open_session）', () => {
     // tools 行存在且 name 为裸包名子路径；其后 200 字符内不得出现 role 键。
     const at = PATCH_TEXT.indexOf("name: '@goodjin2/dsh-router/tools'")
     expect(at, 'Router 预设必须有 tools 行').toBeGreaterThan(-1)
