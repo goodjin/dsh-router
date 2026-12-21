@@ -23,7 +23,7 @@ DSH 管会话、通信、执行工具、持久化与宿主权限，插件只保�
 
 ### Router 主管：理解用户、组织团队
 
-Router 是一个「超级 agent」：它的价值不在亲自写代码、改文档，而在于把用户模糊的想法逼成一个想得透、说得清、可以直接分派的需求。所以 Router 主会话直接担任主管，不另设「主管」角色——它只做四件事：与用户对齐、组队派发、跟进进度、汇审汇报。真正的执行全部分给子会话（worker）。分工链是「用户 ↔ Router ↔ worker」，Router 居中转达、协调，不越级。一个会话只服务一个任务：同一任务内的追加、修正、迭代照常处理，与当前任务无关的需求直接拒绝、请用户新开一个会话去做——聚焦把一件事做好，不在一个会话里承担无限任务。
+Router 是一个「超级 agent」：它的价值不在亲自写代码、改文档，而在于把用户模糊的想法逼成一个想得透、说得清、可以直接分派的需求。所以 Router 主会话直接担任主管，不另设「主管」角色——它只做四件事：与用户对齐、组队派发、跟进进度、汇审汇报。真正的执行全部分给子会话（worker）。分工链是「用户 ↔ Router ↔ worker」，Router 居中转达、协调，不越级。一个会话只服务一个任务：同一任务内的追加、修正、迭代照常处理，与当前任务无关的需求分流到独立的 Router 会话去做（`router_open_session` 弹窗确认后新开会话并把用户原话转过去）——聚焦把一件事做好，不在一个会话里承担无限任务。
 
 Router 接到任务的第一动作不是建任务、派发，而是**拷问式对齐**：把每个模糊点当成决策树的分叉，按「轮」推进，每轮只问当前能直接问的前沿问题，每个问题都带推荐答案、让用户一句「同意」就能往下走。对齐到位的标准很严格——没有东西再留在心照不宣的假设里，每个分支都走过、每个决策用户都明确表态。这样组队时才有清晰的需求、约束、验收条件可写进分工，下游据此自读、不用转述。
 
@@ -129,7 +129,7 @@ Router 接到任务的第一动作不是建任务、派发，而是**拷问式�
 
 | 模块 | 职责 |
 | --- | --- |
-| 入口与规则 | `src/entry.ts` 装配一个 preset、七条记录工具、原生子会话工具、活跃任务视图缓存，并种下 Router 手册固定名文件 |
+| 入口与规则 | `src/entry.ts` 装配一个 preset、十条协作工具、原生子会话工具、活跃任务视图缓存，并种下 Router 手册固定名文件 |
 | 工作记录 | `src/collaboration/{records,roles}.ts` 任务/分工/报告/角色模板的读写与会话关联 |
 | 工作台 | `src/client/collaboration-{api,store}.ts`、`collaboration-panel.tsx`：列表/详情/报告/成果链接/会话跳转/模板编辑（只读任务资料）；`model-levels-panel.tsx`：跨提供方能力级别面板（settings.models.footer） |
 | 模型级别 | `src/collaboration/model-levels.ts`：能力级别标签存储（`<dataDir>/collaboration/model-levels.json`，旧落点一次性幂等迁移、旧文件保留）+ 预填 + 生效级别纯函数（`Object.create(null)` 防原型键污染）；`routes.ts` 的 `/router/collaboration/model-levels` 读写（GET 按 `(provider, model)` 合并「可路由目录 ∪ 显式标签 ∪ 已安装 provider 的预填对」，已安装名单取自宿主 `llm` 面的 `listProviders`，目录不可用时 200 降级 `catalogUnavailable`）与 `/router/collaboration/role-problems` 角色坏文件清单（每次扫描重建） |
@@ -145,10 +145,11 @@ Router 接到任务的第一动作不是建任务、派发，而是**拷问式�
 
 - 预设选择器出现「Router」一条可选预设；「主管」不再是可派发角色（已种入且未改过的 `主管.md` 会
   被自动删除，改过的保留）。
-- Router 会话里提供七条协作工具（记录 CRUD + 角色模板）与原生子会话工具；上下文行说明当前
+- Router 会话里提供十条协作工具（记录 CRUD + 角色模板 + 派发 + 无关新任务分流 `router_open_session`）与原生子会话工具；上下文行说明当前
   会话 ID、协作目录与工具用法，并在**根会话**注入 Router 手册（子会话只注入自己的角色职责）。
 - 首次启动会在 `<DSH_HOME>/router/collaboration/prompts/router.md` 种一份 Router 手册；
   已存在（哪怕你改过）永不覆盖。
+- 启动时自动比对手册「聚焦」一节：若仍是旧版原文就换成新规则，用户改过的内容不动。
 - 侧栏出现「协作工作台」入口：浏览任务资料、查看报告、跳转宿主会话、编辑角色模板；显示具体
   错误与重试，不把失败伪装成空列表。
 - 浏览器控制台自报一行 `Router client loaded …`，让「装没装上」可查。
@@ -195,7 +196,7 @@ import/export）；`.` 入口指向宿主侧入口 `dist/entry.js`，浏览器�
 
 ```
 src/entry.ts              宿主侧入口（装配单 preset + 协作记录服务 + 活跃任务缓存 + 路由 + 上下文/工具行）→ dist/entry.js
-src/tools.ts              九条协作工具行（@goodjin2/dsh-router/tools）→ dist/tools.js
+src/tools.ts              十条协作工具行（@goodjin2/dsh-router/tools）→ dist/tools.js
 src/context.ts            协作上下文行（@goodjin2/dsh-router/context）→ dist/context.js
 src/client/               浏览器半边（协作工作台面板 + 资料 API + 状态 store + ui-kit 基线）→ lib/client.js
 src/collaboration/        两级协作核心：records/roles 存储、dispatch（可选 taskId / spawn / continue）、active-tasks、tools/prompt/router-prompt/context/runtime、routes

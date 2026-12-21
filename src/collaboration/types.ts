@@ -142,14 +142,28 @@ export interface RoleMigrationReport {
 }
 
 /**
- * 协作域结构化错误码。所有记录/模板操作只返回这四类，调用方按 code 分流，
- * 不解析消息文本。
+ * 协作域结构化错误码。记录/模板/派发等操作各取一类，调用方按 code 分流，不解析消息文本。
+ * - INVALID_INPUT：调用方传参坏（缺字段、类型不对、枚举外取值）。
+ * - NOT_FOUND / CORRUPT_RECORD / IO_ERROR：存储层读到的记录/文件问题。
+ * - NO_QUESTIONS / NO_CONTROLLER / CREATE_FAILED：router_open_session（无关新任务分流）
+ *   的机会式宿主服务缺失或建会话失败——弹窗前抛出，不留半成品会话。
+ * - NOT_ROOT / KIND_UNKNOWN / NO_AGENT / NO_CWD / ASK_FAILED：router_open_session 的调用方
+ *   与位置判定——非根会话、读不出身份、拿不到调用方、两处位置都读不到、提问服务抛错，
+ *   都在弹窗前抛出，不留会话。
  */
 export type CollaborationErrorCode =
   | 'INVALID_INPUT'
   | 'NOT_FOUND'
   | 'CORRUPT_RECORD'
   | 'IO_ERROR'
+  | 'NO_QUESTIONS'
+  | 'NO_CONTROLLER'
+  | 'CREATE_FAILED'
+  | 'NOT_ROOT'
+  | 'KIND_UNKNOWN'
+  | 'NO_AGENT'
+  | 'NO_CWD'
+  | 'ASK_FAILED'
 
 /** 协作域统一错误。 */
 export class CollaborationError extends Error {

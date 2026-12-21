@@ -3,14 +3,20 @@
  *
  * inject ['tools', 'routerCollaboration', 'subagents']：从根实例取记录/模板存储单实例，
  * 另注入宿主子代理服务（base 全局提供 spawn 后端）——router_dispatch 经它创建子会话。
- * 注册恰好八条工具定义（buildCollaborationTools）。只 register 不 provide：工具行是
- * 纯副作用。无角色配置/角色闸；存储与服务为字段校验与执行的最终权威，失败原样
- * 成为 tool error。
+ * 注册工具定义（buildCollaborationTools）：派发 + 记录/角色 CRUD + 压缩 + 无关新任务分流
+ * router_open_session。只 register 不 provide：工具行是纯副作用。无角色配置/角色闸；存储与服务为
+ * 字段校验与执行的最终权威，失败原样成为 tool error。
+ *
+ * router_open_session 依赖的宿主服务（userQuestions、sessionController、workspaceRegistry）不进
+ * 必需 inject：宿主不保证它们存在，进了就会让整条工具行（含其余九条工具）装载失败。它们在 apply
+ * 里各自 ctx.inject 回调，捕获成可变引用——服务晚注入也取得到，卸载置 undefined（身份守卫），
+ * 工具执行时才读引用；缺服务时该工具以明确错误码拒绝，其余工具照常注册。
  */
 
 import Schema from '@deepseek-ai/schemastery'
 
 import { buildCollaborationTools, type ToolDefinition } from './collaboration/tools.ts'
+import type { OpenSessionDeps, SessionControllerFace, SessionKind, UserQuestionsFace, WorkspaceRegistryFace } from './collaboration/open-session.ts'
 import { createChildIdReserver } from './collaboration/child-id.ts'
 import type { ChildModelRun } from './collaboration/model-switch.ts'
 import type { BreakerTable } from './collaboration/circuit-breaker.ts'
@@ -44,8 +50,10 @@ interface ToolsContext {
     nextDispatchRandom?: () => number
     /** 模型熔断表（共享单实例）：派发时跳过熔断中的候选。 */
     modelBreakers?: BreakerTable
-    /** 角色职责服务（共享单实例）：派发后预热缓存与落盘会话绑定。 */
-    roleDuties?: Parameters<typeof buildCollaborationTools>[0]['roleDuties']
+    /** 角色职责服务（共享单实例）：派发后预热缓存与落盘会话绑定；另提供 kind() 会话种类判据。 */
+    roleDuties?: Parameters<typeof buildCollaborationTools>[0]['roleDuties'] & {
+      kind(sessionId: string): 'child' | 'root' | 'unknown'
+    }
     /** 设置新建子会话的固定标题（可选）；失败只随派发结果说明，不拦派发。 */
     renameChildTitle?: Parameters<typeof buildCollaborationTools>[0]['renameChildTitle']
     /** 插件数据根（共享）：按它建子会话 ID 发号器；读不到就不预分配。 */
@@ -68,7 +76,23 @@ interface ToolsContext {
 /** dataDir 缺失的告警只出一次（进程内）：配置级问题用启动级告警，不在每次派发时刷屏。 */
 let warnedMissingDataDir = false
 
-/** 注册八条协作工具；返回联合注销器交给宿主 effect 生命周期。disposal 干净。 */
+/**
+ * router_open_session 的三个宿主服务（机会式依赖）：用 ctx.inject 回调捕获成可变引用。
+ * cordis 的 ctx.inject(deps, cb) 是 plugin({inject, apply: cb})——依赖全部就绪才回调；宿主不保证
+ * 它们存在，所以不能进工具行的必需 inject（否则缺任一就整行装载失败、十个工具全注册不上），
+ * 也不能直接读 ctx 未注入属性（cordis 会抛 cannot get property without inject）。
+ * 照 entry.ts 对 sessionController 的写法：每个服务一个 inject fiber，回调里把 live 值写进闭包；
+ * fiber 卸载（服务消失/切换）时按身份守卫置空；服务晚注入（重启后宿主注册）也取得到。
+ * 工具执行时读引用：缺 userQuestions → NO_QUESTIONS；缺 sessionController → NO_CONTROLLER；
+ * 缺 workspaceRegistry → 退回只用 cwd；缺 kindOf → 按 unknown 处理（KIND_UNKNOWN，不跳过判定）。
+ */
+interface OpenSessionFaces {
+  userQuestions: UserQuestionsFace | undefined
+  sessionController: SessionControllerFace | undefined
+  workspaceRegistry: WorkspaceRegistryFace | undefined
+}
+
+/** 注册十条协作工具（含 router_open_session）；返回联合注销器交给宿主 effect 生命周期。disposal 干净。 */
 export function apply(ctx: ToolsContext): () => void {
   const dataDir = ctx.routerCollaboration.dataDir
   if (typeof dataDir !== 'string' || dataDir === '') {
@@ -77,6 +101,28 @@ export function apply(ctx: ToolsContext): () => void {
       console.warn('[dsh-router] collaboration dataDir 未配置：子会话 ID 不预分配，职责绑定退回「启动后绑定」时序（子会话首轮不保证拿到职责段）。')
     }
   }
+  // router_open_session 的三个宿主服务：机会式注入。每个服务一个 inject fiber，回调里把 live
+  // 值写进闭包 faces；fiber 卸载时按身份守卫置空（不误清新注入的引用）。服务缺席时 face 保持
+  // undefined——工具执行时才报 NO_QUESTIONS / NO_CONTROLLER / 退回 cwd，注册不受影响。
+  const faces: OpenSessionFaces = { userQuestions: undefined, sessionController: undefined, workspaceRegistry: undefined }
+  const openSessionFibers: Array<{ dispose?: () => void | Promise<void> }> = []
+  const inject = (ctx as { inject?: (deps: string[], cb: (child: unknown) => unknown) => unknown }).inject
+  type ServiceKey = 'userQuestions' | 'sessionController' | 'workspaceRegistry'
+  for (const key of ['userQuestions', 'sessionController', 'workspaceRegistry'] as ServiceKey[]) {
+    const fiber = inject?.([key], (child) => {
+      const value = (child as Record<string, unknown>)[key]
+      if (value !== undefined && value !== null) faces[key] = value as never
+      // per-inject 清理：挂在这个 inject 回调自己的 child 上（照 entry.ts 对 sessionController 的
+      // 写法）——fiber 随服务消失/切换而卸载，disposer 随之执行；身份守卫避免误清新注入的引用。
+      const injected = value
+      const childCtx = child as { effect?: (factory: () => unknown) => unknown }
+      childCtx.effect?.(() => () => {
+        if ((faces[key] as unknown) === injected) faces[key] = undefined
+      })
+    })
+    if (typeof fiber === 'object' && fiber !== null) openSessionFibers.push(fiber as { dispose?: () => void | Promise<void> })
+  }
+
   const definitions = buildCollaborationTools({
     records: ctx.routerCollaboration.records,
     roles: ctx.routerCollaboration.roles,
@@ -88,7 +134,16 @@ export function apply(ctx: ToolsContext): () => void {
           await ctx.routerCollaboration.activeTasks!.refresh(rootSessionId)
         },
     childModelRuns: ctx.routerCollaboration.childModelRuns,
-    roleDuties: ctx.routerCollaboration.roleDuties,
+    roleDuties: (() => {
+      const duties = ctx.routerCollaboration.roleDuties
+      if (duties === undefined) return undefined
+      // 派发侧只用 binding 的 prime/bind/unbind；kind() 是协作上下文面独有的判据。
+      return {
+        prime: duties.prime.bind(duties),
+        bind: duties.bind.bind(duties),
+        unbind: duties.unbind?.bind(duties),
+      }
+    })(),
     renameChildTitle: ctx.routerCollaboration.renameChildTitle,
     // 子会话 ID 预分配：绑定与职责赶在启动前落定（序号落盘，只增不复用）。
     childIds: typeof dataDir === 'string' && dataDir !== ''
@@ -105,11 +160,35 @@ export function apply(ctx: ToolsContext): () => void {
     // 派发起点随机源：混入实例级单调计数 + 时间戳 + Math.random，让连续多次派发落到
     // 不同起点（默认 Math.random 只是兜底；测试注入自己的 random 钉死起点）。
     random: ctx.routerCollaboration.nextDispatchRandom,
+    // 无关新任务分流工具（router_open_session）：服务在上方三个 ctx.inject 回调里捕获，
+    // 这里只给不依赖宿主服务的那些面（records / afterWrite / kindOf / faces 取值器）。
+    openSession: {
+      records: ctx.routerCollaboration.records,
+      afterWrite: ctx.routerCollaboration.activeTasks === undefined
+        ? undefined
+        : async (rootSessionId: string) => {
+            await ctx.routerCollaboration.activeTasks!.refresh(rootSessionId)
+          },
+      kindOf: (sessionId: string): SessionKind =>
+        ctx.routerCollaboration.roleDuties?.kind(sessionId) ?? 'unknown',
+      faces: faces,
+    },
   })
   const disposers = definitions.map((definition) => ctx.tools.register(definition))
+
   return () => {
     for (const dispose of disposers) {
       (dispose as (() => void) | undefined)?.()
+    }
+    // 机会式注入的 fiber 随工具行一并卸载（照 entry.ts 的 fibers 收尾）；fiber 卸载时它上面的
+    // child effect disposer 逆序执行，faces 不留旧引用。
+    for (const fiber of openSessionFibers) {
+      try {
+        const result = fiber.dispose?.()
+        if (result !== undefined) void Promise.resolve(result).catch(() => { /* 异步卸载失败不影响其余清理 */ })
+      } catch {
+        /* 清理失败不影响其余注销器 */
+      }
     }
   }
 }

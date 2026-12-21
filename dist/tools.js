@@ -2383,6 +2383,374 @@ function buildCompactTool(deps) {
 }
 
 //#endregion
+//#region src/collaboration/open-session.ts
+/** 新会话固定用的预设 id（Router 主会话）。 */
+const ROUTER_AGENT_PRESET = "dsh-router";
+/** 弹窗问题的稳定 id（回答按 id 路由，不随文案变）。 */
+const QUESTION_ID = "open-new-session";
+/** 弹窗问题的逐字文案（设计修订版 §3，<title> 换成传入标题）。 */
+function formatQuestionText(title) {
+	return `这个请求与当前任务无关：${title}。要新开一个会话来处理吗？`;
+}
+/** 弹窗问题详情里用户原话的前缀与截断字数（详情只附原话前 200 字，不带理由）。 */
+const QUESTION_DETAIL_PREFIX = "用户原话：";
+const QUESTION_DETAIL_LIMIT = 200;
+/** 弹窗选项逐字文案（只有两个，不提供「就在本会话做」）。 */
+const OPTION_OPEN = "新开会话";
+const OPTION_DECLINE = "先不做";
+/** 分流留痕记录的标题（设计修订版 §5，固定）。 */
+const TRACE_TITLE = "已分流到新会话";
+/** 参数上限（设计修订版 §1）。 */
+const TITLE_MAX = 120;
+const UTTERANCE_MAX = 2e4;
+const REASON_MAX = 1e3;
+/**
+* 拼投给新会话的第一条消息（纯函数）：按设计修订版 §3 的原文——来源说明两句同一行
+* （句末冒号）、一个空行、用户原话（逐字），不多出空行。
+*/
+function formatOpeningMessage(input) {
+	return `这是从另一个 Router 会话转来的需求（来源会话：${input.sourceSessionId}）。下面空行之后是用户的原话，请把它当作新任务处理：\n\n${input.utterance}`;
+}
+/**
+* 弹窗问题详情（纯函数）：只附原话前 200 字（超长加省略号），不加判断理由那一行、
+* 不对原话做 trim（设计修订版 §3）。
+*/
+function formatQuestionDetail(input) {
+	const chars = Array.from(input.utterance);
+	return `${QUESTION_DETAIL_PREFIX}${chars.length <= QUESTION_DETAIL_LIMIT ? input.utterance : `${chars.slice(0, QUESTION_DETAIL_LIMIT).join("")}…`}`;
+}
+/**
+* 把一次用户回答归成 OpenChoice（纯函数）。判定规则（设计修订版 §2/§3）：
+* - 自定义文字（custom 非空白）→ 'custom'（只作附言转述，不当成「新开会话」）；
+* - 选中含「新开会话」→ 'opened'；
+* - 选中「先不做」→ 'declined'；
+* - selected 为空且没有自定义文字（含未答）→ 'skipped'。
+*/
+function classifyChoice(answer) {
+	if (answer === void 0) return "skipped";
+	if (typeof answer.custom === "string" && answer.custom.trim() !== "") return "custom";
+	const selected = Array.isArray(answer.selected) ? answer.selected : [];
+	if (selected.includes(OPTION_OPEN)) return "opened";
+	if (selected.includes(OPTION_DECLINE)) return "declined";
+	return "skipped";
+}
+/** 分流留痕记录的正文（设计修订版 §5：新会话号、原话、理由、来源会话号；未送达加行）。 */
+function formatTraceBody(input) {
+	const lines = [
+		`新会话：${input.newSessionId}`,
+		`用户原话：${input.utterance}`,
+		`判断理由：${input.reason}`,
+		`来源会话：${input.sourceSessionId}`
+	];
+	if (!input.promptAccepted) lines.push("原话未送达");
+	return lines.join("\n");
+}
+/**
+* 判定新会话建在哪（设计修订版 §1/§2）：工作区服务可用、且恰好一个工作区的成员含当前
+* 会话号 → 只传 workspaceId；否则有 cwd（当前会话的 exec.agent.session.header.cwd）→ 只传
+* cwd；两样都没有 → 空对象（调用方据此返回 NO_CWD，不弹窗不建会话）。命中多个工作区按传
+* cwd 处理；工作区服务没注入、或 list() 抛错（查不到工作区）时都按「不在工作区」处理、走 cwd。
+*/
+function resolveLocation(exec, workspaceRegistry) {
+	const sessionId = exec?.agent?.id;
+	if (typeof sessionId === "string" && sessionId !== "" && workspaceRegistry !== void 0) try {
+		const members = workspaceRegistry.list().filter((ws) => ws.sessionIds.includes(sessionId));
+		if (members.length === 1) return { workspaceId: members[0].id };
+	} catch (error) {
+		console.warn("[dsh-router] open-session workspaceRegistry.list failed (fallback to cwd):", error instanceof Error ? error.message : String(error));
+	}
+	const cwd = exec?.agent?.session?.header?.cwd;
+	if (typeof cwd === "string" && cwd !== "") return { cwd };
+	return {};
+}
+/**
+* 分流留痕挂到哪条任务（设计修订版 §5 三级）：
+* 1. 活跃任务（workLabel 不是「已报告」）里 updatedAt 最新的一条（时间相同按 id 排）；
+* 2. 没有活跃任务 → 全部任务里 updatedAt 最新的一条；
+* 3. 完全没有任务 → undefined（不凭空建任务，recorded 为 false）。
+*/
+async function resolveTraceTaskId(records, rootSessionId) {
+	const tasks = await records.list(rootSessionId, { kind: "task" });
+	const latest = (rows) => {
+		return [...rows].sort((left, right) => right.updatedAt - left.updatedAt || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))[0]?.taskId;
+	};
+	const active = tasks.filter((task) => task.workLabel !== "已报告");
+	return latest(active.length > 0 ? active : tasks);
+}
+/**
+* 写分流留痕（设计修订版 §5）：挂靠三级（活跃任务 updatedAt 最新 → 全部任务 updatedAt 最新 →
+* 无任务不记）。写记录失败（含读任务列表抛错）不致命：recorded 为 false、recordError 带原因，
+* 会话号与 promptAccepted 照常返回。
+*/
+async function writeTrace(deps, currentSessionId, newSessionId, utterance, reason, promptAccepted) {
+	let targetTaskId;
+	try {
+		targetTaskId = await resolveTraceTaskId(deps.records, currentSessionId);
+	} catch (error) {
+		return {
+			recorded: false,
+			recordError: `读取任务列表失败：${error instanceof Error ? error.message : String(error)}`
+		};
+	}
+	if (targetTaskId === void 0) return {
+		recorded: false,
+		recordError: "当前没有任何任务可挂靠，分流留痕未写入"
+	};
+	try {
+		const saved = await deps.records.create(currentSessionId, {
+			kind: "report",
+			taskId: targetTaskId,
+			title: TRACE_TITLE,
+			body: formatTraceBody({
+				newSessionId,
+				utterance,
+				reason,
+				sourceSessionId: currentSessionId,
+				promptAccepted
+			}),
+			workLabel: "已报告",
+			sessions: [{
+				sessionId: newSessionId,
+				label: "分流到的新会话"
+			}]
+		});
+		await afterWriteSafe(deps.afterWrite, currentSessionId);
+		return {
+			recorded: true,
+			recordId: saved.record.id
+		};
+	} catch (error) {
+		return {
+			recorded: false,
+			recordError: error instanceof Error ? error.message : String(error)
+		};
+	}
+}
+/** 写记录失败只告警，绝不让一次成功的分流变成失败（与 dispatch/compact 同款 afterWrite）。 */
+async function afterWriteSafe(afterWrite, rootSessionId) {
+	if (afterWrite === void 0) return;
+	try {
+		await afterWrite(rootSessionId);
+	} catch (error) {
+		console.warn("[dsh-router] active-task view refresh failed after open-session trace:", error instanceof Error ? error.message : String(error));
+	}
+}
+/**
+* 构造 router_open_session 工具定义。
+*
+* 执行顺序（设计修订版 §4，前八个错误码在弹窗前抛出 → 不留会话）：
+*  1. 校验参数（title/utterance/reason 必填且非空、长度上限）→ INVALID_INPUT；
+*  2. 判角色：拿不到调用方 → NO_AGENT；kind() child → NOT_ROOT、unknown → KIND_UNKNOWN（都不弹窗不建会话）；
+*  3. 确认 userQuestions 在 → NO_QUESTIONS；sessionController 在 → NO_CONTROLLER；
+*  4. 定位置（resolveLocation）→ 两样都读不到 → NO_CWD；
+*  5. 弹窗 ask → 用户选「先不做」/自定义/跳过 → 不建会话，返回 opened:false；ask 抛错 → ASK_FAILED；
+*  6. 弹窗后、create 前再查 signal → 中止返回 dismissed（此时还没建会话）；
+*  7. create → CREATE_FAILED；
+*  8. create 后再查 signal → 中止/中止抛错：会话已建、原话没投 → 如实返回会话号、promptAccepted:false；
+*  9. rename 标题 → titled:false（标题失败不致命，回传入标题）；
+* 10. prompt（新 requestId = randomUUID，投原文）→ 投失败如实返回会话号、promptAccepted:false；
+* 11. records 写分流留痕 → recorded:false + recordError 不致命；
+* 12. 返回 opened:true（jumped:false）。
+*/
+function buildOpenSessionTool(deps) {
+	return {
+		name: "router_open_session",
+		description: "把与当前任务无关的用户请求分流到一个新开的 Router 会话：调用即弹宿主原生提问浮窗（只有「新开会话」「先不做」两个选项），用户选「新开会话」就立即新建一个独立的 Router 根会话（同预设、同目录或同工作区），把用户原话发给它开工。传入：title（新会话标题，≤120 字）、utterance（用户原话，逐字照抄，≤2万）、reason（判断「与当前任务无关」的理由，≤1000）。返回：opened:false 时带 choice（declined/custom/dismissed/skipped）；opened:true 时带新会话 sessionId 与标题，jumped 恒为 false（宿主不支持让插件切会话，请把会话号与标题告诉用户、指引从会话列表或工作台记录打开）。只在确定请求与当前任务无关时调用；拿不准先在对话里用文字问一句，不要弹窗。",
+		parameters: {
+			type: "object",
+			additionalProperties: false,
+			properties: {
+				title: {
+					type: "string",
+					description: "新会话标题（≤120 字，非空）"
+				},
+				utterance: {
+					type: "string",
+					description: "用户原话（逐字照抄，≤2万字，非空）"
+				},
+				reason: {
+					type: "string",
+					description: "判断「与当前任务无关」的理由（≤1000 字，非空）"
+				}
+			},
+			required: [
+				"title",
+				"utterance",
+				"reason"
+			]
+		},
+		output: {
+			schema: {
+				type: "object",
+				additionalProperties: false,
+				properties: {
+					opened: { type: "boolean" },
+					choice: {
+						type: "string",
+						enum: [
+							"declined",
+							"custom",
+							"dismissed",
+							"skipped"
+						]
+					},
+					custom: { type: "string" },
+					sessionId: { type: "string" },
+					title: { type: "string" },
+					titled: { type: "boolean" },
+					promptAccepted: { type: "boolean" },
+					recordId: { type: "string" },
+					recorded: { type: "boolean" },
+					recordError: { type: "string" },
+					jumped: { type: "boolean" }
+				},
+				required: ["opened"]
+			},
+			render: (_args, value) => [{
+				type: "text",
+				text: JSON.stringify(value)
+			}]
+		},
+		async execute(args, exec) {
+			if (typeof args !== "object" || args === null || Array.isArray(args)) throw new CollaborationError("INVALID_INPUT", "参数必须是对象");
+			const a = args;
+			const title = typeof a.title === "string" ? a.title.trim() : "";
+			const utterance = typeof a.utterance === "string" ? a.utterance : "";
+			const reason = typeof a.reason === "string" ? a.reason.trim() : "";
+			if (title === "") throw new CollaborationError("INVALID_INPUT", "title 必须是非空字符串");
+			if (utterance.trim() === "") throw new CollaborationError("INVALID_INPUT", "utterance 必须是非空字符串（用户原话逐字照抄）");
+			if (reason === "") throw new CollaborationError("INVALID_INPUT", "reason 必须是非空字符串");
+			if (Array.from(title).length > TITLE_MAX) throw new CollaborationError("INVALID_INPUT", `title 超过 ${TITLE_MAX} 字`);
+			if (Array.from(utterance).length > UTTERANCE_MAX) throw new CollaborationError("INVALID_INPUT", `utterance 超过 ${UTTERANCE_MAX} 字`);
+			if (Array.from(reason).length > REASON_MAX) throw new CollaborationError("INVALID_INPUT", `reason 超过 ${REASON_MAX} 字`);
+			const execFace = exec ?? {};
+			const signal = execFace.signal instanceof AbortSignal ? execFace.signal : void 0;
+			const agent = execFace.agent;
+			const currentSessionId = typeof agent?.id === "string" ? agent.id : "";
+			if (currentSessionId === "") throw new CollaborationError("NO_AGENT", "拿不到调用方会话：无法确认由哪个会话分流");
+			const kind = deps.kindOf === void 0 ? "unknown" : deps.kindOf(currentSessionId);
+			if (kind === "child") throw new CollaborationError("NOT_ROOT", "只有 Router 会话能分流新任务");
+			if (kind === "unknown") throw new CollaborationError("KIND_UNKNOWN", "这次没能确认会话身份，请重试");
+			const userQuestions = deps.faces.userQuestions;
+			const sessionController = deps.faces.sessionController;
+			const workspaceRegistry = deps.faces.workspaceRegistry;
+			if (userQuestions === void 0) throw new CollaborationError("NO_QUESTIONS", "宿主提问浮窗服务不可用：无法弹出「新开会话」确认");
+			if (sessionController === void 0) throw new CollaborationError("NO_CONTROLLER", "宿主会话控制器不可用：无法新建会话");
+			const location = resolveLocation(execFace, workspaceRegistry);
+			if (location.workspaceId === void 0 && location.cwd === void 0) throw new CollaborationError("NO_CWD", "当前会话既不在任何工作区、也读不到目录：无法建新会话的位置");
+			const question = {
+				id: QUESTION_ID,
+				question: formatQuestionText(title),
+				detail: formatQuestionDetail({ utterance }),
+				header: "新开会话",
+				options: [{
+					label: OPTION_OPEN,
+					description: "新建一个独立的 Router 会话处理这个请求"
+				}, {
+					label: OPTION_DECLINE,
+					description: "不新建，继续当前会话"
+				}],
+				multiSelect: false
+			};
+			if (signal?.aborted) return {
+				opened: false,
+				choice: "dismissed"
+			};
+			let answer;
+			try {
+				const result = await userQuestions.ask({
+					questions: [question],
+					agent,
+					signal
+				});
+				answer = (Array.isArray(result?.answers) ? result.answers : []).find((item) => item?.id === QUESTION_ID);
+			} catch (error) {
+				const code = error?.code;
+				if (code === "ASK_CANCELLED" || code === "ASK_ABORTED" || (signal?.aborted ?? false)) return {
+					opened: false,
+					choice: "dismissed"
+				};
+				throw new CollaborationError("ASK_FAILED", `提问浮窗失败：${error instanceof Error ? error.message : String(error)}`, { cause: error });
+			}
+			const choice = classifyChoice(answer);
+			if (choice !== "opened") {
+				const customText = choice === "custom" && typeof answer?.custom === "string" ? answer.custom : void 0;
+				return {
+					opened: false,
+					choice,
+					...customText === void 0 ? {} : { custom: customText }
+				};
+			}
+			if (signal?.aborted) return {
+				opened: false,
+				choice: "dismissed"
+			};
+			let created;
+			try {
+				created = await sessionController.create({
+					agentPreset: ROUTER_AGENT_PRESET,
+					...location.workspaceId !== void 0 ? { workspaceId: location.workspaceId } : location.cwd !== void 0 ? { cwd: location.cwd } : {}
+				});
+			} catch (error) {
+				throw new CollaborationError("CREATE_FAILED", `新建会话失败：${error instanceof Error ? error.message : String(error)}`, { cause: error });
+			}
+			const newSessionId = created.sessionId;
+			if (signal?.aborted ?? false) return {
+				opened: true,
+				sessionId: newSessionId,
+				title,
+				titled: false,
+				promptAccepted: false,
+				jumped: false,
+				...await writeTrace(deps, currentSessionId, newSessionId, utterance, reason, false)
+			};
+			let titled = false;
+			let finalTitle = title;
+			try {
+				const renamed = await sessionController.rename({
+					sessionId: newSessionId,
+					title
+				});
+				titled = true;
+				if (typeof renamed?.title === "string" && renamed.title !== "") finalTitle = renamed.title;
+			} catch (error) {
+				console.warn("[dsh-router] open-session rename failed (non-fatal):", error instanceof Error ? error.message : String(error));
+			}
+			const opening = formatOpeningMessage({
+				sourceSessionId: currentSessionId,
+				utterance
+			});
+			const promptSignal = signal ?? new AbortController().signal;
+			let promptAccepted = false;
+			try {
+				await sessionController.prompt({
+					sessionId: newSessionId,
+					mode: "queue",
+					requestId: randomUUID(),
+					content: [{
+						type: "text",
+						text: opening
+					}]
+				}, promptSignal);
+				promptAccepted = true;
+			} catch (error) {
+				console.warn("[dsh-router] open-session prompt failed (session created, utterance not delivered):", error instanceof Error ? error.message : String(error));
+			}
+			const trace = await writeTrace(deps, currentSessionId, newSessionId, utterance, reason, promptAccepted);
+			return {
+				opened: true,
+				sessionId: newSessionId,
+				title: finalTitle,
+				titled,
+				promptAccepted,
+				jumped: false,
+				...trace
+			};
+		}
+	};
+}
+
+//#endregion
 //#region src/collaboration/tools.ts
 /** 参数包装必须是非空、非数组的对象，否则 INVALID_INPUT。 */
 function asObject(value, what) {
@@ -2936,6 +3304,14 @@ function buildCollaborationTools(deps) {
 				});
 			}
 		},
+		buildOpenSessionTool(deps.openSession ?? {
+			records,
+			faces: {
+				userQuestions: void 0,
+				sessionController: void 0,
+				workspaceRegistry: void 0
+			}
+		}),
 		buildCompactTool({ records })
 	];
 }
@@ -3065,7 +3441,7 @@ const inject = [
 const Config = Schema.object({});
 /** dataDir 缺失的告警只出一次（进程内）：配置级问题用启动级告警，不在每次派发时刷屏。 */
 let warnedMissingDataDir = false;
-/** 注册八条协作工具；返回联合注销器交给宿主 effect 生命周期。disposal 干净。 */
+/** 注册十条协作工具（含 router_open_session）；返回联合注销器交给宿主 effect 生命周期。disposal 干净。 */
 function apply(ctx) {
 	const dataDir = ctx.routerCollaboration.dataDir;
 	if (typeof dataDir !== "string" || dataDir === "") {
@@ -3073,6 +3449,28 @@ function apply(ctx) {
 			warnedMissingDataDir = true;
 			console.warn("[dsh-router] collaboration dataDir 未配置：子会话 ID 不预分配，职责绑定退回「启动后绑定」时序（子会话首轮不保证拿到职责段）。");
 		}
+	}
+	const faces = {
+		userQuestions: void 0,
+		sessionController: void 0,
+		workspaceRegistry: void 0
+	};
+	const openSessionFibers = [];
+	const inject$1 = ctx.inject;
+	for (const key of [
+		"userQuestions",
+		"sessionController",
+		"workspaceRegistry"
+	]) {
+		const fiber = inject$1?.([key], (child) => {
+			const value = child[key];
+			if (value !== void 0 && value !== null) faces[key] = value;
+			const injected = value;
+			child.effect?.(() => () => {
+				if (faces[key] === injected) faces[key] = void 0;
+			});
+		});
+		if (typeof fiber === "object" && fiber !== null) openSessionFibers.push(fiber);
 	}
 	const disposers = buildCollaborationTools({
 		records: ctx.routerCollaboration.records,
@@ -3082,7 +3480,15 @@ function apply(ctx) {
 			await ctx.routerCollaboration.activeTasks.refresh(rootSessionId);
 		},
 		childModelRuns: ctx.routerCollaboration.childModelRuns,
-		roleDuties: ctx.routerCollaboration.roleDuties,
+		roleDuties: (() => {
+			const duties = ctx.routerCollaboration.roleDuties;
+			if (duties === void 0) return void 0;
+			return {
+				prime: duties.prime.bind(duties),
+				bind: duties.bind.bind(duties),
+				unbind: duties.unbind?.bind(duties)
+			};
+		})(),
 		renameChildTitle: ctx.routerCollaboration.renameChildTitle,
 		childIds: typeof dataDir === "string" && dataDir !== "" ? createChildIdReserver({ dataDir }) : void 0,
 		modelBreakers: ctx.routerCollaboration.modelBreakers,
@@ -3093,10 +3499,22 @@ function apply(ctx) {
 		concurrency: ctx.routerCollaboration.providerConcurrency?.gate,
 		slotKeeper: ctx.routerCollaboration.slotKeeper,
 		modelQuotas: ctx.routerCollaboration.modelQuotas,
-		random: ctx.routerCollaboration.nextDispatchRandom
+		random: ctx.routerCollaboration.nextDispatchRandom,
+		openSession: {
+			records: ctx.routerCollaboration.records,
+			afterWrite: ctx.routerCollaboration.activeTasks === void 0 ? void 0 : async (rootSessionId) => {
+				await ctx.routerCollaboration.activeTasks.refresh(rootSessionId);
+			},
+			kindOf: (sessionId) => ctx.routerCollaboration.roleDuties?.kind(sessionId) ?? "unknown",
+			faces
+		}
 	}).map((definition) => ctx.tools.register(definition));
 	return () => {
 		for (const dispose of disposers) dispose?.();
+		for (const fiber of openSessionFibers) try {
+			const result = fiber.dispose?.();
+			if (result !== void 0) Promise.resolve(result).catch(() => {});
+		} catch {}
 	};
 }
 

@@ -27,7 +27,7 @@ import { shuffleCandidates } from './collaboration/role-models.ts'
 import { seedPresetRoles } from './collaboration/roles.ts'
 import { createActiveTaskCache, type ActiveTaskCache } from './collaboration/active-tasks.ts'
 import { createRoleDutyService, type RoleDutyService } from './collaboration/role-duty.ts'
-import { createRouterPromptService, type RouterPromptService } from './collaboration/router-prompt.ts'
+import { createRouterPromptService, replaceLegacyFocusSection, type RouterPromptService } from './collaboration/router-prompt.ts'
 import {
   createModelSwitch,
   type ChildModelRun,
@@ -333,17 +333,35 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
   // Router 手册固定名文件（collaboration/prompts/router.md）：缺失才种内置默认，
   // 已存在（哪怕用户改过）永不覆盖。fire-and-forget 必须就地兜底（宿主把未捕获
   // rejection 当致命错误）；失败只告警，不挡装载。
-  routerPrompt.seed()
-    .then((result) => {
+  // 种入失败与替换失败分开写日志（排障时能分清是哪一步）；两步都只告警，不挡装载。
+  void routerPrompt.seed().then(
+    (result) => {
       if (result.created) {
         console.log(`[dsh-router] router prompt file seeded: ${result.path}`)
       } else if (result.error !== undefined) {
         console.warn('[dsh-router] router prompt file seed failed:', result.error)
       }
-    })
-    .catch((error: unknown) => {
+      // 缺失才种之后再跑旧「聚焦」整节替换（替换成功立刻刷新缓存，不等 TTL）。
+      return replaceLegacyFocusSection(runtime.dataDir).then(
+        (replaced) => {
+          if (replaced.replaced) {
+            console.log('[dsh-router] router prompt legacy focus section replaced')
+            void routerPrompt.refresh()
+          } else if (replaced.warning !== undefined) {
+            console.warn(`[dsh-router] router prompt ${replaced.warning}`)
+          }
+        },
+        (error: unknown) => {
+          console.warn('[dsh-router] router prompt legacy focus section replace failed:', error instanceof Error ? error.message : String(error))
+        },
+      )
+    },
+    (error: unknown) => {
       console.warn('[dsh-router] router prompt file seed failed:', error instanceof Error ? error.message : String(error))
-    })
+    },
+  ).catch((error: unknown) => {
+    console.warn('[dsh-router] router prompt setup failed:', error instanceof Error ? error.message : String(error))
+  })
 
   // 监听与 llm/agents 都是机会式的：缺了就跳过自动切换或清单，不挡派发和记录。
   // llm 不进任何必需 inject，否则缺 llm 时整行装载失败。

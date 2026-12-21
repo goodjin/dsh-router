@@ -1,10 +1,11 @@
 /**
  * 轻量团队协作模型工具 buildCollaborationTools（派发工具版，2026-11-18 起）。
  *
- * 八个面向模型的工具：七条存储薄壳（RecordStore/RoleStore）+ 一条派发工具
- * router_dispatch（职责注入由代码完成，见 dispatch.ts）。参数经原生 JSON Schema
- * 描述，execute 在边界守卫后转交存储/服务，CollaborationError 原样上抛（宿主据
- * code 收敛为 isError），render 输出与返回值一致的 JSON 文本。
+ * 面向模型的工具：七条存储薄壳（RecordStore/RoleStore）+ 派发工具 router_dispatch
+ * + 压缩工具 router_compact + 无关新任务分流工具 router_open_session（机会式依赖宿主
+ * 会话服务，见 open-session.ts），共十条。参数经
+ * 原生 JSON Schema 描述，execute 在边界守卫后转交存储/服务，CollaborationError 原样
+ * 上抛（宿主据 code 收敛为 isError），render 输出与返回值一致的 JSON 文本。
  *
  * 依赖 ./types.ts 与 ./dispatch.ts：不 import 旧 ToolDefinition/RouterCore。
  * 存储薄壳不读 exec；router_dispatch 读 exec.agent（宿主传入的调用方）。
@@ -20,6 +21,7 @@ import type { ChildIdReserver } from './child-id.ts'
 import type { ChildModelRun } from './model-switch.ts'
 import type { BreakerTable } from './circuit-breaker.ts'
 import { buildCompactTool } from './compact.ts'
+import { buildOpenSessionTool, type OpenSessionDeps } from './open-session.ts'
 import type { ModelCatalogLookup } from './reasoning-effort.ts'
 
 import type { QuotaService } from './quota.ts'
@@ -175,7 +177,7 @@ function withDispatchErrorLog(tool: ToolDefinition): ToolDefinition {
   }
 }
 
-/** 固定八个工具名（注册与上下文共用的基准顺序）。 */
+/** 固定工具名（注册与上下文共用的基准顺序；router_open_session 视依赖注入情况注册，见 buildCollaborationTools）。 */
 export const COLLABORATION_TOOL_NAMES = [
   'router_dispatch',
   'router_record_create',
@@ -185,12 +187,13 @@ export const COLLABORATION_TOOL_NAMES = [
   'router_role_list',
   'router_role_read',
   'router_role_save',
+  'router_open_session',
   'router_compact',
 ] as const
 
 /**
  * 构建团队协作工具集。records/roles 为存储单实例，subagents 为宿主子代理服务
- * （base 全局提供，缺席时派发工具明确报错、其余七条不受影响）。rootSessionId
+ * （base 全局提供，缺席时派发工具明确报错、其余九条工具照常注册）。rootSessionId
  * 始终显式传入；存储为字段校验的最终权威，本层只拦包装层坏值。
  */
 /** 写记录成功后的回调（刷新活跃任务视图缓存，让上下文段零滞后）；缺席时不调。 */
@@ -226,6 +229,8 @@ export function buildCollaborationTools(deps: {
   slotKeeper?: { track(slot: { childId: string; provider: string; model: string; release(): void }): void; markActive(childId: string): void; forget(childId: string): void }
   /** 额度快照服务（共享单实例，可选）：派发时把「额度不足」的候选剔掉；缺席就不做额度过滤。 */
   modelQuotas?: QuotaService
+  /** 无关新任务分流工具（router_open_session）的机会式依赖：任一缺席时工具以明确错误码拒绝，不留会话。 */
+  openSession?: OpenSessionDeps
 }): ToolDefinition[] {
   const { records, roles } = deps
   // 写后刷新：失败只告警，绝不把一次成功的写入变成失败（缓存下一拍会自愈）。
@@ -459,6 +464,13 @@ export function buildCollaborationTools(deps: {
         return roles.save({ name, description })
       },
     },
+    // 无关新任务分流工具（router_open_session）：排在压缩工具之前，注册顺序与 COLLABORATION_TOOL_NAMES 一致。
+    // 始终注册：deps.openSession 缺席时（机会式依赖一个都没注入）用全空的 faces 建工具——工具条数恒为
+    // 十条，execute 时才给出明确错误码（身份判定 / NO_QUESTIONS / NO_CONTROLLER）。
+    buildOpenSessionTool(deps.openSession ?? {
+      records,
+      faces: { userQuestions: undefined, sessionController: undefined, workspaceRegistry: undefined },
+    }),
     // 压缩工具放最后：与 COLLABORATION_TOOL_NAMES 的顺序一致。
     buildCompactTool({ records }),
   ]

@@ -27,6 +27,39 @@ import { join } from 'node:path'
 import { CollaborationError } from './types.ts'
 import { routerPrompt as builtInRouterPrompt } from './prompt.ts'
 
+/** 旧「聚焦」节的标题行（判定「含旧标题行但整节没命中」的警告；也用于从内置默认切新节）。 */
+const LEGACY_FOCUS_TITLE_LINE = '## 一次只服务一个任务（聚焦）'
+
+/**
+ * 历史「聚焦」整节原文（设计修订版 §4，收录后只追加不删）。
+ * 用途：启动时对盘上文件做一次性替换——整节逐字命中才换成新节，其余字节不动。
+ * 以后旧文再变（如再改一版手册），把旧文追加进这个清单。
+ */
+const LEGACY_FOCUS_SECTIONS = [
+  [
+    '## 一次只服务一个任务（聚焦）',
+    '- 本会话只负责一个任务——当前这一棵任务树、这一件事。同一任务内的追加、修正、迭代照常处理（走 continue / 改记录），都算同一任务。',
+    '- 用户提出与当前任务无关的内容（另一个不相干的任务、别的事情）时：直接拒绝，简短说明本会话只做当前任务、请用户新开一个会话去做；不要接下它、不要顺手改做、不要为它在本会话里建任务或派子会话。',
+    '- 「是否相关」看它属不属于当前任务的目标与范围。拒绝的措辞简短、日常，不说教。',
+  ].join('\n'),
+] as const
+
+/** 新「聚焦」整节：直接取自内置默认 prompt.ts 的对应节（单一来源，避免抄两份漂移）。 */
+const FOCUS_SECTION_NEW = extractFocusSection(builtInRouterPrompt)
+
+/**
+ * 从手册全文里切出「聚焦」整节（标题行起，到下一个 `## ` 标题或文末）。
+ * 替换旧节时用它保证与内置默认逐字一致；切不出（手册结构大变）返回 undefined。
+ */
+function extractFocusSection(text: string): string | undefined {
+  const start = text.indexOf(LEGACY_FOCUS_TITLE_LINE)
+  if (start < 0) return undefined
+  const rest = text.slice(start + LEGACY_FOCUS_TITLE_LINE.length)
+  const nextHeading = rest.search(/\n## /)
+  const end = nextHeading < 0 ? text.length : start + LEGACY_FOCUS_TITLE_LINE.length + 1 + nextHeading
+  return text.slice(start, end).replace(/\n+$/, '')
+}
+
 /** 协作命名空间（与 RecordStore/RoleStore 一致）。 */
 const NAMESPACE = 'collaboration'
 /** 提示词目录名（collaboration/prompts/）。 */
@@ -122,6 +155,55 @@ export async function loadRouterPrompt(
   } catch {
     return { text: defaultText, source: 'default' }
   }
+}
+
+/** 启动时替换「聚焦」一节的结果。 */
+export interface RouterPromptReplaceResult {
+  /** 是否替换了某一节（替换成功记一条日志）。 */
+  replaced: boolean
+  /** 含旧标题行但整节没逐字命中时的警告说明（文件没动）。 */
+  warning?: string
+}
+
+/**
+ * 启动时一次性替换旧「聚焦」整节（设计修订版 §4）：盘上文件里若仍是历史旧文，
+ * 换成新节，其余字节一个不动；用户改过的内容不动；文件不在不动（由 seed 种）。
+ *
+ * 判定（按序）：
+ * - 某版旧文整节逐字命中 → 原子替换该节，replaced 为 true；
+ * - 含旧标题行但没有任何旧文整节命中（用户动过节内）→ 不动文件，warning 说明；
+ * - 连旧标题行都没有（已是新节 / 用户把这节删了）→ 不动、不报警。
+ *
+ * 读失败：抛错，调用方只告警不改盘。
+ */
+export async function replaceLegacyFocusSection(
+  dataDir: string,
+  defaultText: string = builtInRouterPrompt,
+): Promise<RouterPromptReplaceResult> {
+  let raw: string
+  try {
+    raw = await readFile(routerPromptPath(dataDir), 'utf8')
+  } catch (error) {
+    // 读文件失败按「读失败不改盘」处理（设计纪律），但留一条日志便于排查（文件不在除外——那由 seed 种）。
+    if (isErrno(error, 'ENOENT')) return { replaced: false }
+    console.warn(`[dsh-router] 读取 Router 手册失败，本次未做「聚焦」节替换（不改盘）：${errorText(error)}`)
+    return { replaced: false }
+  }
+  // 整节已是内置默认里的新节（含新标题行）→ 无需替换，也不报警。
+  if (FOCUS_SECTION_NEW !== undefined && raw.includes(FOCUS_SECTION_NEW)) return { replaced: false }
+  const hit = LEGACY_FOCUS_SECTIONS.find((legacy) => raw.includes(legacy))
+  if (hit !== undefined && FOCUS_SECTION_NEW !== undefined) {
+    const next = raw.replace(hit, FOCUS_SECTION_NEW)
+    await saveRouterPrompt(dataDir, next)
+    return { replaced: true }
+  }
+  if (raw.includes(LEGACY_FOCUS_TITLE_LINE)) {
+    return {
+      replaced: false,
+      warning: 'Router 手册「聚焦」一节被改过，本次未替换，请对照内置默认手动更新',
+    }
+  }
+  return { replaced: false }
 }
 
 /** Router 手册服务面：同步读缓存 + 后台刷新 + 启动种文件。 */
