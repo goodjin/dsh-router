@@ -129,7 +129,7 @@ function makeFakeStores(): {
   return { records, roles, calls }
 }
 
-// 不传 openSession deps 时的九条（机会式分流工具 router_open_session 只在注入 openSession
+// 不传 openSession deps 时的其余九条（机会式分流工具 router_open_session 只在注入 openSession
 // 依赖时注册；全量十条名单以 src/collaboration/tools.ts 的 COLLABORATION_TOOL_NAMES 为准）。
 const TOOL_NAMES = [
   'router_dispatch',
@@ -157,7 +157,7 @@ describe('buildCollaborationTools — names & schemas', () => {
     const { records } = makeFakeStores()
     const ten = buildCollaborationTools({
       ...makeFakeStores(),
-      openSession: { records, kindOf: () => 'root' as const },
+      openSession: { records, faces: { userQuestions: undefined, sessionController: undefined, workspaceRegistry: undefined }, kindOf: () => 'root' as const },
     })
     expect(ten.map((t) => t.name)).toEqual([...COLLABORATION_TOOL_NAMES])
     const names = ten.map((t) => t.name)

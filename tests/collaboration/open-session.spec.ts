@@ -37,6 +37,7 @@ async function makeDir(): Promise<string> {
 
 const ROOT = 's-root'
 const CALLER = 's-caller'
+const ROOT_SESSION = 's-root-session'
 
 /* ───────────────────────── 假对象 ───────────────────────── */
 
@@ -66,21 +67,20 @@ function fakeSessionController() {
   }
 }
 
-function fakeWorkspaceRegistry(workspaces: Array<{ id: string; sessionIds: string[]; path?: string }>, cwd?: (sessionId: string) => string | undefined) {
+function fakeWorkspaceRegistry(workspaces: Array<{ id: string; sessionIds: string[]; path?: string }>) {
   return {
     list: () => workspaces.map((ws) => ({ id: ws.id, sessionIds: Object.freeze([...ws.sessionIds]), path: ws.path ?? `/ws/${ws.id}` })),
-    ...(cwd === undefined ? {} : { getSessionCwd: cwd }),
   }
 }
 
-/** 建一个真 RecordStore（临时目录），并预置任务记录。 */
+/** 建一个真 RecordStore（临时目录），并预置任务记录（挂在当前会话 CALLER 名下）。 */
 async function makeRecords(taskIds: string[], workLabel: WorkLabel = '进行中'): Promise<{ store: RecordStore; taskIds: Record<string, string> }> {
   const dir = await makeDir()
   let nowMs = 1_700_000_000_000
   const store = createRecordStore(dir, { now: () => nowMs })
   const map: Record<string, string> = {}
   for (const id of taskIds) {
-    const saved = await store.create(ROOT, {
+    const saved = await store.create(CALLER, {
       kind: 'task',
       title: id,
       body: '',
@@ -106,10 +106,12 @@ async function buildTool(overrides: {
   kindOf?: (sessionId: string) => 'child' | 'root' | 'unknown'
 }): Promise<ToolDefinition> {
   return buildOpenSessionTool({
-    userQuestions: overrides.userQuestions,
-    sessionController: overrides.sessionController,
-    workspaceRegistry: overrides.workspaceRegistry,
     records: overrides.records ?? (await makeOneRecordStore()).store,
+    faces: {
+      userQuestions: overrides.userQuestions,
+      sessionController: overrides.sessionController,
+      workspaceRegistry: overrides.workspaceRegistry,
+    },
     ...(overrides.kindOf === undefined ? {} : { kindOf: overrides.kindOf }),
   })
 }
@@ -123,27 +125,27 @@ async function runTool(tool: ToolDefinition, args: unknown, exec: unknown): Prom
   }
 }
 
-const BASE_ARGS = { title: '新任务', utterance: '用户原话内容', reason: '与当前任务无关', rootSessionId: ROOT }
-const BASE_EXEC = { agent: { id: CALLER }, signal: undefined }
+const BASE_ARGS = { title: '新任务', utterance: '用户原话内容', reason: '与当前任务无关' }
+const BASE_EXEC = { agent: { id: CALLER, session: { header: { cwd: '/repo' } } }, signal: undefined }
 
 const OPEN_ANSWER = { selected: ['新开会话'] } as const
 
 /* ───────────────────────── 纯函数 ───────────────────────── */
 
 describe('formatOpeningMessage — 来源说明 + 原话原文', () => {
-  it('来源说明在前，原话逐字在后（含首尾空白）', () => {
+  it('来源说明在前，原话逐字在后（含首尾空白），不多空行', () => {
     const text = formatOpeningMessage({ sourceSessionId: 'src-1', utterance: '  \n第一行\n第二行 ' })
-    expect(text).toBe('这是从另一个 Router 会话转来的需求（来源会话：src-1）。\n\n下面空行之后是用户的原话，请把它当作新任务处理：\n\n  \n第一行\n第二行 ')
+    expect(text).toBe('这是从另一个 Router 会话转来的需求（来源会话：src-1）。\n\n  \n第一行\n第二行 ')
   })
 })
 
-describe('formatQuestionDetail — 原话前 200 字 + 理由', () => {
-  it('原话超过 200 字截断加省略号，理由另起一行', () => {
+describe('formatQuestionDetail — 只附原话前 200 字', () => {
+  it('原话超过 200 字截断加省略号，不加理由行、不 trim', () => {
     const long = '字'.repeat(300)
     const detail = formatQuestionDetail({ utterance: long, reason: '无关' })
-    expect(detail).toBe(`用户原话：${'字'.repeat(200)}…\n判断理由：无关`)
+    expect(detail).toBe(`用户原话：${'字'.repeat(200)}…`)
   })
-  it('没有理由时不带第二行', () => {
+  it('没有理由时也不带第二行', () => {
     expect(formatQuestionDetail({ utterance: '短句' })).toBe('用户原话：短句')
   })
 })
@@ -158,11 +160,11 @@ describe('classifyChoice — 回答归类', () => {
   it('只选「先不做」→ declined', () => {
     expect(classifyChoice({ selected: ['先不做'] })).toBe('declined')
   })
-  it('selected 为空且没有自定义文字 → declined（空回答归入未开）', () => {
-    expect(classifyChoice({ selected: [] })).toBe('declined')
+  it('selected 为空且没有自定义文字 → skipped（未答归入 skipped）', () => {
+    expect(classifyChoice({ selected: [] })).toBe('skipped')
   })
-  it('没有回答 → declined', () => {
-    expect(classifyChoice(undefined)).toBe('declined')
+  it('没有回答 → skipped', () => {
+    expect(classifyChoice(undefined)).toBe('skipped')
   })
 })
 
@@ -171,17 +173,18 @@ describe('resolveLocation — 位置判定（工作区 > cwd > 都没有）', ()
     const reg = fakeWorkspaceRegistry([{ id: 'w1', sessionIds: [CALLER] }, { id: 'w2', sessionIds: ['other'] }])
     expect(resolveLocation(BASE_EXEC as never, reg)).toEqual({ workspaceId: 'w1' })
   })
-  it('不在任何工作区 → cwd（getSessionCwd）', () => {
-    const reg = fakeWorkspaceRegistry([], (id) => (id === CALLER ? '/repo' : undefined))
-    expect(resolveLocation(BASE_EXEC as never, reg)).toEqual({ cwd: '/repo' })
+  it('不在任何工作区 → cwd（读 exec.agent.session.header.cwd）', () => {
+    const reg = fakeWorkspaceRegistry([])
+    expect(resolveLocation({ agent: { id: CALLER, session: { header: { cwd: '/repo' } } } } as never, reg)).toEqual({ cwd: '/repo' })
   })
   it('两处都读不到 → 空对象（调用方返回 NO_CWD）', () => {
-    expect(resolveLocation(BASE_EXEC as never, undefined)).toEqual({})
-    expect(resolveLocation(BASE_EXEC as never, fakeWorkspaceRegistry([]))).toEqual({})
+    const noCwdExec = { agent: { id: CALLER }, signal: undefined }
+    expect(resolveLocation(BASE_EXEC as never, undefined)).toEqual({ cwd: '/repo' })
+    expect(resolveLocation(noCwdExec as never, fakeWorkspaceRegistry([]))).toEqual({})
   })
   it('命中多个工作区（不该发生）→ cwd', () => {
-    const reg = fakeWorkspaceRegistry([{ id: 'w1', sessionIds: [CALLER] }, { id: 'w2', sessionIds: [CALLER, 'x'] }], () => '/repo')
-    expect(resolveLocation(BASE_EXEC as never, reg)).toEqual({ cwd: '/repo' })
+    const reg = fakeWorkspaceRegistry([{ id: 'w1', sessionIds: [CALLER] }, { id: 'w2', sessionIds: [CALLER, 'x'] }])
+    expect(resolveLocation({ agent: { id: CALLER, session: { header: { cwd: '/repo' } } } } as never, reg)).toEqual({ cwd: '/repo' })
   })
 })
 
@@ -200,13 +203,19 @@ describe('open_session_param_errors — 参数为空/超长 → INVALID_INPUT，
     expect(sc.create).not.toHaveBeenCalled()
   })
 
-  it('超长 title/utterance/reason 被截断而非拒绝', async () => {
+  it('超长 title/utterance/reason 一律 INVALID_INPUT，不截断', async () => {
     const sc = fakeSessionController()
-    const tool = await buildTool({ userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }), sessionController: sc, workspaceRegistry: fakeWorkspaceRegistry([], () => '/repo'), kindOf: () => 'root' })
+    const tool = await buildTool({ userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }), sessionController: sc, workspaceRegistry: fakeWorkspaceRegistry([]), kindOf: () => 'root' })
     const result = await runTool(tool, { ...BASE_ARGS, title: '标'.repeat(200), utterance: '话'.repeat(30_000), reason: '理'.repeat(2_000) }, BASE_EXEC)
-    expect(result).toMatchObject({ ok: true })
-    const createArg = sc.create.mock.calls[0]![0]
-    expect(createArg.agentPreset).toBe('dsh-router')
+    expect(result).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    expect(sc.create).not.toHaveBeenCalled()
+  })
+
+  it('只传三参数（无 rootSessionId/taskId）也能正常工作', async () => {
+    const sc = fakeSessionController()
+    const tool = await buildTool({ userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }), sessionController: sc, workspaceRegistry: fakeWorkspaceRegistry([{ id: 'w1', sessionIds: [CALLER] }]), kindOf: () => 'root' })
+    const result = await runTool(tool, BASE_ARGS, BASE_EXEC)
+    expect(result).toMatchObject({ ok: true, value: { opened: true } })
   })
 })
 
@@ -244,15 +253,28 @@ describe('open_session_gate_errors — 弹窗前的拒绝都不建会话', () =>
     const uq = fakeUserQuestions()
     const sc = fakeSessionController()
     const tool = await buildTool({ userQuestions: uq, sessionController: sc, workspaceRegistry: undefined, kindOf: () => 'root' })
-    await expect(runTool(tool, BASE_ARGS, BASE_EXEC)).resolves.toMatchObject({ ok: false, error: { code: 'NO_CWD' } })
+    const noCwdExec = { agent: { id: CALLER }, signal: undefined }
+    await expect(runTool(tool, BASE_ARGS, noCwdExec)).resolves.toMatchObject({ ok: false, error: { code: 'NO_CWD' } })
     expect(uq.ask).not.toHaveBeenCalled()
     expect(sc.create).not.toHaveBeenCalled()
   })
 
-  it('提问服务抛了别的错 → ASK_FAILED，没有会话', async () => {
-    const uq = fakeUserQuestions({ error: new Error('ASK_ABORTED') })
+  it('点 X 关掉（ASK_CANCELLED，signal 未中止）→ dismissed，没有会话', async () => {
+    const cancelled = Object.assign(new Error('closed'), { name: 'ASK_CANCELLED' })
+    const uq = fakeUserQuestions({ error: cancelled })
     const sc = fakeSessionController()
-    const tool = await buildTool({ userQuestions: uq, sessionController: sc, workspaceRegistry: fakeWorkspaceRegistry([], () => '/repo'), kindOf: () => 'root' })
+    const tool = await buildTool({ userQuestions: uq, sessionController: sc, workspaceRegistry: fakeWorkspaceRegistry([]), kindOf: () => 'root' })
+    const result = await runTool(tool, BASE_ARGS, BASE_EXEC)
+    expect(result).toEqual({ ok: true, value: { opened: false, choice: 'dismissed' } })
+    expect(sc.create).not.toHaveBeenCalled()
+  })
+})
+
+describe('open_session_ask_failed — 弹窗抛非取消/中止错 → ASK_FAILED', () => {
+  it('提问服务抛了别的错 → ASK_FAILED，没有会话', async () => {
+    const uq = fakeUserQuestions({ error: new Error('host exploded') })
+    const sc = fakeSessionController()
+    const tool = await buildTool({ userQuestions: uq, sessionController: sc, workspaceRegistry: fakeWorkspaceRegistry([]), kindOf: () => 'root' })
     const result = await runTool(tool, BASE_ARGS, BASE_EXEC)
     expect(result).toMatchObject({ ok: false, error: { code: 'ASK_FAILED' } })
     expect(sc.create).not.toHaveBeenCalled()
@@ -264,33 +286,27 @@ describe('open_session_gate_errors — 弹窗前的拒绝都不建会话', () =>
 describe('open_session_declined — 不建会话，返回 choice', () => {
   it('选「先不做」→ declined', async () => {
     const sc = fakeSessionController()
-    const tool = await buildTool({ userQuestions: fakeUserQuestions({ respond: () => ({ selected: ['先不做'] }) }), sessionController: sc, workspaceRegistry: fakeWorkspaceRegistry([], () => '/repo'), kindOf: () => 'root' })
+    const tool = await buildTool({ userQuestions: fakeUserQuestions({ respond: () => ({ selected: ['先不做'] }) }), sessionController: sc, workspaceRegistry: fakeWorkspaceRegistry([]), kindOf: () => 'root' })
     const result = await runTool(tool, BASE_ARGS, BASE_EXEC)
     expect(result).toEqual({ ok: true, value: { opened: false, choice: 'declined' } })
     expect(sc.create).not.toHaveBeenCalled()
   })
 
   it('自定义回复 → custom 并带回原文', async () => {
-    const tool = await buildTool({ userQuestions: fakeUserQuestions({ respond: () => ({ selected: [], custom: '先放一放' }) }), sessionController: fakeSessionController(), workspaceRegistry: fakeWorkspaceRegistry([], () => '/repo'), kindOf: () => 'root' })
+    const tool = await buildTool({ userQuestions: fakeUserQuestions({ respond: () => ({ selected: [], custom: '先放一放' }) }), sessionController: fakeSessionController(), workspaceRegistry: fakeWorkspaceRegistry([]), kindOf: () => 'root' })
     await expect(runTool(tool, BASE_ARGS, BASE_EXEC)).resolves.toEqual({ ok: true, value: { opened: false, choice: 'custom', custom: '先放一放' } })
   })
 
-  it('selected 为空且没有自定义文字 → declined（空回答归入未开）', async () => {
-    const tool = await buildTool({ userQuestions: fakeUserQuestions({ respond: () => ({ selected: [] }) }), sessionController: fakeSessionController(), workspaceRegistry: fakeWorkspaceRegistry([], () => '/repo'), kindOf: () => 'root' })
-    await expect(runTool(tool, BASE_ARGS, BASE_EXEC)).resolves.toEqual({ ok: true, value: { opened: false, choice: 'declined' } })
+  it('selected 为空且没有自定义文字 → skipped（未答归入 skipped）', async () => {
+    const tool = await buildTool({ userQuestions: fakeUserQuestions({ respond: () => ({ selected: [] }) }), sessionController: fakeSessionController(), workspaceRegistry: fakeWorkspaceRegistry([]), kindOf: () => 'root' })
+    await expect(runTool(tool, BASE_ARGS, BASE_EXEC)).resolves.toEqual({ ok: true, value: { opened: false, choice: 'skipped' } })
   })
 
-  it('signal 在 ask 期间中止 → dismissed（点 X 关掉同路径）', async () => {
-    const ac = new AbortController()
-    const tool = await buildTool({ userQuestions: fakeUserQuestions({ error: new Error('aborted') }), sessionController: fakeSessionController(), workspaceRegistry: fakeWorkspaceRegistry([], () => '/repo'), kindOf: () => 'root' })
-    // ask 抛错 + signal 已中止 → dismissed。
-    ac.abort()
-    await expect(runTool(tool, BASE_ARGS, { agent: { id: CALLER }, signal: ac.signal })).resolves.toEqual({ ok: true, value: { opened: false, choice: 'dismissed' } })
-  })
-
-  it('提问服务抛了别的错（signal 未中止）→ ASK_FAILED', async () => {
-    const tool = await buildTool({ userQuestions: fakeUserQuestions({ error: new Error('host exploded') }), sessionController: fakeSessionController(), workspaceRegistry: fakeWorkspaceRegistry([], () => '/repo'), kindOf: () => 'root' })
-    await expect(runTool(tool, BASE_ARGS, BASE_EXEC)).resolves.toMatchObject({ ok: false, error: { code: 'ASK_FAILED' } })
+  it('signal 在 ask 期间中止（ask 抛 ASK_ABORTED）→ dismissed', async () => {
+    const aborted = Object.assign(new Error('aborted'), { name: 'ASK_ABORTED' })
+    const tool = await buildTool({ userQuestions: fakeUserQuestions({ error: aborted }), sessionController: fakeSessionController(), workspaceRegistry: fakeWorkspaceRegistry([]), kindOf: () => 'root' })
+    // ask 抛 ASK_ABORTED（signal 已中止）→ dismissed。
+    await expect(runTool(tool, BASE_ARGS, BASE_EXEC)).resolves.toEqual({ ok: true, value: { opened: false, choice: 'dismissed' } })
   })
 })
 
@@ -319,7 +335,7 @@ describe('open_session_opens — 选「新开会话」的全链路', () => {
     const tool = await buildTool({
       userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }),
       sessionController: sc,
-      workspaceRegistry: fakeWorkspaceRegistry([], (id) => (id === CALLER ? '/repo' : undefined)),
+      workspaceRegistry: fakeWorkspaceRegistry([]),
       kindOf: () => 'root',
     })
     await runTool(tool, BASE_ARGS, BASE_EXEC)
@@ -331,7 +347,7 @@ describe('open_session_opens — 选「新开会话」的全链路', () => {
     const tool = await buildTool({
       userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }),
       sessionController: sc,
-      workspaceRegistry: fakeWorkspaceRegistry([], () => '/repo'),
+      workspaceRegistry: fakeWorkspaceRegistry([]),
       kindOf: () => 'root',
     })
     const utterance = ' \n原话带空白 '
@@ -352,7 +368,7 @@ describe('open_session_opens — 选「新开会话」的全链路', () => {
     const tool = await buildTool({
       userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }),
       sessionController: sc,
-      workspaceRegistry: fakeWorkspaceRegistry([], () => '/repo'),
+      workspaceRegistry: fakeWorkspaceRegistry([]),
       kindOf: () => 'root',
     })
     await runTool(tool, BASE_ARGS, BASE_EXEC)
@@ -365,18 +381,19 @@ describe('open_session_opens — 选「新开会话」的全链路', () => {
     expect(second).not.toBe(first)
   })
 
-  it('弹窗问题文案带标题，详情带原话前 200 字与理由', async () => {
+  it('弹窗问题文案带标题，详情带原话前 200 字（不加理由行）', async () => {
     const uq = fakeUserQuestions({ respond: () => OPEN_ANSWER })
-    const tool = await buildTool({ userQuestions: uq, sessionController: fakeSessionController(), workspaceRegistry: fakeWorkspaceRegistry([], () => '/repo'), kindOf: () => 'root' })
+    const tool = await buildTool({ userQuestions: uq, sessionController: fakeSessionController(), workspaceRegistry: fakeWorkspaceRegistry([]), kindOf: () => 'root' })
     await runTool(tool, BASE_ARGS, BASE_EXEC)
     const askArg = uq.ask.mock.calls[0]![0]
     const question = askArg.questions[0]!
     expect(question.id).toBe('open-new-session')
+    expect(askArg.agent).toMatchObject({ id: CALLER })
     expect(question.question).toBe('这个请求与当前任务无关：新任务。要新开一个会话来处理吗？')
-    expect(question.detail).toBe('用户原话：用户原话内容\n判断理由：与当前任务无关')
+    expect(question.detail).toBe('用户原话：用户原话内容')
     expect(question.options.map((o: { label: string }) => o.label)).toEqual(['新开会话', '先不做'])
     expect(question.multiSelect).toBe(false)
-    expect(askArg.agent).toEqual({ id: CALLER })
+    expect(askArg.agent).toMatchObject({ id: CALLER })
   })
 
   it('分流留痕：report、标题「已分流到新会话」、sessions 标签「分流到的新会话」', async () => {
@@ -384,12 +401,12 @@ describe('open_session_opens — 选「新开会话」的全链路', () => {
     const tool = await buildTool({
       userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }),
       sessionController: fakeSessionController(),
-      workspaceRegistry: fakeWorkspaceRegistry([], () => '/repo'),
+      workspaceRegistry: fakeWorkspaceRegistry([]),
       records,
       kindOf: () => 'root',
     })
     await runTool(tool, BASE_ARGS, BASE_EXEC)
-    const list = await records.list(ROOT, { kind: 'report' })
+    const list = await records.list(CALLER, { kind: 'report' })
     expect(list).toHaveLength(1)
     const record = list[0]!
     expect(record.title).toBe('已分流到新会话')
@@ -404,12 +421,12 @@ describe('open_session_opens — 选「新开会话」的全链路', () => {
     const tool = await buildTool({
       userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }),
       sessionController: fakeSessionController(),
-      workspaceRegistry: fakeWorkspaceRegistry([], () => '/repo'),
+      workspaceRegistry: fakeWorkspaceRegistry([]),
       records,
       kindOf: () => 'root',
     })
     await runTool(tool, { ...BASE_ARGS, taskId: taskIds['t2']! }, BASE_EXEC)
-    const list = await records.list(ROOT, { kind: 'report' })
+    const list = await records.list(CALLER, { kind: 'report' })
     expect(list[0]!.taskId).toBe(taskIds['t2']!)
   })
 
@@ -419,12 +436,12 @@ describe('open_session_opens — 选「新开会话」的全链路', () => {
     const tool = await buildTool({
       userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }),
       sessionController: fakeSessionController(),
-      workspaceRegistry: fakeWorkspaceRegistry([], () => '/repo'),
+      workspaceRegistry: fakeWorkspaceRegistry([]),
       records,
       kindOf: () => 'root',
     })
     await runTool(tool, BASE_ARGS, BASE_EXEC)
-    const list = await records.list(ROOT, { kind: 'report' })
+    const list = await records.list(CALLER, { kind: 'report' })
     expect(list[0]!.taskId).toBe(taskIds['done-2']!)
   })
 
@@ -434,12 +451,12 @@ describe('open_session_opens — 选「新开会话」的全链路', () => {
     const tool = await buildTool({
       userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }),
       sessionController: fakeSessionController(),
-      workspaceRegistry: fakeWorkspaceRegistry([], () => '/repo'),
+      workspaceRegistry: fakeWorkspaceRegistry([]),
       records,
       kindOf: () => 'root',
     })
     await runTool(tool, BASE_ARGS, BASE_EXEC)
-    const list = await records.list(ROOT, { kind: 'report' })
+    const list = await records.list(CALLER, { kind: 'report' })
     expect(list[0]!.taskId).toBe(taskIds['a-2']!)
   })
 
@@ -448,14 +465,14 @@ describe('open_session_opens — 选「新开会话」的全链路', () => {
     const tool = await buildTool({
       userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }),
       sessionController: fakeSessionController(),
-      workspaceRegistry: fakeWorkspaceRegistry([], () => '/repo'),
+      workspaceRegistry: fakeWorkspaceRegistry([]),
       records,
       kindOf: () => 'root',
     })
     const result = await runTool(tool, BASE_ARGS, BASE_EXEC)
     expect(result).toMatchObject({ ok: true, value: { opened: true, recorded: false } })
     expect((result as { value: { recordError?: string } }).value.recordError).toBeTruthy()
-    expect(await records.list(ROOT, { kind: 'task' })).toHaveLength(0)
+    expect(await records.list(CALLER, { kind: 'task' })).toHaveLength(0)
   })
 })
 
@@ -469,13 +486,13 @@ describe('open_session_after_create — 改名/投消息/留痕失败的降级',
     const tool = await buildTool({
       userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }),
       sessionController: sc,
-      workspaceRegistry: fakeWorkspaceRegistry([], () => '/repo'),
+      workspaceRegistry: fakeWorkspaceRegistry([]),
       records,
       kindOf: () => 'root',
     })
     const result = await runTool(tool, BASE_ARGS, BASE_EXEC)
     expect(result).toMatchObject({ ok: true, value: { opened: true, sessionId: 's-new', promptAccepted: false, recorded: true } })
-    const list = await records.list(ROOT, { kind: 'report' })
+    const list = await records.list(CALLER, { kind: 'report' })
     expect(list[0]!.body).toContain('原话未送达')
   })
 
@@ -485,7 +502,7 @@ describe('open_session_after_create — 改名/投消息/留痕失败的降级',
     const tool = await buildTool({
       userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }),
       sessionController: sc,
-      workspaceRegistry: fakeWorkspaceRegistry([], () => '/repo'),
+      workspaceRegistry: fakeWorkspaceRegistry([]),
       kindOf: () => 'root',
     })
     const result = await runTool(tool, BASE_ARGS, BASE_EXEC)
@@ -502,7 +519,7 @@ describe('open_session_after_create — 改名/投消息/留痕失败的降级',
     const tool = await buildTool({
       userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }),
       sessionController: sc,
-      workspaceRegistry: fakeWorkspaceRegistry([], () => '/repo'),
+      workspaceRegistry: fakeWorkspaceRegistry([]),
       records: failing,
       kindOf: () => 'root',
     })
@@ -517,7 +534,7 @@ describe('open_session_after_create — 改名/投消息/留痕失败的降级',
     const tool = await buildTool({
       userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }),
       sessionController: sc,
-      workspaceRegistry: fakeWorkspaceRegistry([], () => '/repo'),
+      workspaceRegistry: fakeWorkspaceRegistry([]),
       kindOf: () => 'root',
     })
     await expect(runTool(tool, BASE_ARGS, BASE_EXEC)).resolves.toMatchObject({ ok: false, error: { code: 'CREATE_FAILED' } })
@@ -530,7 +547,7 @@ describe('open_session_after_create — 改名/投消息/留痕失败的降级',
     const tool = await buildTool({
       userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }),
       sessionController: sc,
-      workspaceRegistry: fakeWorkspaceRegistry([], () => '/repo'),
+      workspaceRegistry: fakeWorkspaceRegistry([]),
       records,
       kindOf: () => 'root',
     })
@@ -538,22 +555,23 @@ describe('open_session_after_create — 改名/投消息/留痕失败的降级',
     expect(result).toMatchObject({ ok: false, error: { code: 'CREATE_FAILED' } })
     expect(sc.prompt).not.toHaveBeenCalled()
     expect(sc.rename).not.toHaveBeenCalled()
-    expect(await records.list(ROOT, { kind: 'report' })).toHaveLength(0)
+    expect(await records.list(CALLER, { kind: 'report' })).toHaveLength(0)
   })
 })
 
 /* ───────────────────────── signal 中止 ───────────────────────── */
 
 describe('open_session_signal — 弹窗前后中止', () => {
-  it('signal 在弹窗前已中止 → 不建会话（用户未点新开）', async () => {
+  it('signal 在弹窗前已中止 → 不调用 ask、不建会话', async () => {
     const uq = fakeUserQuestions()
     const sc = fakeSessionController()
-    const tool = await buildTool({ userQuestions: uq, sessionController: sc, workspaceRegistry: fakeWorkspaceRegistry([], () => '/repo'), kindOf: () => 'root' })
+    const tool = await buildTool({ userQuestions: uq, sessionController: sc, workspaceRegistry: fakeWorkspaceRegistry([]), kindOf: () => 'root' })
     const ac = new AbortController()
     ac.abort()
-    const result = await runTool(tool, BASE_ARGS, { agent: { id: CALLER }, signal: ac.signal })
-    // 弹窗前 signal 已中止：ask 照常弹出（宿主侧会自己处理中止），但用户没点「新开」→ 不建会话。
-    expect(result).toMatchObject({ ok: true, value: { opened: false } })
+    const result = await runTool(tool, BASE_ARGS, { agent: { id: CALLER, session: { header: { cwd: '/repo' } } }, signal: ac.signal })
+    // 弹窗前 signal 已中止：不调用 ask，直接 dismissed。
+    expect(result).toMatchObject({ ok: true, value: { opened: false, choice: 'dismissed' } })
+    expect(uq.ask).not.toHaveBeenCalled()
     expect(sc.create).not.toHaveBeenCalled()
   })
 
@@ -563,18 +581,18 @@ describe('open_session_signal — 弹窗前后中止', () => {
     const tool = await buildTool({
       userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }),
       sessionController: sc,
-      workspaceRegistry: fakeWorkspaceRegistry([], () => '/repo'),
+      workspaceRegistry: fakeWorkspaceRegistry([]),
       records,
       kindOf: () => 'root',
     })
     // create 之后立刻中止：signal 复查命中 → promptAccepted:false、不投消息。
     const ac = new AbortController()
     sc.create = vi.fn(async () => { ac.abort(); return { sessionId: 's-new' } })
-    const result = await runTool(tool, BASE_ARGS, { agent: { id: CALLER }, signal: ac.signal })
+    const result = await runTool(tool, BASE_ARGS, { agent: { id: CALLER, session: { header: { cwd: '/repo' } } }, signal: ac.signal })
     expect(result).toMatchObject({ ok: true, value: { opened: true, promptAccepted: false } })
     expect(sc.prompt).not.toHaveBeenCalled()
     // 留痕仍写（promptAccepted:false 时正文带「原话未送达」）。
-    const list = await records.list(ROOT, { kind: 'report' })
+    const list = await records.list(CALLER, { kind: 'report' })
     expect(list[0]!.taskId).toBe(taskIds['t1']!)
     expect(list[0]!.body).toContain('原话未送达')
   })
