@@ -69,21 +69,6 @@ interface ToolsContext {
     modelQuotas?: QuotaService
   }
   subagents?: Parameters<typeof buildCollaborationTools>[0]['subagents']
-  /**
-   * 宿主提问浮窗服务（可选）：router_open_session 弹窗用它；缺席时该工具以 NO_QUESTIONS 拒绝。
-   * 取用器形式——调用时取值，服务晚注入/重启后也能取到；卸载置 undefined 不留旧引用。
-   */
-  userQuestions?: () => import('./collaboration/open-session.ts').UserQuestionsFace | undefined
-  /**
-   * 宿主会话控制器（可选）：router_open_session 建会话/改标题/投消息用它；缺席时以 NO_CONTROLLER 拒绝。
-   * 取用器形式，调用时取值；卸载置 undefined 不留旧引用。
-   */
-  sessionController?: () => import('./collaboration/open-session.ts').SessionControllerFace | undefined
-  /**
-   * 宿主工作区注册表（可选）：router_open_session 判定新会话落在哪个工作区；缺席时退回默认 cwd。
-   * 取用器形式，调用时取值；卸载置 undefined 不留旧引用。
-   */
-  workspaceRegistry?: () => import('./collaboration/open-session.ts').WorkspaceRegistryFace | undefined
 }
 
 /** dataDir 缺失的告警只出一次（进程内）：配置级问题用启动级告警，不在每次派发时刷屏。 */
