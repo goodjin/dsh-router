@@ -63,7 +63,11 @@ function fakeSessionController() {
       return { sessionId: 's-new' }
     }),
     rename: vi.fn(async (request: { sessionId: string; title: string }) => ({ title: request.title, seq: 1 })),
-    prompt: vi.fn(async (_request: unknown) => ({ accepted: true as const })),
+    prompt: vi.fn(async (_request: unknown, signal: AbortSignal) => {
+      // 宿主 dsh-api-session-controller 的 prompt：第二参 signal 必填，进去先 throwIfAborted()。
+      signal.throwIfAborted()
+      return { accepted: true as const }
+    }),
   }
 }
 
@@ -135,14 +139,14 @@ const OPEN_ANSWER = { selected: ['新开会话'] } as const
 describe('formatOpeningMessage — 来源说明 + 原话原文', () => {
   it('来源说明在前，原话逐字在后（含首尾空白），不多空行', () => {
     const text = formatOpeningMessage({ sourceSessionId: 'src-1', utterance: '  \n第一行\n第二行 ' })
-    expect(text).toBe('这是从另一个 Router 会话转来的需求（来源会话：src-1）。\n\n  \n第一行\n第二行 ')
+    expect(text).toBe('这是从另一个 Router 会话转来的需求（来源会话：src-1）。下面空行之后是用户的原话，请把它当作新任务处理：\n\n  \n第一行\n第二行 ')
   })
 })
 
 describe('formatQuestionDetail — 只附原话前 200 字', () => {
   it('原话超过 200 字截断加省略号，不加理由行、不 trim', () => {
     const long = '字'.repeat(300)
-    const detail = formatQuestionDetail({ utterance: long, reason: '无关' })
+    const detail = formatQuestionDetail({ utterance: long })
     expect(detail).toBe(`用户原话：${'字'.repeat(200)}…`)
   })
   it('没有理由时也不带第二行', () => {
@@ -211,7 +215,7 @@ describe('open_session_param_errors — 参数为空/超长 → INVALID_INPUT，
     expect(sc.create).not.toHaveBeenCalled()
   })
 
-  it('只传三参数（无 rootSessionId/taskId）也能正常工作', async () => {
+  it('只传三参数（title/utterance/reason）也能正常工作', async () => {
     const sc = fakeSessionController()
     const tool = await buildTool({ userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }), sessionController: sc, workspaceRegistry: fakeWorkspaceRegistry([{ id: 'w1', sessionIds: [CALLER] }]), kindOf: () => 'root' })
     const result = await runTool(tool, BASE_ARGS, BASE_EXEC)
@@ -260,7 +264,7 @@ describe('open_session_gate_errors — 弹窗前的拒绝都不建会话', () =>
   })
 
   it('点 X 关掉（ASK_CANCELLED，signal 未中止）→ dismissed，没有会话', async () => {
-    const cancelled = Object.assign(new Error('closed'), { name: 'ASK_CANCELLED' })
+    const cancelled = Object.assign(new Error('the user closed the question'), { name: 'UserQuestionError', code: 'ASK_CANCELLED' })
     const uq = fakeUserQuestions({ error: cancelled })
     const sc = fakeSessionController()
     const tool = await buildTool({ userQuestions: uq, sessionController: sc, workspaceRegistry: fakeWorkspaceRegistry([]), kindOf: () => 'root' })
@@ -303,7 +307,7 @@ describe('open_session_declined — 不建会话，返回 choice', () => {
   })
 
   it('signal 在 ask 期间中止（ask 抛 ASK_ABORTED）→ dismissed', async () => {
-    const aborted = Object.assign(new Error('aborted'), { name: 'ASK_ABORTED' })
+    const aborted = Object.assign(new Error('ask_user_question was aborted'), { name: 'UserQuestionError', code: 'ASK_ABORTED' })
     const tool = await buildTool({ userQuestions: fakeUserQuestions({ error: aborted }), sessionController: fakeSessionController(), workspaceRegistry: fakeWorkspaceRegistry([]), kindOf: () => 'root' })
     // ask 抛 ASK_ABORTED（signal 已中止）→ dismissed。
     await expect(runTool(tool, BASE_ARGS, BASE_EXEC)).resolves.toEqual({ ok: true, value: { opened: false, choice: 'dismissed' } })
@@ -416,20 +420,6 @@ describe('open_session_opens — 选「新开会话」的全链路', () => {
     expect(record.body).toBe('新会话：s-new\n用户原话：用户原话内容\n判断理由：与当前任务无关\n来源会话：' + CALLER)
   })
 
-  it('显式传 taskId → 留痕记到那条任务下', async () => {
-    const { store: records, taskIds } = await makeRecords(['t1', 't2'])
-    const tool = await buildTool({
-      userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }),
-      sessionController: fakeSessionController(),
-      workspaceRegistry: fakeWorkspaceRegistry([]),
-      records,
-      kindOf: () => 'root',
-    })
-    await runTool(tool, { ...BASE_ARGS, taskId: taskIds['t2']! }, BASE_EXEC)
-    const list = await records.list(CALLER, { kind: 'report' })
-    expect(list[0]!.taskId).toBe(taskIds['t2']!)
-  })
-
   it('只有已报告的任务（无活跃任务）→ 留痕挂到 updatedAt 最新的那一条', async () => {
     // makeRecords 里 updatedAt 依次 +1s，done-2 的 updatedAt 最新。
     const { store: records, taskIds } = await makeRecords(['done-1', 'done-2'], '已报告')
@@ -481,7 +471,10 @@ describe('open_session_opens — 选「新开会话」的全链路', () => {
 describe('open_session_after_create — 改名/投消息/留痕失败的降级', () => {
   it('投消息抛错 → opened:true + promptAccepted:false + 留痕标注「原话未送达」', async () => {
     const sc = fakeSessionController()
-    sc.prompt = vi.fn(async () => { throw new Error('queue failed') })
+    sc.prompt = vi.fn(async (_request: unknown, signal: AbortSignal) => {
+      signal.throwIfAborted()
+      throw new Error('queue failed')
+    })
     const { store: records, taskIds } = await makeOneRecordStore()
     const tool = await buildTool({
       userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }),
@@ -595,5 +588,52 @@ describe('open_session_signal — 弹窗前后中止', () => {
     const list = await records.list(CALLER, { kind: 'report' })
     expect(list[0]!.taskId).toBe(taskIds['t1']!)
     expect(list[0]!.body).toContain('原话未送达')
+  })
+})
+
+/* ───────────────────────── 第二轮修复补的用例 ───────────────────────── */
+
+describe('open_session_round2 — 错误码、prompt signal、留痕读失败', () => {
+  it('ASK_TIMED_OUT（倒计时归零，不是用户关掉）→ ASK_FAILED，没有会话', async () => {
+    const timedOut = Object.assign(new Error('the question timed out'), { name: 'UserQuestionError', code: 'ASK_TIMED_OUT' })
+    const sc = fakeSessionController()
+    const tool = await buildTool({ userQuestions: fakeUserQuestions({ error: timedOut }), sessionController: sc, workspaceRegistry: fakeWorkspaceRegistry([]), kindOf: () => 'root' })
+    const result = await runTool(tool, BASE_ARGS, BASE_EXEC)
+    expect(result).toMatchObject({ ok: false, error: { code: 'ASK_FAILED' } })
+    expect(sc.create).not.toHaveBeenCalled()
+  })
+
+  it('只有 name 没有 code 的错误（旧假错误形状，不是宿主形状）不再被当成 dismissed → ASK_FAILED', async () => {
+    const legacy = Object.assign(new Error('closed'), { name: 'ASK_CANCELLED' })
+    const sc = fakeSessionController()
+    const tool = await buildTool({ userQuestions: fakeUserQuestions({ error: legacy }), sessionController: sc, workspaceRegistry: fakeWorkspaceRegistry([]), kindOf: () => 'root' })
+    const result = await runTool(tool, BASE_ARGS, BASE_EXEC)
+    expect(result).toMatchObject({ ok: false, error: { code: 'ASK_FAILED' } })
+    expect(sc.create).not.toHaveBeenCalled()
+  })
+
+  it('exec.signal 存在 → 宿主 prompt 收到的就是它；缺席 → 兜底为一个未中止的 AbortSignal', async () => {
+    const ac = new AbortController()
+    const sc = fakeSessionController()
+    const tool = await buildTool({ userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }), sessionController: sc, workspaceRegistry: fakeWorkspaceRegistry([]), kindOf: () => 'root' })
+    const withSignal = await runTool(tool, BASE_ARGS, { agent: { id: CALLER, session: { header: { cwd: '/repo' } } }, signal: ac.signal })
+    expect(withSignal).toMatchObject({ ok: true, value: { opened: true, promptAccepted: true } })
+    expect(sc.prompt.mock.calls[0]?.[1]).toBe(ac.signal)
+    // 缺席（BASE_EXEC.signal 为 undefined）：第二参仍必须是 AbortSignal 实例且未中止。
+    const sc2 = fakeSessionController()
+    const tool2 = await buildTool({ userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }), sessionController: sc2, workspaceRegistry: fakeWorkspaceRegistry([]), kindOf: () => 'root' })
+    await runTool(tool2, BASE_ARGS, BASE_EXEC)
+    const fallback = sc2.prompt.mock.calls[0]?.[1]
+    expect(fallback).toBeInstanceOf(AbortSignal)
+    expect(fallback?.aborted).toBe(false)
+  })
+
+  it('留痕时读任务列表抛错 → 仍返回 opened:true + sessionId，recorded:false，recordError 带原因', async () => {
+    const sc = fakeSessionController()
+    const records = { list: async () => { throw new Error('任务列表读盘失败') } } as unknown as RecordStore
+    const tool = await buildTool({ userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }), sessionController: sc, workspaceRegistry: fakeWorkspaceRegistry([]), records, kindOf: () => 'root' })
+    const result = await runTool(tool, BASE_ARGS, BASE_EXEC)
+    expect(result).toMatchObject({ ok: true, value: { opened: true, sessionId: 's-new', promptAccepted: true, recorded: false } })
+    expect(result.ok ? result.value.recordError : '').toContain('任务列表读盘失败')
   })
 })

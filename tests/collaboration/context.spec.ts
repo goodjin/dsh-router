@@ -22,6 +22,8 @@ const TOOL_NAMES = [
   'router_role_list',
   'router_role_read',
   'router_role_save',
+  'router_open_session',
+  'router_compact',
 ]
 
 describe('buildCollaborationContext — pure deterministic text', () => {
@@ -42,7 +44,7 @@ describe('buildCollaborationContext — pure deterministic text', () => {
     expect(out).toContain('/data/plugin/collaboration')
   })
 
-  it('lists all collaboration tool names (incl. router_compact)', () => {
+  it('lists all collaboration tool names (incl. router_open_session 与 router_compact)', () => {
     const out = buildCollaborationContext({ sessionId: 'sid', dataDir: '/data/plugin' })
     for (const name of TOOL_NAMES) expect(out).toContain(name)
   })

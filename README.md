@@ -127,7 +127,7 @@ Router 接到任务的第一动作不是建任务、派发，而是**拷问式�
 
 | 模块 | 职责 |
 | --- | --- |
-| 入口与规则 | `src/entry.ts` 装配一个 preset、十条记录工具、原生子会话工具、活跃任务视图缓存，并种下 Router 手册固定名文件 |
+| 入口与规则 | `src/entry.ts` 装配一个 preset、十条协作工具、原生子会话工具、活跃任务视图缓存，并种下 Router 手册固定名文件 |
 | 工作记录 | `src/collaboration/{records,roles}.ts` 任务/分工/报告/角色模板的读写与会话关联 |
 | 工作台 | `src/client/collaboration-{api,store}.ts`、`collaboration-panel.tsx`：列表/详情/报告/成果链接/会话跳转/模板编辑（只读任务资料）；`model-levels-panel.tsx`：跨提供方能力级别面板（settings.models.footer） |
 | 模型级别 | `src/collaboration/model-levels.ts`：能力级别标签存储（`<dataDir>/collaboration/model-levels.json`，旧落点一次性幂等迁移、旧文件保留）+ 预填 + 生效级别纯函数（`Object.create(null)` 防原型键污染）；`routes.ts` 的 `/router/collaboration/model-levels` 读写（GET 按 `(provider, model)` 合并「可路由目录 ∪ 显式标签 ∪ 已安装 provider 的预填对」，已安装名单取自宿主 `llm` 面的 `listProviders`，目录不可用时 200 降级 `catalogUnavailable`）与 `/router/collaboration/role-problems` 角色坏文件清单（每次扫描重建） |

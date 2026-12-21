@@ -118,21 +118,22 @@ export function apply(ctx: ToolsContext): () => void {
   // 值写进闭包 faces；fiber 卸载时按身份守卫置空（不误清新注入的引用）。服务缺席时 face 保持
   // undefined——工具执行时才报 NO_QUESTIONS / NO_CONTROLLER / 退回 cwd，注册不受影响。
   const faces: OpenSessionFaces = { userQuestions: undefined, sessionController: undefined, workspaceRegistry: undefined }
-  const openSessionDisposers: Array<() => void> = []
+  const openSessionFibers: Array<{ dispose?: () => void | Promise<void> }> = []
   const inject = (ctx as { inject?: (deps: string[], cb: (child: unknown) => unknown) => unknown }).inject
   type ServiceKey = 'userQuestions' | 'sessionController' | 'workspaceRegistry'
   for (const key of ['userQuestions', 'sessionController', 'workspaceRegistry'] as ServiceKey[]) {
-    inject?.([key], (child) => {
+    const fiber = inject?.([key], (child) => {
       const value = (child as Record<string, unknown>)[key]
       if (value !== undefined && value !== null) faces[key] = value as never
-      // per-inject 清理：fiber 卸载（服务消失/切换）时执行；身份守卫避免误清新引用。
+      // per-inject 清理：挂在这个 inject 回调自己的 child 上（照 entry.ts 对 sessionController 的
+      // 写法）——fiber 随服务消失/切换而卸载，disposer 随之执行；身份守卫避免误清新注入的引用。
       const injected = value
-      const effectHost = ctx as { effect?: (factory: () => unknown) => unknown }
-      const off = effectHost.effect?.(() => () => {
+      const childCtx = child as { effect?: (factory: () => unknown) => unknown }
+      childCtx.effect?.(() => () => {
         if ((faces[key] as unknown) === injected) faces[key] = undefined
       })
-      if (typeof off === 'function') openSessionDisposers.push(off as () => void)
     })
+    if (typeof fiber === 'object' && fiber !== null) openSessionFibers.push(fiber as { dispose?: () => void | Promise<void> })
   }
 
   const definitions = buildCollaborationTools({
@@ -191,9 +192,12 @@ export function apply(ctx: ToolsContext): () => void {
     for (const dispose of disposers) {
       (dispose as (() => void) | undefined)?.()
     }
-    for (const dispose of openSessionDisposers) {
+    // 机会式注入的 fiber 随工具行一并卸载（照 entry.ts 的 fibers 收尾）；fiber 卸载时它上面的
+    // child effect disposer 逆序执行，faces 不留旧引用。
+    for (const fiber of openSessionFibers) {
       try {
-        dispose()
+        const result = fiber.dispose?.()
+        if (result !== undefined) void Promise.resolve(result).catch(() => { /* 异步卸载失败不影响其余清理 */ })
       } catch {
         /* 清理失败不影响其余注销器 */
       }

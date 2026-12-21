@@ -129,8 +129,8 @@ function makeFakeStores(): {
   return { records, roles, calls }
 }
 
-// 不传 openSession deps 时的其余九条（机会式分流工具 router_open_session 只在注入 openSession
-// 依赖时注册；全量十条名单以 src/collaboration/tools.ts 的 COLLABORATION_TOOL_NAMES 为准）。
+// 十条工具的固定名单与顺序（以 src/collaboration/tools.ts 的 COLLABORATION_TOOL_NAMES 为准）：
+// router_open_session 始终注册——不传 openSession deps 也是十条。
 const TOOL_NAMES = [
   'router_dispatch',
   'router_record_create',
@@ -140,6 +140,7 @@ const TOOL_NAMES = [
   'router_role_list',
   'router_role_read',
   'router_role_save',
+  'router_open_session',
   'router_compact',
 ]
 
@@ -149,11 +150,11 @@ describe('buildCollaborationTools — names & schemas', () => {
   const tools = buildCollaborationTools(makeFakeStores())
   const byName = new Map(tools.map((t) => [t.name, t]))
 
-  it('exposes exactly the nine fixed tool names in order (incl. router_compact)', () => {
+  it('exposes exactly the ten fixed tool names in order (incl. router_compact 与 router_open_session；不传 openSession deps 也是十条）', () => {
     expect(tools.map((t) => t.name)).toEqual(TOOL_NAMES)
   })
 
-  it('注入 openSession deps → 注册十条，顺序与 COLLABORATION_TOOL_NAMES 一致（open_session 在 role_save 与 compact 之间）', () => {
+  it('注入 openSession deps → 仍是同样十条，顺序与 COLLABORATION_TOOL_NAMES 一致（open_session 在 role_save 与 compact 之间）', () => {
     const { records } = makeFakeStores()
     const ten = buildCollaborationTools({
       ...makeFakeStores(),
@@ -338,10 +339,10 @@ describe('buildCollaborationTools — execute forwards to store', () => {
     expect(calls.filter((call) => call.method === 'roles.save')).toHaveLength(1)
   })
 
-  it('subagents 缺席时其余九条照常注册（派发工具在调用时才明确报错）', () => {
+  it('subagents 缺席时十条照常注册（派发工具在调用时才明确报错）', () => {
     const { records, roles } = makeFakeStores()
     const tools = buildCollaborationTools({ records, roles })
-    expect(tools).toHaveLength(9)
+    expect(tools).toHaveLength(10)
     expect(tools.map((t) => t.name)).toContain('router_dispatch')
   })
 })

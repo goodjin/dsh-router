@@ -5325,14 +5325,18 @@ function apply(ctx, rawConfig) {
 	routerPrompt$1.seed().then((result) => {
 		if (result.created) console.log(`[dsh-router] router prompt file seeded: ${result.path}`);
 		else if (result.error !== void 0) console.warn("[dsh-router] router prompt file seed failed:", result.error);
-		return replaceLegacyFocusSection(runtime.dataDir);
-	}).then((result) => {
-		if (result.replaced) {
-			console.log("[dsh-router] router prompt legacy focus section replaced");
-			routerPrompt$1.refresh();
-		} else if (result.warning !== void 0) console.warn(`[dsh-router] router prompt ${result.warning}`);
-	}).catch((error) => {
+		return replaceLegacyFocusSection(runtime.dataDir).then((replaced) => {
+			if (replaced.replaced) {
+				console.log("[dsh-router] router prompt legacy focus section replaced");
+				routerPrompt$1.refresh();
+			} else if (replaced.warning !== void 0) console.warn(`[dsh-router] router prompt ${replaced.warning}`);
+		}, (error) => {
+			console.warn("[dsh-router] router prompt legacy focus section replace failed:", error instanceof Error ? error.message : String(error));
+		});
+	}, (error) => {
 		console.warn("[dsh-router] router prompt file seed failed:", error instanceof Error ? error.message : String(error));
+	}).catch((error) => {
+		console.warn("[dsh-router] router prompt setup failed:", error instanceof Error ? error.message : String(error));
 	});
 	const watcher = new AbortController();
 	let agentsFace;

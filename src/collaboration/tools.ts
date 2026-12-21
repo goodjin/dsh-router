@@ -462,8 +462,12 @@ export function buildCollaborationTools(deps: {
       },
     },
     // 无关新任务分流工具（router_open_session）：排在压缩工具之前，注册顺序与 COLLABORATION_TOOL_NAMES 一致。
-    // deps.openSession 缺席时（机会式依赖未注入）仍注册——工具 execute 会给出明确错误码。
-    ...(deps.openSession === undefined ? [] : [buildOpenSessionTool(deps.openSession)]),
+    // 始终注册：deps.openSession 缺席时（机会式依赖一个都没注入）用全空的 faces 建工具——工具条数恒为
+    // 十条，execute 时才给出明确错误码（身份判定 / NO_QUESTIONS / NO_CONTROLLER）。
+    buildOpenSessionTool(deps.openSession ?? {
+      records,
+      faces: { userQuestions: undefined, sessionController: undefined, workspaceRegistry: undefined },
+    }),
     // 压缩工具放最后：与 COLLABORATION_TOOL_NAMES 的顺序一致。
     buildCompactTool({ records }),
   ]

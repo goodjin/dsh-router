@@ -55,19 +55,18 @@ const REASON_MAX = 1_000
 /* ───────────────────────── 纯函数：消息拼接 / 详情 / 回答归类 ───────────────────────── */
 
 /**
- * 拼投给新会话的第一条消息（纯函数）：说明那一行、一个空行、原话（逐字），
- * 不多出空行（设计修订版 §3）。
+ * 拼投给新会话的第一条消息（纯函数）：按设计修订版 §3 的原文——来源说明两句同一行
+ * （句末冒号）、一个空行、用户原话（逐字），不多出空行。
  */
 export function formatOpeningMessage(input: { sourceSessionId: string; utterance: string }): string {
-  return `这是从另一个 Router 会话转来的需求（来源会话：${input.sourceSessionId}）。\n\n${input.utterance}`
+  return `这是从另一个 Router 会话转来的需求（来源会话：${input.sourceSessionId}）。下面空行之后是用户的原话，请把它当作新任务处理：\n\n${input.utterance}`
 }
 
 /**
  * 弹窗问题详情（纯函数）：只附原话前 200 字（超长加省略号），不加判断理由那一行、
  * 不对原话做 trim（设计修订版 §3）。
  */
-export function formatQuestionDetail(input: { utterance: string; reason?: string }): string {
-  void input.reason
+export function formatQuestionDetail(input: { utterance: string }): string {
   const chars = Array.from(input.utterance)
   const gist = chars.length <= QUESTION_DETAIL_LIMIT ? input.utterance : `${chars.slice(0, QUESTION_DETAIL_LIMIT).join('')}…`
   return `${QUESTION_DETAIL_PREFIX}${gist}`
@@ -126,7 +125,7 @@ export interface SessionControllerFace {
     mode: 'queue'
     requestId: string
     content: Array<{ type: 'text'; text: string }>
-  }, signal?: AbortSignal): Promise<{ accepted: true }>
+  }, signal: AbortSignal): Promise<{ accepted: true }>
 }
 
 /** 工作区成员资格判定（决定新会话落在哪；宿主该服务没有取目录的方法）。 */
@@ -204,17 +203,14 @@ export function resolveLocation(
 
 /**
  * 分流留痕挂到哪条任务（设计修订版 §5 三级）：
- * 1. 显式传了 taskId → 直接用；
- * 2. 活跃任务（workLabel 不是「已报告」）里 updatedAt 最新的一条（时间相同按 id 排）；
- * 3. 没有活跃任务 → 全部任务里 updatedAt 最新的一条；
- * 4. 完全没有任务 → undefined（不凭空建任务，recorded 为 false）。
+ * 1. 活跃任务（workLabel 不是「已报告」）里 updatedAt 最新的一条（时间相同按 id 排）；
+ * 2. 没有活跃任务 → 全部任务里 updatedAt 最新的一条；
+ * 3. 完全没有任务 → undefined（不凭空建任务，recorded 为 false）。
  */
 async function resolveTraceTaskId(
   records: RecordStore,
   rootSessionId: string,
-  explicitTaskId: string | undefined,
 ): Promise<string | undefined> {
-  if (explicitTaskId !== undefined && explicitTaskId !== '') return explicitTaskId
   const tasks = await records.list(rootSessionId, { kind: 'task' })
   const latest = (rows: typeof tasks): string | undefined => {
     const sorted = [...rows].sort((left, right) =>
@@ -243,12 +239,11 @@ async function writeTrace(
   newSessionId: string,
   utterance: string,
   reason: string,
-  explicitTaskId: string | undefined,
   promptAccepted: boolean,
 ): Promise<TraceResult> {
   let targetTaskId: string | undefined
   try {
-    targetTaskId = await resolveTraceTaskId(deps.records, currentSessionId, explicitTaskId)
+    targetTaskId = await resolveTraceTaskId(deps.records, currentSessionId)
   } catch (error) {
     return { recorded: false, recordError: `读取任务列表失败：${error instanceof Error ? error.message : String(error)}` }
   }
@@ -350,7 +345,6 @@ export function buildOpenSessionTool(deps: OpenSessionDeps): ToolDefinition {
       const title = typeof a.title === 'string' ? a.title.trim() : ''
       const utterance = typeof a.utterance === 'string' ? a.utterance : ''
       const reason = typeof a.reason === 'string' ? a.reason.trim() : ''
-      const taskId = typeof a.taskId === 'string' ? a.taskId.trim() : ''
       if (title === '') throw new CollaborationError('INVALID_INPUT', 'title 必须是非空字符串')
       if (utterance.trim() === '') throw new CollaborationError('INVALID_INPUT', 'utterance 必须是非空字符串（用户原话逐字照抄）')
       if (reason === '') throw new CollaborationError('INVALID_INPUT', 'reason 必须是非空字符串')
@@ -385,7 +379,7 @@ export function buildOpenSessionTool(deps: OpenSessionDeps): ToolDefinition {
       const question = {
         id: QUESTION_ID,
         question: formatQuestionText(title),
-        detail: formatQuestionDetail({ utterance, reason }),
+        detail: formatQuestionDetail({ utterance }),
         header: '新开会话',
         options: [
           { label: OPTION_OPEN, description: '新建一个独立的 Router 会话处理这个请求' },
@@ -400,10 +394,11 @@ export function buildOpenSessionTool(deps: OpenSessionDeps): ToolDefinition {
         const answers: Array<{ id?: string; selected?: string[]; custom?: string }> = Array.isArray(result?.answers) ? result.answers : []
         answer = answers.find((item) => item?.id === QUESTION_ID)
       } catch (error) {
+        // 判错误码：宿主提问错误是 HarnessError，码在实例 .code 上（name 恒为 UserQuestionError）。
         // ASK_CANCELLED（用户点 X 关掉，signal 未中止）与 ASK_ABORTED（signal 中止）都按
-        // 「未开：dismissed」处理；其余才是 ASK_FAILED（弹窗前没有会话，如实报错）。
-        const name = error instanceof Error ? error.name : ''
-        if (name === 'ASK_CANCELLED' || name === 'ASK_ABORTED') {
+        // 「未开：dismissed」处理；ASK_TIMED_OUT 等其余情况才是 ASK_FAILED（弹窗前没有会话，如实报错）。
+        const code = (error as { code?: unknown } | null)?.code
+        if (code === 'ASK_CANCELLED' || code === 'ASK_ABORTED' || (signal?.aborted ?? false)) {
           return { opened: false, choice: 'dismissed' as const }
         }
         const message = error instanceof Error ? error.message : String(error)
@@ -443,7 +438,7 @@ export function buildOpenSessionTool(deps: OpenSessionDeps): ToolDefinition {
       const abortedAfterCreate = signal?.aborted ?? false
       if (abortedAfterCreate) {
         // 11. 分流留痕（失败不致命）。
-        const trace = await writeTrace(deps, currentSessionId, newSessionId, utterance, reason, taskId, false)
+        const trace = await writeTrace(deps, currentSessionId, newSessionId, utterance, reason, false)
         // 12. 返回（如实带会话号；标题没有改）。
         return {
           opened: true,
@@ -469,13 +464,15 @@ export function buildOpenSessionTool(deps: OpenSessionDeps): ToolDefinition {
 
       // 10. prompt（新 requestId，避免与历史请求撞车被静默接受；投用户原话原文）。
       //     信号在改名期间中止也走这里（投失败，promptAccepted 保持 false）。
-      //     exec.signal 缺席时兜底 undefined（不传 undefined 给宿主）。
-      const opening = formatOpeningMessage({ sourceSessionId: currentSessionId, utterance })
+        //     宿主 prompt 第二参 signal 必填（进去先 signal.throwIfAborted()），exec.signal 缺席时
+        //     给一个永不中止的 signal，绝不把 undefined 传给宿主。
+        const opening = formatOpeningMessage({ sourceSessionId: currentSessionId, utterance })
+        const promptSignal = signal ?? new AbortController().signal
       let promptAccepted = false
       try {
         await sessionController.prompt(
           { sessionId: newSessionId, mode: 'queue', requestId: randomUUID(), content: [{ type: 'text', text: opening }] },
-          execFace.signal,
+          promptSignal,
         )
         promptAccepted = true
       } catch (error) {
@@ -484,7 +481,7 @@ export function buildOpenSessionTool(deps: OpenSessionDeps): ToolDefinition {
       }
 
       // 11. 分流留痕（失败不致命）。挂靠三级：活跃任务 updatedAt 最新 → 全部任务 updatedAt 最新 → 无任务不记。
-      const trace = await writeTrace(deps, currentSessionId, newSessionId, utterance, reason, taskId, promptAccepted)
+      const trace = await writeTrace(deps, currentSessionId, newSessionId, utterance, reason, promptAccepted)
 
       // 12. 返回。
       return {

@@ -2334,18 +2334,17 @@ const TITLE_MAX = 120;
 const UTTERANCE_MAX = 2e4;
 const REASON_MAX = 1e3;
 /**
-* 拼投给新会话的第一条消息（纯函数）：说明那一行、一个空行、原话（逐字），
-* 不多出空行（设计修订版 §3）。
+* 拼投给新会话的第一条消息（纯函数）：按设计修订版 §3 的原文——来源说明两句同一行
+* （句末冒号）、一个空行、用户原话（逐字），不多出空行。
 */
 function formatOpeningMessage(input) {
-	return `这是从另一个 Router 会话转来的需求（来源会话：${input.sourceSessionId}）。\n\n${input.utterance}`;
+	return `这是从另一个 Router 会话转来的需求（来源会话：${input.sourceSessionId}）。下面空行之后是用户的原话，请把它当作新任务处理：\n\n${input.utterance}`;
 }
 /**
 * 弹窗问题详情（纯函数）：只附原话前 200 字（超长加省略号），不加判断理由那一行、
 * 不对原话做 trim（设计修订版 §3）。
 */
 function formatQuestionDetail(input) {
-	input.reason;
 	const chars = Array.from(input.utterance);
 	return `${QUESTION_DETAIL_PREFIX}${chars.length <= QUESTION_DETAIL_LIMIT ? input.utterance : `${chars.slice(0, QUESTION_DETAIL_LIMIT).join("")}…`}`;
 }
@@ -2393,13 +2392,11 @@ function resolveLocation(exec, workspaceRegistry) {
 }
 /**
 * 分流留痕挂到哪条任务（设计修订版 §5 三级）：
-* 1. 显式传了 taskId → 直接用；
-* 2. 活跃任务（workLabel 不是「已报告」）里 updatedAt 最新的一条（时间相同按 id 排）；
-* 3. 没有活跃任务 → 全部任务里 updatedAt 最新的一条；
-* 4. 完全没有任务 → undefined（不凭空建任务，recorded 为 false）。
+* 1. 活跃任务（workLabel 不是「已报告」）里 updatedAt 最新的一条（时间相同按 id 排）；
+* 2. 没有活跃任务 → 全部任务里 updatedAt 最新的一条；
+* 3. 完全没有任务 → undefined（不凭空建任务，recorded 为 false）。
 */
-async function resolveTraceTaskId(records, rootSessionId, explicitTaskId) {
-	if (explicitTaskId !== void 0 && explicitTaskId !== "") return explicitTaskId;
+async function resolveTraceTaskId(records, rootSessionId) {
 	const tasks = await records.list(rootSessionId, { kind: "task" });
 	const latest = (rows) => {
 		return [...rows].sort((left, right) => right.updatedAt - left.updatedAt || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))[0]?.taskId;
@@ -2412,10 +2409,10 @@ async function resolveTraceTaskId(records, rootSessionId, explicitTaskId) {
 * 无任务不记）。写记录失败（含读任务列表抛错）不致命：recorded 为 false、recordError 带原因，
 * 会话号与 promptAccepted 照常返回。
 */
-async function writeTrace(deps, currentSessionId, newSessionId, utterance, reason, explicitTaskId, promptAccepted) {
+async function writeTrace(deps, currentSessionId, newSessionId, utterance, reason, promptAccepted) {
 	let targetTaskId;
 	try {
-		targetTaskId = await resolveTraceTaskId(deps.records, currentSessionId, explicitTaskId);
+		targetTaskId = await resolveTraceTaskId(deps.records, currentSessionId);
 	} catch (error) {
 		return {
 			recorded: false,
@@ -2547,7 +2544,6 @@ function buildOpenSessionTool(deps) {
 			const title = typeof a.title === "string" ? a.title.trim() : "";
 			const utterance = typeof a.utterance === "string" ? a.utterance : "";
 			const reason = typeof a.reason === "string" ? a.reason.trim() : "";
-			const taskId = typeof a.taskId === "string" ? a.taskId.trim() : "";
 			if (title === "") throw new CollaborationError("INVALID_INPUT", "title 必须是非空字符串");
 			if (utterance.trim() === "") throw new CollaborationError("INVALID_INPUT", "utterance 必须是非空字符串（用户原话逐字照抄）");
 			if (reason === "") throw new CollaborationError("INVALID_INPUT", "reason 必须是非空字符串");
@@ -2572,10 +2568,7 @@ function buildOpenSessionTool(deps) {
 			const question = {
 				id: QUESTION_ID,
 				question: formatQuestionText(title),
-				detail: formatQuestionDetail({
-					utterance,
-					reason
-				}),
+				detail: formatQuestionDetail({ utterance }),
 				header: "新开会话",
 				options: [{
 					label: OPTION_OPEN,
@@ -2599,8 +2592,8 @@ function buildOpenSessionTool(deps) {
 				});
 				answer = (Array.isArray(result?.answers) ? result.answers : []).find((item) => item?.id === QUESTION_ID);
 			} catch (error) {
-				const name$1 = error instanceof Error ? error.name : "";
-				if (name$1 === "ASK_CANCELLED" || name$1 === "ASK_ABORTED") return {
+				const code = error?.code;
+				if (code === "ASK_CANCELLED" || code === "ASK_ABORTED" || (signal?.aborted ?? false)) return {
 					opened: false,
 					choice: "dismissed"
 				};
@@ -2636,7 +2629,7 @@ function buildOpenSessionTool(deps) {
 				titled: false,
 				promptAccepted: false,
 				jumped: false,
-				...await writeTrace(deps, currentSessionId, newSessionId, utterance, reason, taskId, false)
+				...await writeTrace(deps, currentSessionId, newSessionId, utterance, reason, false)
 			};
 			let titled = false;
 			let finalTitle = title;
@@ -2654,6 +2647,7 @@ function buildOpenSessionTool(deps) {
 				sourceSessionId: currentSessionId,
 				utterance
 			});
+			const promptSignal = signal ?? new AbortController().signal;
 			let promptAccepted = false;
 			try {
 				await sessionController.prompt({
@@ -2664,12 +2658,12 @@ function buildOpenSessionTool(deps) {
 						type: "text",
 						text: opening
 					}]
-				}, execFace.signal);
+				}, promptSignal);
 				promptAccepted = true;
 			} catch (error) {
 				console.warn("[dsh-router] open-session prompt failed (session created, utterance not delivered):", error instanceof Error ? error.message : String(error));
 			}
-			const trace = await writeTrace(deps, currentSessionId, newSessionId, utterance, reason, taskId, promptAccepted);
+			const trace = await writeTrace(deps, currentSessionId, newSessionId, utterance, reason, promptAccepted);
 			return {
 				opened: true,
 				sessionId: newSessionId,
@@ -3236,7 +3230,14 @@ function buildCollaborationTools(deps) {
 				});
 			}
 		},
-		...deps.openSession === void 0 ? [] : [buildOpenSessionTool(deps.openSession)],
+		buildOpenSessionTool(deps.openSession ?? {
+			records,
+			faces: {
+				userQuestions: void 0,
+				sessionController: void 0,
+				workspaceRegistry: void 0
+			}
+		}),
 		buildCompactTool({ records })
 	];
 }
@@ -3380,21 +3381,23 @@ function apply(ctx) {
 		sessionController: void 0,
 		workspaceRegistry: void 0
 	};
-	const openSessionDisposers = [];
+	const openSessionFibers = [];
 	const inject$1 = ctx.inject;
 	for (const key of [
 		"userQuestions",
 		"sessionController",
 		"workspaceRegistry"
-	]) inject$1?.([key], (child) => {
-		const value = child[key];
-		if (value !== void 0 && value !== null) faces[key] = value;
-		const injected = value;
-		const off = ctx.effect?.(() => () => {
-			if (faces[key] === injected) faces[key] = void 0;
+	]) {
+		const fiber = inject$1?.([key], (child) => {
+			const value = child[key];
+			if (value !== void 0 && value !== null) faces[key] = value;
+			const injected = value;
+			child.effect?.(() => () => {
+				if (faces[key] === injected) faces[key] = void 0;
+			});
 		});
-		if (typeof off === "function") openSessionDisposers.push(off);
-	});
+		if (typeof fiber === "object" && fiber !== null) openSessionFibers.push(fiber);
+	}
 	const disposers = buildCollaborationTools({
 		records: ctx.routerCollaboration.records,
 		roles: ctx.routerCollaboration.roles,
@@ -3433,8 +3436,9 @@ function apply(ctx) {
 	}).map((definition) => ctx.tools.register(definition));
 	return () => {
 		for (const dispose of disposers) dispose?.();
-		for (const dispose of openSessionDisposers) try {
-			dispose();
+		for (const fiber of openSessionFibers) try {
+			const result = fiber.dispose?.();
+			if (result !== void 0) Promise.resolve(result).catch(() => {});
 		} catch {}
 	};
 }
