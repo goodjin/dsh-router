@@ -5173,6 +5173,8 @@ function apply(ctx, rawConfig) {
 	const routerPrompt$1 = createRouterPromptService({ dataDir: runtime.dataDir });
 	let llmFace;
 	let scFace;
+	let sessionTitleFace;
+	let agentsFace;
 	const slotKeeper = createSlotKeeper({ agentOf: (childId) => {
 		const agent = (ctx.get?.("agents"))?.get?.(childId);
 		if (agent === void 0 || agent.status !== "idle" && agent.status !== "running") return void 0;
@@ -5202,6 +5204,29 @@ function apply(ctx, rawConfig) {
 		modelBreakers,
 		modelQuotas,
 		getLlm: () => llmFace,
+		renameChildTitle: async (childId, title) => {
+			if (sessionTitleFace === void 0) return {
+				ok: false,
+				reason: "宿主会话标题服务不可用"
+			};
+			const session = agentsFace?.get(childId)?.session;
+			if (session === void 0) return {
+				ok: false,
+				reason: `无法取得子会话 ${childId} 的活 Session`
+			};
+			try {
+				const snapshot = await sessionTitleFace.rename(session, title);
+				return {
+					ok: true,
+					...typeof snapshot?.title === "string" ? { title: snapshot.title } : {}
+				};
+			} catch (error) {
+				return {
+					ok: false,
+					reason: error instanceof Error ? error.message : String(error)
+				};
+			}
+		},
 		modelCatalog: (() => {
 			const catalogFromSc = makeModelCatalogAccessor(() => {
 				if (scFace !== void 0) return scFace;
@@ -5267,7 +5292,6 @@ function apply(ctx, rawConfig) {
 		console.warn("[dsh-router] router prompt file seed failed:", error instanceof Error ? error.message : String(error));
 	});
 	const watcher = new AbortController();
-	let agentsFace;
 	let subagentsFace;
 	const switcher = createModelSwitch({
 		runs: childModelRuns,
@@ -5310,10 +5334,14 @@ function apply(ctx, rawConfig) {
 	}));
 	track(ctx.inject?.(["agents"], (child) => {
 		const agents = child.agents;
+		const injected = agents;
 		if (agents !== void 0 && typeof agents.get === "function") {
 			agentsFace = agents;
 			switcher.onAgentsAvailable().catch(warnSwitch);
 		}
+		child.effect?.(() => () => {
+			if (agentsFace === injected) agentsFace = void 0;
+		});
 	}));
 	track(ctx.inject?.(["subagents"], (child) => {
 		const subagents = child.subagents;
@@ -5321,6 +5349,14 @@ function apply(ctx, rawConfig) {
 			subagentsFace = subagents;
 			switcher.onAgentsAvailable().catch(warnSwitch);
 		}
+	}));
+	track(ctx.inject?.(["sessionTitle"], (child) => {
+		const sessionTitle = child.sessionTitle;
+		const injected = sessionTitle;
+		if (sessionTitle !== void 0 && typeof sessionTitle.rename === "function") sessionTitleFace = sessionTitle;
+		child.effect?.(() => () => {
+			if (sessionTitleFace === injected) sessionTitleFace = void 0;
+		});
 	}));
 	const offs = [];
 	const host = ctx;
@@ -5347,6 +5383,8 @@ function apply(ctx, rawConfig) {
 		watcher.abort();
 		scFace = void 0;
 		llmFace = void 0;
+		sessionTitleFace = void 0;
+		agentsFace = void 0;
 		clearInterval(slotSweepTimer);
 		slotKeeper.dispose();
 		for (const off of offs) try {

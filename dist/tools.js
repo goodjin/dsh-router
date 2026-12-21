@@ -2,6 +2,7 @@ import Schema from "@deepseek-ai/schemastery";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { Buffer } from "node:buffer";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { CompactionId, toolPairingBalancedBefore } from "@deepseek-ai/dsh-compaction";
@@ -652,6 +653,10 @@ function buildDispatchTool(deps) {
 					enum: [...DISPATCH_MODES],
 					description: "spawn 新建子会话（默认，轻装不继承对话历史，背景靠任务说明、交接单与记录传递）；continue 向 expectedChildId 指定的既有子会话追加要求，失败不换模式"
 				},
+				title: {
+					type: "string",
+					description: "给新建子会话起的标题，去首尾空白后非空、最多 80 个 UTF-8 字节；设置后固定为子会话标题，不被自动生成覆盖。只在 spawn 生效，continue 不接受"
+				},
 				provider: {
 					type: "string",
 					description: "模型提供方 id（宿主模型目录里的提供方）；与 model 必须成对提供，只在 spawn 生效；与 models 互斥；不传则按 level 自动选"
@@ -736,6 +741,30 @@ function buildDispatchTool(deps) {
 						description: "continue：追加要求已投递到既有子会话的宿主回执"
 					},
 					recordError: { type: "string" },
+					titleStatus: {
+						type: "object",
+						additionalProperties: false,
+						description: "请求了 title 时才出现：子会话标题是否已固定；失败只说明原因，不影响派发",
+						properties: {
+							requested: {
+								type: "string",
+								description: "去首尾空白后的请求标题"
+							},
+							applied: {
+								type: "boolean",
+								description: "是否已设置为固定标题"
+							},
+							title: {
+								type: "string",
+								description: "宿主实际保存的标题（设置成功时）"
+							},
+							reason: {
+								type: "string",
+								description: "标题未设置的原因（设置失败时）"
+							}
+						},
+						required: ["requested", "applied"]
+					},
 					model: {
 						type: "object",
 						additionalProperties: false,
@@ -994,6 +1023,7 @@ function buildDispatchTool(deps) {
 			if (mode !== "spawn" && mode !== "continue") throw new CollaborationError("INVALID_INPUT", `mode 必须是 ${DISPATCH_MODES.join(" 或 ")}`);
 			if (mode !== "continue" && a.expectedChildId !== void 0) throw new CollaborationError("INVALID_INPUT", "expectedChildId 只能配合 continue 使用，新建不需要");
 			const selection = validateModelSelection(a, mode);
+			const requestedTitle = validateDispatchTitle(a.title, mode);
 			const explicitModel = selection.kind === "single" ? {
 				provider: selection.provider,
 				model: selection.model
@@ -1375,6 +1405,33 @@ function buildDispatchTool(deps) {
 				throw error;
 			}
 			const childId = startedActivation.childId;
+			let titleStatus;
+			if (requestedTitle !== void 0) try {
+				if (deps.renameChildTitle === void 0) titleStatus = {
+					requested: requestedTitle,
+					applied: false,
+					reason: "宿主会话标题服务不可用"
+				};
+				else {
+					const renamed = await deps.renameChildTitle(childId, requestedTitle);
+					titleStatus = renamed.ok ? {
+						requested: requestedTitle,
+						applied: true,
+						...typeof renamed.title === "string" ? { title: renamed.title } : {}
+					} : {
+						requested: requestedTitle,
+						applied: false,
+						reason: renamed.reason
+					};
+				}
+			} catch (error) {
+				titleStatus = {
+					requested: requestedTitle,
+					applied: false,
+					reason: error instanceof Error ? error.message : String(error)
+				};
+			}
+			const titleInfo = titleStatus === void 0 ? {} : { titleStatus };
 			if (release !== void 0) {
 				const pending = startedActivation.result;
 				let released = false;
@@ -1484,7 +1541,8 @@ function buildDispatchTool(deps) {
 					...breakerInfo,
 					...catalogInfo,
 					...quotaInfo,
-					...dutyBindingInfo
+					...dutyBindingInfo,
+					...titleInfo
 				};
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
@@ -1500,7 +1558,8 @@ function buildDispatchTool(deps) {
 					...breakerInfo,
 					...catalogInfo,
 					...quotaInfo,
-					...dutyBindingInfo
+					...dutyBindingInfo,
+					...titleInfo
 				};
 			}
 		}
@@ -1910,6 +1969,18 @@ function parseExplicitModelItem(value, index) {
 		provider: nonEmpty(record.provider, `models[${index}].provider`).trim(),
 		model: nonEmpty(record.model, `models[${index}].model`).trim()
 	};
+}
+/** 标题最多占 80 个 UTF-8 字节，与宿主默认标题预算一致。 */
+const MAX_DISPATCH_TITLE_BYTES = 80;
+/** 校验固定子会话标题：未提供则略过；只在 spawn 生效；按 UTF-8 字节计长，不自行截断。 */
+function validateDispatchTitle(value, mode) {
+	if (value === void 0) return void 0;
+	if (mode === "continue") throw new CollaborationError("INVALID_INPUT", "title 只在 spawn 生效，continue 模式不接受（向既有子会话追加要求不能改标题）");
+	if (typeof value !== "string") throw new CollaborationError("INVALID_INPUT", "title 必须是字符串");
+	const title = value.trim();
+	if (title === "") throw new CollaborationError("INVALID_INPUT", "title 去首尾空白后不能为空");
+	if (Buffer.byteLength(title, "utf8") > MAX_DISPATCH_TITLE_BYTES) throw new CollaborationError("INVALID_INPUT", `title 最多 ${MAX_DISPATCH_TITLE_BYTES} 个 UTF-8 字节（当前 ${Buffer.byteLength(title, "utf8")} 字节），请截短后重试`);
+	return title;
 }
 /**
 * 校验显式模型选择：provider + model 必须成对；models 为非空对象数组、项内字段非空、无重复项；
@@ -2526,6 +2597,7 @@ function buildCollaborationTools(deps) {
 			records,
 			roles,
 			subagents: deps.subagents,
+			renameChildTitle: deps.renameChildTitle,
 			afterWrite,
 			childModelRuns: deps.childModelRuns,
 			roleDuties: deps.roleDuties,
@@ -3011,6 +3083,7 @@ function apply(ctx) {
 		},
 		childModelRuns: ctx.routerCollaboration.childModelRuns,
 		roleDuties: ctx.routerCollaboration.roleDuties,
+		renameChildTitle: ctx.routerCollaboration.renameChildTitle,
 		childIds: typeof dataDir === "string" && dataDir !== "" ? createChildIdReserver({ dataDir }) : void 0,
 		modelBreakers: ctx.routerCollaboration.modelBreakers,
 		llm: ctx.routerCollaboration.getLlm,

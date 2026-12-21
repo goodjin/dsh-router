@@ -2,6 +2,7 @@ import Schema from "@deepseek-ai/schemastery";
 import { join } from "node:path";
 import "node:fs";
 import "node:os";
+import "node:buffer";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import "node:crypto";
 import "@deepseek-ai/dsh-compaction";
