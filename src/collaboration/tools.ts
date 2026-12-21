@@ -1,9 +1,9 @@
 /**
  * 轻量团队协作模型工具 buildCollaborationTools（派发工具版，2026-11-18 起）。
  *
- * 面向模型的工具：七条存储薄壳（RecordStore/RoleStore）+ 一条派发工具
- * router_dispatch（职责注入由代码完成，见 dispatch.ts）+ 一条压缩工具 + 一条无关新任务
- * 分流工具 router_open_session（机会式依赖宿主会话服务，见 open-session.ts）。参数经
+ * 面向模型的工具：七条存储薄壳（RecordStore/RoleStore）+ 派发工具 router_dispatch
+ * + 压缩工具 router_compact + 无关新任务分流工具 router_open_session（机会式依赖宿主
+ * 会话服务，见 open-session.ts），共十条。参数经
  * 原生 JSON Schema 描述，execute 在边界守卫后转交存储/服务，CollaborationError 原样
  * 上抛（宿主据 code 收敛为 isError），render 输出与返回值一致的 JSON 文本。
  *
@@ -193,7 +193,7 @@ export const COLLABORATION_TOOL_NAMES = [
 
 /**
  * 构建团队协作工具集。records/roles 为存储单实例，subagents 为宿主子代理服务
- * （base 全局提供，缺席时派发工具明确报错、其余七条不受影响）。rootSessionId
+ * （base 全局提供，缺席时派发工具明确报错、其余九条工具照常注册）。rootSessionId
  * 始终显式传入；存储为字段校验的最终权威，本层只拦包装层坏值。
  */
 /** 写记录成功后的回调（刷新活跃任务视图缓存，让上下文段零滞后）；缺席时不调。 */

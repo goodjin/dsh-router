@@ -11,7 +11,7 @@
 #   - 一条静态预设行 dsh-router/Router（@deepseek-ai/dsh-agent-preset）：
 #     · persona complete:true，prefix 只是中性兜底身份（personaPrompt 单一来源，生成脚本实际导入）；
 #       Router 手册在固定名文件 collaboration/prompts/router.md，由协作上下文行按会话注入；
-#     · tools 行 @goodjin2/dsh-router/tools 注册八条协作工具（含 router_dispatch；无 role 配置/角色闸）；
+#     · tools 行 @goodjin2/dsh-router/tools 注册十条协作工具（含 router_dispatch 与 router_open_session；无 role 配置/角色闸）；
 #     · agent-instructions 项目指令、time-context 报时上下文、tool-schedule 定时任务四件套、
 #       tool-bash/fs/fs-search/web/todo/jobs 原生执行、
 #       tool-ask-user 用户提问、compaction 组默认压缩、delegation 组子代理控制
@@ -42,7 +42,7 @@
                 你是 DSH Router 协作环境中的一个会话：协作规则由协作上下文按会话注入（根会话得到 Router 手册，子会话得到自己的角色与职责），按注入的规则行事。
               complete: true
 
-          # 八条协作工具（派发 router_dispatch + 记录 CRUD + 角色模板）；无 role 配置，角色闸已退役。
+          # 十条协作工具（派发 router_dispatch + 记录 CRUD + 角色模板 + 无关新任务分流 router_open_session）；无 role 配置，角色闸已退役。
           - id: tools
             name: '@goodjin2/dsh-router/tools'
           # 协作上下文行（官方 systemPrompt.context：当前会话 ID + 协作目录 + 工具清单）。
