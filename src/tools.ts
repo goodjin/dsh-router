@@ -3,14 +3,15 @@
  *
  * inject ['tools', 'routerCollaboration', 'subagents']：从根实例取记录/模板存储单实例，
  * 另注入宿主子代理服务（base 全局提供 spawn 后端）——router_dispatch 经它创建子会话。
- * 注册恰好八条工具定义（buildCollaborationTools）。只 register 不 provide：工具行是
- * 纯副作用。无角色配置/角色闸；存储与服务为字段校验与执行的最终权威，失败原样
- * 成为 tool error。
+ * 注册工具定义（buildCollaborationTools）：派发 + 记录/角色 CRUD + 压缩 + 无关新任务分流
+ * router_open_session。只 register 不 provide：工具行是纯副作用。无角色配置/角色闸；存储与服务为
+ * 字段校验与执行的最终权威，失败原样成为 tool error。
  */
 
 import Schema from '@deepseek-ai/schemastery'
 
 import { buildCollaborationTools, type ToolDefinition } from './collaboration/tools.ts'
+import type { OpenSessionDeps, SessionKind } from './collaboration/open-session.ts'
 import { createChildIdReserver } from './collaboration/child-id.ts'
 import type { ChildModelRun } from './collaboration/model-switch.ts'
 import type { BreakerTable } from './collaboration/circuit-breaker.ts'
@@ -44,8 +45,10 @@ interface ToolsContext {
     nextDispatchRandom?: () => number
     /** 模型熔断表（共享单实例）：派发时跳过熔断中的候选。 */
     modelBreakers?: BreakerTable
-    /** 角色职责服务（共享单实例）：派发后预热缓存与落盘会话绑定。 */
-    roleDuties?: Parameters<typeof buildCollaborationTools>[0]['roleDuties']
+    /** 角色职责服务（共享单实例）：派发后预热缓存与落盘会话绑定；另提供 kind() 会话种类判据。 */
+    roleDuties?: Parameters<typeof buildCollaborationTools>[0]['roleDuties'] & {
+      kind(sessionId: string): 'child' | 'root' | 'unknown'
+    }
     /** 插件数据根（共享）：按它建子会话 ID 发号器；读不到就不预分配。 */
     dataDir?: string
     /**
@@ -61,12 +64,27 @@ interface ToolsContext {
     modelQuotas?: QuotaService
   }
   subagents?: Parameters<typeof buildCollaborationTools>[0]['subagents']
+  /**
+   * 宿主提问浮窗服务（可选）：router_open_session 弹窗用它；缺席时该工具以 NO_QUESTIONS 拒绝。
+   * 取用器形式——调用时取值，服务晚注入/重启后也能取到；卸载置 undefined 不留旧引用。
+   */
+  userQuestions?: () => import('./collaboration/open-session.ts').UserQuestionsFace | undefined
+  /**
+   * 宿主会话控制器（可选）：router_open_session 建会话/改标题/投消息用它；缺席时以 NO_CONTROLLER 拒绝。
+   * 取用器形式，调用时取值；卸载置 undefined 不留旧引用。
+   */
+  sessionController?: () => import('./collaboration/open-session.ts').SessionControllerFace | undefined
+  /**
+   * 宿主工作区注册表（可选）：router_open_session 判定新会话落在哪个工作区；缺席时退回默认 cwd。
+   * 取用器形式，调用时取值；卸载置 undefined 不留旧引用。
+   */
+  workspaceRegistry?: () => import('./collaboration/open-session.ts').WorkspaceRegistryFace | undefined
 }
 
 /** dataDir 缺失的告警只出一次（进程内）：配置级问题用启动级告警，不在每次派发时刷屏。 */
 let warnedMissingDataDir = false
 
-/** 注册八条协作工具；返回联合注销器交给宿主 effect 生命周期。disposal 干净。 */
+/** 注册十条协作工具（含 router_open_session）；返回联合注销器交给宿主 effect 生命周期。disposal 干净。 */
 export function apply(ctx: ToolsContext): () => void {
   const dataDir = ctx.routerCollaboration.dataDir
   if (typeof dataDir !== 'string' || dataDir === '') {
@@ -86,7 +104,16 @@ export function apply(ctx: ToolsContext): () => void {
           await ctx.routerCollaboration.activeTasks!.refresh(rootSessionId)
         },
     childModelRuns: ctx.routerCollaboration.childModelRuns,
-    roleDuties: ctx.routerCollaboration.roleDuties,
+    roleDuties: (() => {
+      const duties = ctx.routerCollaboration.roleDuties
+      if (duties === undefined) return undefined
+      // 派发侧只用 binding 的 prime/bind/unbind；kind() 是协作上下文面独有的判据。
+      return {
+        prime: duties.prime.bind(duties),
+        bind: duties.bind.bind(duties),
+        unbind: duties.unbind?.bind(duties),
+      }
+    })(),
     // 子会话 ID 预分配：绑定与职责赶在启动前落定（序号落盘，只增不复用）。
     childIds: typeof dataDir === 'string' && dataDir !== ''
       ? createChildIdReserver({ dataDir })
@@ -102,6 +129,20 @@ export function apply(ctx: ToolsContext): () => void {
     // 派发起点随机源：混入实例级单调计数 + 时间戳 + Math.random，让连续多次派发落到
     // 不同起点（默认 Math.random 只是兜底；测试注入自己的 random 钉死起点）。
     random: ctx.routerCollaboration.nextDispatchRandom,
+    // 无关新任务分流工具（router_open_session）的机会式依赖：取用器形式，调用时读 live 值。
+    openSession: {
+      records: ctx.routerCollaboration.records,
+      afterWrite: ctx.routerCollaboration.activeTasks === undefined
+        ? undefined
+        : async (rootSessionId: string) => {
+            await ctx.routerCollaboration.activeTasks!.refresh(rootSessionId)
+          },
+      kindOf: (sessionId: string): SessionKind =>
+        ctx.routerCollaboration.roleDuties?.kind(sessionId) ?? 'unknown',
+      userQuestions: ctx.userQuestions?.(),
+      sessionController: ctx.sessionController?.(),
+      workspaceRegistry: ctx.workspaceRegistry?.(),
+    },
   })
   const disposers = definitions.map((definition) => ctx.tools.register(definition))
   return () => {

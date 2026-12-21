@@ -2,7 +2,7 @@
  * 宿主入口接线测试（计划 Task 2B，Layer 3）。
  *
  * brief 命名断言：
- *  - eight_tool_registration：tools 行经 inject ['tools','routerCollaboration','subagents'] 注册恰好八条
+ *  - nine_tool_registration：tools 行经 inject ['tools','routerCollaboration','subagents'] 注册恰好九条
  *    Layer2 工具定义，无 role 配置/角色闸，disposal 干净。
  *  - context_actual_session：context 行经官方 systemPrompt.context 注册，text 回调从当前
  *    Agent 公共上下文（assembly.agent.id）取实际会话 ID；缺失宿主服务时诊断不臆造。
@@ -56,7 +56,7 @@ function recordingSystemPrompt() {
   return { systemPrompt, entries, disposers }
 }
 
-describe('eight_tool_registration — tools row registers exactly the eight Layer2 tools', () => {
+describe('nine_tool_registration — tools row registers exactly the nine Layer2 tools', () => {
   it('name/inject/Config shapes; no role config', () => {
     expect(toolsName).toBe('router-tools')
     expect([...toolsInject]).toEqual(['tools', 'routerCollaboration', 'subagents'])
@@ -64,12 +64,12 @@ describe('eight_tool_registration — tools row registers exactly the eight Laye
     expect(() => toolsConfig({})).not.toThrow()
   })
 
-  it('registers exactly eight tools in fixed order via routerCollaboration stores', () => {
+  it('registers exactly nine tools in fixed order via routerCollaboration stores', () => {
     const runtime = createCollaborationRuntime({ dataDir: '/tmp/router-tools-test' })
     const { tools, registered } = recordingTools()
     const dispose = toolsApply({ tools, routerCollaboration: runtime })
     expect(registered.map((r) => r.name)).toEqual([...COLLABORATION_TOOL_NAMES])
-    expect(registered).toHaveLength(9)
+    expect(registered).toHaveLength(10)
     expect(typeof dispose).toBe('function')
   })
 

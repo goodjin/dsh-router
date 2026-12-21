@@ -17,6 +17,7 @@ import {
   createRouterPromptService,
   ensureRouterPromptFile,
   loadRouterPrompt,
+  replaceLegacyFocusSection,
   routerPromptPath,
   saveRouterPrompt,
 } from '../../src/collaboration/router-prompt.ts'
@@ -149,5 +150,60 @@ describe('saveRouterPrompt — 原子写', () => {
     const dir = await makeDir()
     await saveRouterPrompt(dir, '手册 v3')
     expect(await readFile(routerPromptPath(dir), 'utf8')).toBe('手册 v3')
+  })
+})
+
+describe('replaceLegacyFocusSection — 启动时旧「聚焦」整节一次性替换', () => {
+  const LEGACY_SECTION = [
+    '## 一次只服务一个任务（聚焦）',
+    '- 本会话只负责一个任务——当前这一棵任务树、这一件事。同一任务内的追加、修正、迭代照常处理（走 continue / 改记录），都算同一任务。',
+    '- 用户提出与当前任务无关的内容（另一个不相干的任务、别的事情）时：直接拒绝，简短说明本会话只做当前任务、请用户新开一个会话去做；不要接下它、不要顺手改做、不要为它在本会话里建任务或派子会话。',
+    '- 「是否相关」看它属不属于当前任务的目标与范围。拒绝的措辞简短、日常，不说教。',
+  ].join('\n')
+
+  it('旧文整节逐字命中 → 只换这一节，其余字节不变', async () => {
+    const dir = await makeDir()
+    const path = routerPromptPath(dir)
+    await mkdir(join(dir, 'collaboration', 'prompts'), { recursive: true })
+    const before = `前言行\n${LEGACY_SECTION}\n后言行\n另一节`
+    await writeFile(path, before, 'utf8')
+    const result = await replaceLegacyFocusSection(dir)
+    expect(result.replaced).toBe(true)
+    expect(result.warning).toBeUndefined()
+    const after = await readFile(path, 'utf8')
+    expect(after).not.toContain('直接拒绝')
+    expect(after).toContain('router_open_session')
+    expect(after.startsWith('前言行\n')).toBe(true)
+    expect(after.endsWith('\n后言行\n另一节')).toBe(true)
+  })
+
+  it('文件不存在 → 不动（replaced:false，无警告）', async () => {
+    const dir = await makeDir()
+    const result = await replaceLegacyFocusSection(dir)
+    expect(result.replaced).toBe(false)
+    expect(result.warning).toBeUndefined()
+  })
+
+  it('含旧标题行但节内被改过 → 不动文件 + 警告', async () => {
+    const dir = await makeDir()
+    const path = routerPromptPath(dir)
+    await mkdir(join(dir, 'collaboration', 'prompts'), { recursive: true })
+    const edited = '## 一次只服务一个任务（聚焦）\n- 用户改过这一行'
+    await writeFile(path, edited, 'utf8')
+    const result = await replaceLegacyFocusSection(dir)
+    expect(result.replaced).toBe(false)
+    expect(result.warning).toContain('聚焦')
+    expect(await readFile(path, 'utf8')).toBe(edited)
+  })
+
+  it('已经是新节（连旧标题行都没有）→ 不动、不报警', async () => {
+    const dir = await makeDir()
+    const path = routerPromptPath(dir)
+    await mkdir(join(dir, 'collaboration', 'prompts'), { recursive: true })
+    const fresh = await ensureRouterPromptFile(dir)
+    expect(fresh.created).toBe(true)
+    const result = await replaceLegacyFocusSection(dir)
+    expect(result.replaced).toBe(false)
+    expect(result.warning).toBeUndefined()
   })
 })

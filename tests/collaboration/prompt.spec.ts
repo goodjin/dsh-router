@@ -157,11 +157,13 @@ describe('routerPrompt — Router 视角的手册文本', () => {
     expect(routerPrompt).not.toContain('上一次压缩以来')
   })
 
-  it('一次只服务一个任务（聚焦）：无关需求直接拒绝、请用户新开会话', () => {
+  it('一次只服务一个任务（聚焦）：无关需求调 router_open_session 弹窗、同意才建新会话', () => {
     expect(routerPrompt).toContain('## 一次只服务一个任务')
-    expect(routerPrompt).toMatch(/直接拒绝/)
+    expect(routerPrompt).toMatch(/router_open_session/)
     expect(routerPrompt).toMatch(/新开一个会话/)
-    expect(routerPrompt).toMatch(/不要为它在本会话里建任务或派子会话/)
+    expect(routerPrompt).toMatch(/不要为它建任务或派子会话/)
+    expect(routerPrompt).toMatch(/opened 为 true/)
+    expect(routerPrompt).toMatch(/promptAccepted/)
   })
 
   it('工具名准确：派发只走 router_dispatch，控制与发现用宿主原生工具', () => {

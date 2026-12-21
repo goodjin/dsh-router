@@ -27,7 +27,7 @@ import { shuffleCandidates } from './collaboration/role-models.ts'
 import { seedPresetRoles } from './collaboration/roles.ts'
 import { createActiveTaskCache, type ActiveTaskCache } from './collaboration/active-tasks.ts'
 import { createRoleDutyService, type RoleDutyService } from './collaboration/role-duty.ts'
-import { createRouterPromptService, type RouterPromptService } from './collaboration/router-prompt.ts'
+import { createRouterPromptService, replaceLegacyFocusSection, type RouterPromptService } from './collaboration/router-prompt.ts'
 import {
   createModelSwitch,
   type ChildModelRun,
@@ -313,6 +313,16 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
         console.log(`[dsh-router] router prompt file seeded: ${result.path}`)
       } else if (result.error !== undefined) {
         console.warn('[dsh-router] router prompt file seed failed:', result.error)
+      }
+      // 缺失才种之后再跑旧「聚焦」整节替换（替换成功立刻刷新缓存，不等 TTL）。
+      return replaceLegacyFocusSection(runtime.dataDir)
+    })
+    .then((result) => {
+      if (result.replaced) {
+        console.log('[dsh-router] router prompt legacy focus section replaced')
+        void routerPrompt.refresh()
+      } else if (result.warning !== undefined) {
+        console.warn(`[dsh-router] router prompt ${result.warning}`)
       }
     })
     .catch((error: unknown) => {

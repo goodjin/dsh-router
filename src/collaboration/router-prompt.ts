@@ -27,6 +27,35 @@ import { join } from 'node:path'
 import { CollaborationError } from './types.ts'
 import { routerPrompt as builtInRouterPrompt } from './prompt.ts'
 
+/**
+ * 历史「聚焦」整节原文（设计修订版 §4，收录后只追加不删）。
+ * 用途：启动时对盘上文件做一次性替换——整节逐字命中才换成新节，其余字节不动。
+ * 以后旧文再变（如再改一版手册），把旧文追加进这个清单。
+ */
+const LEGACY_FOCUS_SECTIONS = [
+  [
+    '## 一次只服务一个任务（聚焦）',
+    '- 本会话只负责一个任务——当前这一棵任务树、这一件事。同一任务内的追加、修正、迭代照常处理（走 continue / 改记录），都算同一任务。',
+    '- 用户提出与当前任务无关的内容（另一个不相干的任务、别的事情）时：直接拒绝，简短说明本会话只做当前任务、请用户新开一个会话去做；不要接下它、不要顺手改做、不要为它在本会话里建任务或派子会话。',
+    '- 「是否相关」看它属不属于当前任务的目标与范围。拒绝的措辞简短、日常，不说教。',
+  ].join('\n'),
+] as const
+
+/** 新「聚焦」整节（设计修订版 §4 逐字）。 */
+const FOCUS_SECTION_NEW = [
+  '## 一次只服务一个任务（聚焦）',
+  '- 本会话只负责一个任务——当前这一棵任务树、这一件事。同一任务内的追加、修正、迭代照常处理，都算同一任务。',
+  '- 用户提出与当前任务无关的内容（另一个不相干的任务、别的事情）时，先判断你有没有把握。拿不准就先在对话里用一句话问清楚，不调工具。确定无关才调 router_open_session，把标题、用户原话（逐字，一个字不改）、你判断无关的理由传进去。工具会自己弹窗问用户，你不要分两步，也不要先自己问一遍再调。',
+  '- 工具返回 opened 为 false：不管是选了「先不做」、关掉、跳过，还是写了自定义文字，都不在本会话接下那个请求。自定义文字只当附言转述给用户，不要读成「就在本会话做」。然后继续当前任务。',
+  '- 工具返回 opened 为 true 且 promptAccepted 为 true：告诉用户已经新开，报上返回的标题和会话号，请从左侧会话列表打开；工作台这条分流记录的详情里有「关联会话」按钮可以点。然后继续当前任务。',
+  '- 工具返回 opened 为 true 但 promptAccepted 为 false：会话已经建好，但原话没送进去。把会话号告诉用户，请他打开这个会话后把需求再发一次。不要说成「请手动新开一个」，也不要自己重试。',
+  '- 工具报错时按错误码说：INVALID_INPUT 说明哪一项不合要求；NOT_ROOT 说明只有 Router 会话能分流；KIND_UNKNOWN 说明这次没能确认、请重试；其余（NO_AGENT、NO_QUESTIONS、NO_CONTROLLER、NO_CWD、ASK_FAILED、CREATE_FAILED）才请用户手动新开一个会话。',
+  '- 任何情况下都不在本会话接下与当前任务无关的请求，不要自己建会话，不要为它建任务或派子会话。',
+].join('\n')
+
+/** 旧「聚焦」节的标题行（判定「含旧标题行但整节没命中」的警告）。 */
+const LEGACY_FOCUS_TITLE_LINE = '## 一次只服务一个任务（聚焦）'
+
 /** 协作命名空间（与 RecordStore/RoleStore 一致）。 */
 const NAMESPACE = 'collaboration'
 /** 提示词目录名（collaboration/prompts/）。 */
@@ -122,6 +151,53 @@ export async function loadRouterPrompt(
   } catch {
     return { text: defaultText, source: 'default' }
   }
+}
+
+/** 启动时替换「聚焦」一节的结果。 */
+export interface RouterPromptReplaceResult {
+  /** 是否替换了某一节（替换成功记一条日志）。 */
+  replaced: boolean
+  /** 含旧标题行但整节没逐字命中时的警告说明（文件没动）。 */
+  warning?: string
+}
+
+/**
+ * 启动时一次性替换旧「聚焦」整节（设计修订版 §4）：盘上文件里若仍是历史旧文，
+ * 换成新节，其余字节一个不动；用户改过的内容不动；文件不在不动（由 seed 种）。
+ *
+ * 判定（按序）：
+ * - 某版旧文整节逐字命中 → 原子替换该节，replaced 为 true；
+ * - 含旧标题行但没有任何旧文整节命中（用户动过节内）→ 不动文件，warning 说明；
+ * - 连旧标题行都没有（已是新节 / 用户把这节删了）→ 不动、不报警。
+ *
+ * 读失败：抛错，调用方只告警不改盘。
+ */
+export async function replaceLegacyFocusSection(
+  dataDir: string,
+  defaultText: string = builtInRouterPrompt,
+): Promise<RouterPromptReplaceResult> {
+  let raw: string
+  try {
+    raw = await readFile(routerPromptPath(dataDir), 'utf8')
+  } catch {
+    // 文件不在：由 seed 种入新默认，这里不动。
+    return { replaced: false }
+  }
+  // 整节已是内置默认里的新节（含新标题行）→ 无需替换，也不报警。
+  if (raw.includes(FOCUS_SECTION_NEW)) return { replaced: false }
+  const hit = LEGACY_FOCUS_SECTIONS.find((legacy) => raw.includes(legacy))
+  if (hit !== undefined) {
+    const next = raw.replace(hit, FOCUS_SECTION_NEW)
+    await saveRouterPrompt(dataDir, next)
+    return { replaced: true }
+  }
+  if (raw.includes(LEGACY_FOCUS_TITLE_LINE)) {
+    return {
+      replaced: false,
+      warning: 'Router 手册「聚焦」一节被改过，本次未替换，请对照内置默认手动更新',
+    }
+  }
+  return { replaced: false }
 }
 
 /** Router 手册服务面：同步读缓存 + 后台刷新 + 启动种文件。 */
