@@ -4,6 +4,8 @@
  * 覆盖：
  *  - 注册：槽位已声明时经 slots.inject 注册条目（name=threadharbor.sessionTree.sources，id=dsh-router）；
  *    槽位未声明时不注册、不取数、不报错（静默等待）；
+ *  - 门控：先按会话清单快照（byId 里 origin === 'subagent'）判断有无子会话，有才拉取；
+ *    无子会话不拉不轮询，清单出现子会话去抖 250ms 拉一次；0 行停轮询；子会话消失 publish([]) 并停表；
  *  - 主路径：挂载立即拉一次并 publish(rows)；卸载 publish(null)、停表、丢弃迟到响应；
  *  - 缺 parentSessionId 的行用会话清单 byId[childId].parentId 补；已有不覆盖；补不到保持缺省；
  *  - 页面不可见暂停、恢复可见立即拉一次；会话清单变化去抖 250ms 立即拉一次；
@@ -26,6 +28,7 @@ import {
   createRouterSessionTreeSourceComponent,
   registerSessionTreeSource,
   startSessionTreeSource,
+  type SessionsListFace,
   type SessionTreeSourceFace,
   type SessionTreeSourceProps,
 } from '../../src/client/sidebar-tree-source.ts'
@@ -117,6 +120,44 @@ function row(childSessionId: string, overrides: Partial<RouterChildRow> = {}): R
   }
 }
 
+/** 静默的会话清单快照（含一个 subagent 会话，满足门控）。 */
+function subagentSessionsList(): SessionsListFace {
+  let listener: (() => void) | undefined
+  return {
+    subscribe: (fn: () => void) => {
+      listener = fn
+      return () => { if (listener === fn) listener = undefined }
+    },
+    getSnapshot: () => ({ byId: { 'sub-flag': { origin: 'subagent' } } }),
+  }
+}
+
+/** 可变会话清单：可替换 byId 并可手动通知订阅者（测清单变化门控）。 */
+function mutableSessionsList(initialById: Record<string, unknown>): {
+  list: SessionsListFace
+  replace(byId: Record<string, unknown>): void
+  notify(): void
+  listenerCount(): number
+} {
+  let byId = initialById
+  const listeners = new Set<() => void>()
+  return {
+    list: {
+      subscribe: (fn: () => void) => {
+        listeners.add(fn)
+        return () => { listeners.delete(fn) }
+      },
+      getSnapshot: () => ({ byId }),
+    },
+    replace(next: Record<string, unknown>) { byId = next },
+    notify() { for (const listener of [...listeners]) listener() },
+    listenerCount: () => listeners.size,
+  }
+}
+
+const SUBAGENT_ROW = { origin: 'subagent' } as const
+const NORMAL_ROW = { origin: 'user' } as const
+
 /** 可编排的假 API：按序返回结果（Promise 可手动 settle 以测并发）。 */
 function scriptedApi(script: Array<DispatchedSessionsResult | Error | Promise<DispatchedSessionsResult>>): {
   api: DispatchedSessionsApi
@@ -157,7 +198,7 @@ describe('sidebar-tree-source — 主路径：挂载拉取并 publish，卸载�
     const { doc } = fakeDocument()
     const rows = [row('child-1', { parentSessionId: 'parent-1' })]
     const { api, calls } = scriptedApi([{ notModified: false, rows, generatedAt: 10, etag: '"e1"' }])
-    const { publish, stop } = mount({ api, document: doc, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout })
+    const { publish, stop } = mount({ api, sessionsList: subagentSessionsList(), document: doc, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout })
     await flush()
     expect(calls).toHaveLength(1)
     expect(publish).toHaveBeenCalledTimes(1)
@@ -172,7 +213,7 @@ describe('sidebar-tree-source — 主路径：挂载拉取并 publish，卸载�
     let resolveFetch!: (value: DispatchedSessionsResult) => void
     const pending = new Promise<DispatchedSessionsResult>((resolve) => { resolveFetch = resolve })
     const { api } = scriptedApi([pending])
-    const { publish, stop } = mount({ api, document: docHandle.doc, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout })
+    const { publish, stop } = mount({ api, sessionsList: subagentSessionsList(), document: docHandle.doc, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout })
     expect(docHandle.listenerCount()).toBe(1)
     stop()
     expect(publish).toHaveBeenLastCalledWith(null)
@@ -194,7 +235,7 @@ describe('sidebar-tree-source — 主路径：挂载拉取并 publish，卸载�
       { notModified: false, rows, generatedAt: 2, etag: '"e1"' },
       { notModified: true, rows: [], generatedAt: 0, etag: '"e1"' },
     ])
-    const { publish, stop } = mount({ api, document: doc, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout })
+    const { publish, stop } = mount({ api, sessionsList: subagentSessionsList(), document: doc, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout })
     await flush()
     expect(publish).toHaveBeenCalledTimes(1)
     // 第一次轮询：内容一样 → 不再 publish；带上次 ETag。
@@ -224,6 +265,7 @@ describe('sidebar-tree-source — 父会话 id 补齐', () => {
       subscribe: () => () => {},
       getSnapshot: () => ({
         byId: {
+          'sub-flag': { origin: 'subagent' },
           'child-missing': { parentId: 'parent-from-list' },
           'child-present': { parentId: 'parent-should-not-overwrite' },
         },
@@ -244,7 +286,7 @@ describe('sidebar-tree-source — 页面可见性与会话清单变化触发', (
     const timers = fakeTimers()
     const docHandle = fakeDocument()
     const { api, calls } = scriptedApi([{ notModified: false, rows: [row('child-1')], generatedAt: 1, etag: '"e"' }])
-    const { stop } = mount({ api, document: docHandle.doc, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout })
+    const { stop } = mount({ api, sessionsList: subagentSessionsList(), document: docHandle.doc, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout })
     await flush()
     expect(calls).toHaveLength(1)
     // 隐藏：清掉已排的定时器，不再排。
@@ -267,9 +309,9 @@ describe('sidebar-tree-source — 页面可见性与会话清单变化触发', (
         listListener = listener
         return () => { listListener = undefined }
       },
-      getSnapshot: () => ({ byId: {} }),
+      getSnapshot: () => ({ byId: { 'sub-flag': { origin: 'subagent' } } }),
     }
-    const { api, calls } = scriptedApi([{ notModified: false, rows: [], generatedAt: 1, etag: '"e"' }])
+    const { api, calls } = scriptedApi([{ notModified: false, rows: [row('child-1')], generatedAt: 1, etag: '"e"' }])
     const { stop } = mount({ api, sessionsList, document: doc, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout })
     await flush()
     expect(calls).toHaveLength(1)
@@ -291,7 +333,7 @@ describe('sidebar-tree-source — 页面可见性与会话清单变化触发', (
     let listListener: (() => void) | undefined
     const sessionsList = {
       subscribe: (listener: () => void) => { listListener = listener; return () => {} },
-      getSnapshot: () => ({ byId: {} }),
+      getSnapshot: () => ({ byId: { 'sub-flag': { origin: 'subagent' } } }),
     }
     const { api, calls } = scriptedApi([{ notModified: false, rows: [], generatedAt: 1, etag: '"e"' }])
     const { stop } = mount({ api, sessionsList, document: docHandle.doc, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout })
@@ -321,6 +363,7 @@ describe('sidebar-tree-source — 失败保留旧数据、退避与单在途请�
     ])
     const { publish, stop } = mount({
       api,
+      sessionsList: subagentSessionsList(),
       document: doc,
       report: (message) => reports.push(message),
       setTimeout: timers.setTimeout,
@@ -362,7 +405,7 @@ describe('sidebar-tree-source — 失败保留旧数据、退避与单在途请�
     let listListener: (() => void) | undefined
     const sessionsList = {
       subscribe: (listener: () => void) => { listListener = listener; return () => {} },
-      getSnapshot: () => ({ byId: {} }),
+      getSnapshot: () => ({ byId: { 'sub-flag': { origin: 'subagent' } } }),
     }
     const { publish, stop } = mount({ api, sessionsList, document: doc, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout })
     expect(calls).toBe(1)
@@ -377,6 +420,156 @@ describe('sidebar-tree-source — 失败保留旧数据、退避与单在途请�
     await flush()
     expect(calls).toBe(2)
     expect(publish).toHaveBeenLastCalledWith([row('child-2')])
+    stop()
+  })
+})
+
+describe('sidebar-tree-source — 会话清单门控：有 subagent 子会话才拉取与轮询', () => {
+  it('无 subagent 会话：挂载不发请求、不排定时器、不 publish；清单出现 subagent 后去抖 250ms 拉一次并开始轮询', async () => {
+    const timers = fakeTimers()
+    const { doc } = fakeDocument()
+    const list = mutableSessionsList({ 'normal-1': NORMAL_ROW })
+    const rows = [row('child-1', { parentSessionId: 'parent-1' })]
+    const { api, calls } = scriptedApi([{ notModified: false, rows, generatedAt: 1, etag: '"e"' }])
+    const { publish, stop } = mount({
+      api,
+      sessionsList: list.list,
+      document: doc,
+      setTimeout: timers.setTimeout,
+      clearTimeout: timers.clearTimeout,
+    })
+    await flush()
+    expect(calls).toHaveLength(0)
+    expect(publish).not.toHaveBeenCalled()
+    expect(timers.pending()).toHaveLength(0)
+    // 清单出现 subagent：多次通知只排一个 250ms 去抖。
+    list.replace({ 'normal-1': NORMAL_ROW, 'sub-1': SUBAGENT_ROW })
+    list.notify()
+    list.notify()
+    expect(timers.pending().map((t) => t.ms)).toEqual([SESSION_TREE_DEBOUNCE_MS])
+    timers.fireByMs(SESSION_TREE_DEBOUNCE_MS)
+    await flush()
+    expect(calls).toHaveLength(1)
+    expect(publish).toHaveBeenCalledTimes(1)
+    expect(publish).toHaveBeenLastCalledWith(rows)
+    expect(timers.pending().map((t) => t.ms)).toEqual([SESSION_TREE_POLL_MS])
+    stop()
+  })
+
+  it('非 subagent 来源（side / 无 origin / 普通会话）不触发拉取', async () => {
+    const timers = fakeTimers()
+    const { doc } = fakeDocument()
+    const list = mutableSessionsList({
+      'normal-1': NORMAL_ROW,
+      'side-1': { origin: 'side' },
+      'plain-1': {},
+    })
+    const { api, calls } = scriptedApi([{ notModified: false, rows: [row('child-1')], generatedAt: 1, etag: '"e"' }])
+    const { publish, stop } = mount({
+      api,
+      sessionsList: list.list,
+      document: doc,
+      setTimeout: timers.setTimeout,
+      clearTimeout: timers.clearTimeout,
+    })
+    await flush()
+    expect(calls).toHaveLength(0)
+    expect(publish).not.toHaveBeenCalled()
+    expect(timers.pending()).toHaveLength(0)
+    stop()
+  })
+
+  it('有 subagent 但路由返回 0 行：拉一次后不再轮询；清单再变化才再次拉取', async () => {
+    const timers = fakeTimers()
+    const { doc } = fakeDocument()
+    const list = mutableSessionsList({ 'sub-1': SUBAGENT_ROW })
+    const rows = [row('child-1')]
+    const { api, calls } = scriptedApi([
+      { notModified: false, rows: [], generatedAt: 1, etag: '"empty"' },
+      { notModified: false, rows, generatedAt: 2, etag: '"filled"' },
+    ])
+    const { publish, stop } = mount({
+      api,
+      sessionsList: list.list,
+      document: doc,
+      setTimeout: timers.setTimeout,
+      clearTimeout: timers.clearTimeout,
+    })
+    await flush()
+    expect(calls).toHaveLength(1)
+    expect(publish).toHaveBeenLastCalledWith([])
+    expect(timers.pending()).toHaveLength(0)
+    // 清单变化（仍存在 subagent，比如新派出一个）→ 去抖后再次拉取。
+    list.notify()
+    expect(timers.pending().map((t) => t.ms)).toEqual([SESSION_TREE_DEBOUNCE_MS])
+    timers.fireByMs(SESSION_TREE_DEBOUNCE_MS)
+    await flush()
+    expect(calls).toHaveLength(2)
+    expect(publish).toHaveBeenLastCalledWith(rows)
+    expect(timers.pending().map((t) => t.ms)).toEqual([SESSION_TREE_POLL_MS])
+    stop()
+  })
+
+  it('行非空时每 4 秒轮询照旧；拉到 0 行后停止轮询', async () => {
+    const timers = fakeTimers()
+    const { doc } = fakeDocument()
+    const rows = [row('child-1')]
+    const { api, calls } = scriptedApi([
+      { notModified: false, rows, generatedAt: 1, etag: '"e1"' },
+      { notModified: false, rows: [], generatedAt: 2, etag: '"e2"' },
+    ])
+    const { publish, stop } = mount({
+      api,
+      sessionsList: subagentSessionsList(),
+      document: doc,
+      setTimeout: timers.setTimeout,
+      clearTimeout: timers.clearTimeout,
+    })
+    await flush()
+    expect(calls).toHaveLength(1)
+    expect(timers.pending().map((t) => t.ms)).toEqual([SESSION_TREE_POLL_MS])
+    timers.fireByMs(SESSION_TREE_POLL_MS)
+    await flush()
+    expect(calls).toHaveLength(2)
+    expect(publish).toHaveBeenLastCalledWith([])
+    expect(timers.pending()).toHaveLength(0)
+    stop()
+  })
+
+  it('清单里 subagent 会话消失：publish([]) 并停轮询；再次出现后去抖重拉并重新发布', async () => {
+    const timers = fakeTimers()
+    const { doc } = fakeDocument()
+    const list = mutableSessionsList({ 'sub-1': SUBAGENT_ROW })
+    const rows = [row('child-1')]
+    const { api, calls } = scriptedApi([
+      { notModified: false, rows, generatedAt: 1, etag: '"e1"' },
+      { notModified: false, rows: [row('child-2')], generatedAt: 2, etag: '"e2"' },
+    ])
+    const { publish, stop } = mount({
+      api,
+      sessionsList: list.list,
+      document: doc,
+      setTimeout: timers.setTimeout,
+      clearTimeout: timers.clearTimeout,
+    })
+    await flush()
+    expect(publish).toHaveBeenLastCalledWith(rows)
+    expect(timers.pending().map((t) => t.ms)).toEqual([SESSION_TREE_POLL_MS])
+    // 子会话都没了：撤回、停表。
+    list.replace({ 'normal-1': NORMAL_ROW })
+    list.notify()
+    expect(publish).toHaveBeenLastCalledWith([])
+    expect(timers.pending()).toHaveLength(0)
+    expect(calls).toHaveLength(1)
+    // 重新出现 subagent：去抖后带完整请求（无 ETag）重拉，恢复发布与轮询。
+    list.replace({ 'sub-2': SUBAGENT_ROW })
+    list.notify()
+    expect(timers.pending().map((t) => t.ms)).toEqual([SESSION_TREE_DEBOUNCE_MS])
+    timers.fireByMs(SESSION_TREE_DEBOUNCE_MS)
+    await flush()
+    expect(calls).toEqual([undefined, undefined])
+    expect(publish).toHaveBeenLastCalledWith([row('child-2')])
+    expect(timers.pending().map((t) => t.ms)).toEqual([SESSION_TREE_POLL_MS])
     stop()
   })
 })
@@ -432,7 +625,7 @@ describe('sidebar-tree-source — 组件（jsdom）：不渲染可见内容，�
     const publish = vi.fn()
     const rows = [row('child-1', { parentSessionId: 'parent-1' })]
     const api = scriptedApi([{ notModified: false, rows, generatedAt: 1, etag: '"e"' }]).api
-    const Component = createRouterSessionTreeSourceComponent({ api })
+    const Component = createRouterSessionTreeSourceComponent({ api, sessionsList: subagentSessionsList() })
     const container = document.createElement('div')
     document.body.appendChild(container)
     const root = createRoot(container)

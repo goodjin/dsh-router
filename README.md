@@ -155,7 +155,7 @@ Router 接到任务的第一动作不是建任务、派发，而是**拷问式�
 - **浏览器数据源条目**：`src/client/sidebar-tree-source.ts` 在槽位孔 `threadharbor.sessionTree.sources`（list / root，由 threadharbor 的树形浏览器声明）注册条目 id `dsh-router`，不渲染可见内容。
   - 条目 props：`{ sourceId: string; publish(rows: readonly RouterChildRow[] | null): void }`；`publish(rows)` 推送清单，`publish(null)` 撤回。
   - `RouterChildRow`：`{ childSessionId, parentSessionId?, roleName, workLabel, createdAt, updatedAt }`。
-  - 取数：挂载立即拉一次，之后每 4 秒轮询；页面不可见时暂停、恢复可见立即拉一次；会话清单快照变化时去抖 250ms 立即拉一次；同一时刻只有一个在途请求；失败保留上一次好数据、每次失败序列只 warn 一次、重试间隔退避到最长 30 秒。推送前用会话清单 `byId[childId].parentId` 补旧记录缺省的父会话 id。
+  - 门控与取数：先按官方会话清单快照（`ctx.sessions.list`）判断有没有 `origin === 'subagent'` 的子会话——没有就不拉取、不轮询，只订阅清单；清单里出现 subagent 子会话后去抖 250ms 拉一次；有子会话才拉取并 `publish(rows)`，行非空时照旧每 4 秒轮询（接住只改记录、不改会话清单的工作状态变化）；拉到 0 行时停止轮询、回到等清单变化的待命状态；清单里 subagent 会话都没了时撤回已发布的行（`publish([])`）并停表。其余不变：页面不可见时暂停、恢复可见立即拉一次；会话清单快照变化时去抖 250ms 拉一次；同一时刻只有一个在途请求；失败保留上一次好数据、每次失败序列只 warn 一次、重试间隔退避到最长 30 秒。推送前用会话清单 `byId[childId].parentId` 补旧记录缺省的父会话 id。
   - 槽位未声明（threadharbor 未装 / 旧版 / fork 关闭）时 `slots.inject` 静默等待：不注册、不取数、不报错；卸载时停表、撤回数据。
 
 ## 现在装上会发生什么

@@ -11,9 +11,12 @@
  *       childSessionId, parentSessionId?, roleName, workLabel, createdAt, updatedAt
  *
  * 取数：同源 GET /router/collaboration/dispatched-sessions（覆盖全部根会话的汇总，不按会话行逐个请求）。
- *   - 挂载即拉一次；之后每 4 秒轮询；
- *   - 页面不可见时暂停，恢复可见立即拉一次；
- *   - 会话清单快照变化时去抖 250ms 立即拉一次（派发后不用等轮询）；
+ *   - 先按官方会话清单快照（ctx.sessions.list）判断有没有 subagent 子会话（origin === 'subagent'）：
+ *     没有就不拉、不轮询，只订阅清单等变化；有子会话才拉取，行非空时每 4 秒轮询；
+ *     拉到 0 行时停轮询，回到等清单变化的待命状态；
+ *   - 清单里 subagent 会话出现时去抖 250ms 拉一次；清单里 subagent 会话都没了时 publish([]) 并停表；
+ *   - 页面不可见时暂停，恢复可见立即拉一次（有待拉取的子会话时）；
+ *   - 清单变化时去抖 250ms 立即拉一次（派发后不用等轮询）；
  *   - 同一时刻只有一个在途请求（期间再次触发记一次待刷新，结束后补拉）；
  *   - 失败保留上一次的好数据、每次失败序列只 warn 一次，重试间隔指数退避到最长 30 秒；
  *   - 卸载时停表、退订、撤回数据（publish(null)），丢弃迟到响应。
@@ -98,6 +101,17 @@ function readSessionsById(list: SessionsListFace | undefined): Record<string, un
   }
 }
 
+/** 会话清单快照里是否有 subagent 来源的会话（Router 派出的子会话就是这种来源）。 */
+function hasSubagentSession(list: SessionsListFace | undefined): boolean {
+  const byId = readSessionsById(list)
+  for (const summary of Object.values(byId)) {
+    if (summary !== null && typeof summary === 'object' && (summary as { origin?: unknown }).origin === 'subagent') {
+      return true
+    }
+  }
+  return false
+}
+
 /** 用会话清单补父会话 id：只给缺 parentSessionId 的行补；补不到保持缺省。 */
 function fillParentSessionIds(
   rows: readonly RouterChildRow[],
@@ -150,6 +164,10 @@ export function startSessionTreeSource(input: {
   let lastPublishedSignature: string | undefined
   let pollTimer: unknown
   let debounceTimer: unknown
+  /** 当前会话清单里是否有 subagent 来源的子会话（没有就不拉取、不轮询）。 */
+  let subagentPresent = hasSubagentSession(face.sessionsList)
+  /** 最近一次成功拉取/已发布的行是否非空（304 时沿用上一次判断）。 */
+  let rowsNonEmpty = false
 
   const isHidden = (): boolean => doc?.visibilityState === 'hidden'
 
@@ -174,6 +192,26 @@ export function startSessionTreeSource(input: {
     }
   }
 
+  /** 只在内容变化时 publish，返回是否真的推了。 */
+  const publishIfChanged = (rows: readonly RouterChildRow[]): void => {
+    const signature = rowsSignature(rows)
+    if (signature === lastPublishedSignature) return
+    lastPublishedSignature = signature
+    publish(rows)
+  }
+
+  /** 子会话从清单里消失：撤回已发布的行、清掉 ETag，回到等清单变化的待命状态。 */
+  const retractPublishedRows = (): void => {
+    clearPollTimer()
+    clearDebounceTimer()
+    lastEtag = undefined
+    rowsNonEmpty = false
+    if (lastPublishedSignature !== undefined && lastPublishedSignature !== rowsSignature([])) {
+      lastPublishedSignature = rowsSignature([])
+      publish([])
+    }
+  }
+
   const schedulePoll = (delayMs: number): void => {
     clearPollTimer()
     if (stopped) return
@@ -193,6 +231,7 @@ export function startSessionTreeSource(input: {
 
   const fetchNow = async (): Promise<void> => {
     if (stopped) return
+    if (!subagentPresent) return
     if (inFlight) {
       pendingRefresh = true
       return
@@ -201,17 +240,17 @@ export function startSessionTreeSource(input: {
     try {
       const result = await face.api.listDispatchedSessions(lastEtag)
       if (stopped) return
+      if (!subagentPresent) return
       failureStreak = 0
       if (result.etag !== undefined && result.etag !== '') lastEtag = result.etag
       if (!result.notModified) {
         const rows = fillParentSessionIds(result.rows, face.sessionsList)
-        const signature = rowsSignature(rows)
-        if (signature !== lastPublishedSignature) {
-          lastPublishedSignature = signature
-          publish(rows)
-        }
+        rowsNonEmpty = rows.length > 0
+        publishIfChanged(rows)
       }
-      schedulePoll(SESSION_TREE_POLL_MS)
+      // 行非空才轮询（接住 workLabel 这类只改记录、不改会话清单的变化）；0 行回到等清单变化。
+      if (rowsNonEmpty) schedulePoll(SESSION_TREE_POLL_MS)
+      else clearPollTimer()
     } catch (error) {
       if (stopped) return
       failureStreak += 1
@@ -231,11 +270,20 @@ export function startSessionTreeSource(input: {
 
   const onListChange = (): void => {
     if (stopped) return
+    const present = hasSubagentSession(face.sessionsList)
+    if (!present) {
+      // 子会话都没了（或本来就没有）：撤回已发布的行、停表，回到等清单变化。
+      subagentPresent = false
+      retractPublishedRows()
+      return
+    }
+    subagentPresent = true
     if (isHidden()) return
     clearDebounceTimer()
     debounceTimer = scheduleTimeout(() => {
       debounceTimer = undefined
       if (stopped) return
+      if (!subagentPresent) return
       void fetchNow()
     }, SESSION_TREE_DEBOUNCE_MS)
   }
@@ -247,7 +295,14 @@ export function startSessionTreeSource(input: {
       clearPollTimer()
       return
     }
-    // 恢复可见：立即拉一次（随后按正常节奏轮询）。
+    // 恢复可见：重新看一眼清单有没有子会话；有才立即拉一次（随后按正常节奏轮询）。
+    const present = hasSubagentSession(face.sessionsList)
+    if (!present) {
+      subagentPresent = false
+      retractPublishedRows()
+      return
+    }
+    subagentPresent = true
     clearPollTimer()
     void fetchNow()
   }
@@ -271,8 +326,9 @@ export function startSessionTreeSource(input: {
     // 文档不可用：按始终可见处理。
   }
 
-  // 挂载即拉一次（页面不可见也拉一次，保证首次有数据；之后才按暂停规则走）。
-  void fetchNow()
+  // 挂载：清单里已有 subagent 子会话才拉一次（页面不可见也拉一次，保证首次有数据）；
+  // 没有子会话时不拉、不轮询，只等清单变化。
+  if (subagentPresent) void fetchNow()
 
   return {
     stop(): void {
