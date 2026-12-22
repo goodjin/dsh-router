@@ -110,7 +110,7 @@ fallback{from, reason, skipped[], note}, note}`：`source` 按实际派出模型
 xhigh/extra_high < max，未知档排末尾），取排序后中间一档（偶数档取靠下那档）作为 `reasoningEffort`；查不到目录 / 空档位就
 不带该键（按该模型/通道自己的默认），派发与运行中失败回退两处共用；判定集中在 `src/collaboration/reasoning-effort.ts` 的
 `pickMidReasoningEffort`，传出的用模型自己声明的原档名（不改大小写）；没配候选时不传 `agentOptions`、不单独补强度）；
-`taskId` 可选，省略即自动建任务；含压缩工具 `router_compact`：自交接——把此前的全部工作对话（含旧交接单）一次性原位替换成一份交接单，走 `session.append(surfaceOp:replace)` 公开 API，**不自动压**）+ 协作上下文行（角色清单 + **活跃任务完整描述**注入）+ DSH 原生
+`taskId` 可选，省略即自动建任务；含压缩工具 `router_compact`：自交接——把此前的全部工作对话（含旧交接单）一次性原位替换成一份交接单，走 `session.append(surfaceOp:replace)` 公开 API，**不自动压**）+ 协作上下文行（协作目录 / 工具清单；**活跃任务完整描述 + 角色清单只注入 `root` 与还没查清种类的 `unknown`，`child` 子会话不渲染这两节**）+ DSH 原生
 执行/用户提问/项目指令/默认压缩/子代理控制（仅 `tool-subagent-control`；原生 spawn 工具行已删，
 防绕过职责注入；spawn 后端由 base 全局提供）。
 **压缩不走宿主摘要器**：宿主 `compactNow` 是累积的（每次从 surface 头重选、合并 PRIOR checkpoint），摘要器
@@ -146,7 +146,8 @@ Router 的行事规则**不在预设 persona 里**（persona 是预设级的，�
 （`collaboration/sessions/<sha256(sessionId)>.json`）在＝被派发的子会话（`child`），
 确认不在＝根会话（`root`），查不到＝`unknown`。
 - `child`：职责已解析 → 渲染「## 你的角色与职责」；没解析（缓存过期 / 角色模板缺失 /
-  解析失败）→ **两段都不渲染**；**手册一个字都不进子会话**。
+  解析失败）→ **两段都不渲染**；**手册一个字都不进子会话**；**不渲染活跃任务段与角色清单段**
+  （子会话不看这两节对账总览，也不为它查活跃任务视图缓存）。
 - `root`：渲染「## Router 手册」（手册全文 + 文件路径）。
 - `unknown`：两段都不渲染，后台继续查。
 
