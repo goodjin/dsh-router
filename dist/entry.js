@@ -2,9 +2,13 @@ import { basename, dirname, join, sep } from "node:path";
 import Schema from "@deepseek-ai/schemastery";
 import { Context } from "@deepseek-ai/cordis";
 import { homedir } from "node:os";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { lstat, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
-import { lstatSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import "node:buffer";
+import "@deepseek-ai/dsh-compaction";
+import "@deepseek-ai/dsh-compaction/checkpoint";
+import "@deepseek-ai/dsh-llm";
 import { clearInterval as clearInterval$1, clearTimeout as clearTimeout$1, setInterval as setInterval$1, setTimeout as setTimeout$1 } from "node:timers";
 
 //#region src/collaboration/types.ts
@@ -21,7 +25,7 @@ var CollaborationError = class extends Error {
 
 //#endregion
 //#region src/collaboration/path-guard.ts
-function isEnoent$4(error) {
+function isEnoent$5(error) {
 	return typeof error === "object" && error !== null && error.code === "ENOENT";
 }
 var PathGuard = class {
@@ -50,7 +54,7 @@ var PathGuard = class {
 			try {
 				stat$1 = await this.fs.lstat(dir);
 			} catch (error) {
-				if (isEnoent$4(error)) continue;
+				if (isEnoent$5(error)) continue;
 				throw new CollaborationError("IO_ERROR", `命名空间目录检查失败: ${dir}`, { cause: error });
 			}
 			if (stat$1.isSymbolicLink()) throw new CollaborationError("INVALID_INPUT", `命名空间不接受符号链接目录: ${dir}`);
@@ -80,7 +84,7 @@ var PathGuard = class {
 		try {
 			stat$1 = await this.fs.lstat(path);
 		} catch (error) {
-			if (isEnoent$4(error)) throw new CollaborationError("NOT_FOUND", `${what}不存在`);
+			if (isEnoent$5(error)) throw new CollaborationError("NOT_FOUND", `${what}不存在`);
 			throw new CollaborationError("IO_ERROR", `${what}读取失败`, { cause: error });
 		}
 		if (stat$1.isSymbolicLink()) throw new CollaborationError("INVALID_INPUT", `${what}不接受符号链接: ${path}`);
@@ -90,26 +94,26 @@ var PathGuard = class {
 
 //#endregion
 //#region src/collaboration/records.ts
-const RECORD_KINDS = new Set([
+const RECORD_KINDS$1 = new Set([
 	"task",
 	"assignment",
 	"report",
 	"summary"
 ]);
-const WORK_LABELS = new Set([
+const WORK_LABELS$1 = new Set([
 	"待处理",
 	"进行中",
 	"受阻",
 	"已报告"
 ]);
 const RECORD_EXT = ".json";
-const NAMESPACE$3 = "collaboration";
+const NAMESPACE$4 = "collaboration";
 /** UUID v4 形态（含版本位 4、变体位 8/9/a/b）——taskId/recordId 必须匹配，拒绝任意路径。 */
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 /** 进程内临时文件序号：与 pid 一起保证同目录临时名唯一，并发写不互踩。 */
 let tmpSeq$2 = 0;
 /** 生产用 node:fs/promises 适配器。 */
-function nodeFs$2() {
+function nodeFs$3() {
 	return {
 		mkdirp: async (dir) => {
 			await mkdir(dir, { recursive: true });
@@ -122,7 +126,7 @@ function nodeFs$2() {
 		lstat: (p) => lstat(p)
 	};
 }
-function isEnoent$3(error) {
+function isEnoent$4(error) {
 	return typeof error === "object" && error !== null && error.code === "ENOENT";
 }
 function isUuid(value) {
@@ -133,7 +137,7 @@ function isNonEmptyString$1(value) {
 	return typeof value === "string" && value.length > 0;
 }
 /** 非空字符串校验（title/name 等非空必需字段）。 */
-function requireNonEmptyString(value, what) {
+function requireNonEmptyString$1(value, what) {
 	if (!isNonEmptyString$1(value)) throw new CollaborationError("INVALID_INPUT", `${what} 必须是非空字符串`);
 	return value;
 }
@@ -181,10 +185,10 @@ function validateArtifactRefs(refs) {
 }
 /** 校验新建记录入参（种类、字段类型、枚举、父记录编号）。 */
 function validateDraft(input) {
-	if (!RECORD_KINDS.has(input.kind)) throw new CollaborationError("INVALID_INPUT", `未知记录种类: ${String(input.kind)}`);
-	requireNonEmptyString(input.title, "title");
+	if (!RECORD_KINDS$1.has(input.kind)) throw new CollaborationError("INVALID_INPUT", `未知记录种类: ${String(input.kind)}`);
+	requireNonEmptyString$1(input.title, "title");
 	if (typeof input.body !== "string") throw new CollaborationError("INVALID_INPUT", "body 必须是字符串");
-	if (input.workLabel !== void 0 && !WORK_LABELS.has(input.workLabel)) throw new CollaborationError("INVALID_INPUT", `未知工作标签: ${input.workLabel}`);
+	if (input.workLabel !== void 0 && !WORK_LABELS$1.has(input.workLabel)) throw new CollaborationError("INVALID_INPUT", `未知工作标签: ${input.workLabel}`);
 	validateSessionLinks(input.sessions);
 	validateArtifactRefs(input.artifacts);
 	if (input.parentRecordId !== void 0) requireUuid(input.parentRecordId, "parentRecordId");
@@ -192,9 +196,9 @@ function validateDraft(input) {
 /** 校验更新补丁（只允许 title/body/workLabel/sessions/artifacts，且各自合法）。 */
 function validatePatch(patch) {
 	if (patch === null || typeof patch !== "object") throw new CollaborationError("INVALID_INPUT", "patch 必须是对象");
-	if (patch.title !== void 0) requireNonEmptyString(patch.title, "title");
+	if (patch.title !== void 0) requireNonEmptyString$1(patch.title, "title");
 	if (patch.body !== void 0 && typeof patch.body !== "string") throw new CollaborationError("INVALID_INPUT", "body 必须是字符串");
-	if (patch.workLabel !== void 0 && !WORK_LABELS.has(patch.workLabel)) throw new CollaborationError("INVALID_INPUT", `未知工作标签: ${patch.workLabel}`);
+	if (patch.workLabel !== void 0 && !WORK_LABELS$1.has(patch.workLabel)) throw new CollaborationError("INVALID_INPUT", `未知工作标签: ${patch.workLabel}`);
 	if (patch.sessions !== void 0) validateSessionLinks(patch.sessions);
 	if (patch.artifacts !== void 0) validateArtifactRefs(patch.artifacts);
 }
@@ -202,7 +206,7 @@ function validatePatch(patch) {
 function isWorkRecordShape(value) {
 	if (typeof value !== "object" || value === null) return false;
 	const r = value;
-	return typeof r.id === "string" && typeof r.taskId === "string" && typeof r.rootSessionId === "string" && isNonEmptyString$1(r.title) && typeof r.body === "string" && typeof r.createdAt === "number" && typeof r.updatedAt === "number" && RECORD_KINDS.has(r.kind) && (r.workLabel === void 0 || WORK_LABELS.has(r.workLabel)) && areSessionLinksValid(r.sessions) && areArtifactRefsValid(r.artifacts) && (r.parentRecordId === void 0 || typeof r.parentRecordId === "string" && isUuid(r.parentRecordId));
+	return typeof r.id === "string" && typeof r.taskId === "string" && typeof r.rootSessionId === "string" && isNonEmptyString$1(r.title) && typeof r.body === "string" && typeof r.createdAt === "number" && typeof r.updatedAt === "number" && RECORD_KINDS$1.has(r.kind) && (r.workLabel === void 0 || WORK_LABELS$1.has(r.workLabel)) && areSessionLinksValid(r.sessions) && areArtifactRefsValid(r.artifacts) && (r.parentRecordId === void 0 || typeof r.parentRecordId === "string" && isUuid(r.parentRecordId));
 }
 function parseRecord(text, path) {
 	let raw;
@@ -238,10 +242,10 @@ async function atomicWrite$2(fs, target, content) {
 }
 /** 创建 RecordStore。dataDir 为插件数据根，内部拼一次 collaboration 命名空间。 */
 function createRecordStore(dataDir, deps = {}) {
-	const base = join(dataDir, NAMESPACE$3);
+	const base = join(dataDir, NAMESPACE$4);
 	const now = deps.now ?? (() => Date.now());
 	const uuid = deps.uuid ?? randomUUID;
-	const fs = deps.fs ?? nodeFs$2();
+	const fs = deps.fs ?? nodeFs$3();
 	const guard = new PathGuard(fs, base);
 	const tasksDir = (rootSessionId) => join(base, "roots", createHash("sha256").update(rootSessionId).digest("hex"), "tasks");
 	const recordPath = (rootSessionId, taskId, recordId) => join(tasksDir(rootSessionId), taskId, `${recordId}${RECORD_EXT}`);
@@ -259,7 +263,7 @@ function createRecordStore(dataDir, deps = {}) {
 		try {
 			text = await fs.readFile(path);
 		} catch (error) {
-			if (isEnoent$3(error)) throw new CollaborationError("NOT_FOUND", `记录不存在: ${path}`);
+			if (isEnoent$4(error)) throw new CollaborationError("NOT_FOUND", `记录不存在: ${path}`);
 			throw new CollaborationError("IO_ERROR", `记录读取失败: ${path}`, { cause: error });
 		}
 		return parseRecord(text, path);
@@ -278,7 +282,7 @@ function createRecordStore(dataDir, deps = {}) {
 	};
 	return {
 		async create(rootSessionId, input) {
-			requireNonEmptyString(rootSessionId, "rootSessionId");
+			requireNonEmptyString$1(rootSessionId, "rootSessionId");
 			validateDraft(input);
 			const kind = input.kind;
 			const title = input.title;
@@ -327,7 +331,7 @@ function createRecordStore(dataDir, deps = {}) {
 			});
 		},
 		async read(rootSessionId, taskId, recordId) {
-			requireNonEmptyString(rootSessionId, "rootSessionId");
+			requireNonEmptyString$1(rootSessionId, "rootSessionId");
 			requireUuid(taskId, "taskId");
 			requireUuid(recordId, "recordId");
 			const path = recordPath(rootSessionId, taskId, recordId);
@@ -339,16 +343,16 @@ function createRecordStore(dataDir, deps = {}) {
 			};
 		},
 		async list(rootSessionId, query) {
-			requireNonEmptyString(rootSessionId, "rootSessionId");
+			requireNonEmptyString$1(rootSessionId, "rootSessionId");
 			if (query?.taskId !== void 0) requireUuid(query.taskId, "taskId");
-			if (query?.kind !== void 0 && !RECORD_KINDS.has(query.kind)) throw new CollaborationError("INVALID_INPUT", `未知记录种类: ${query.kind}`);
+			if (query?.kind !== void 0 && !RECORD_KINDS$1.has(query.kind)) throw new CollaborationError("INVALID_INPUT", `未知记录种类: ${query.kind}`);
 			const dir = tasksDir(rootSessionId);
 			let taskNames;
 			try {
 				await guard.assertDirectory(dir);
 				taskNames = await fs.readdir(dir);
 			} catch (error) {
-				if (isEnoent$3(error)) return [];
+				if (isEnoent$4(error)) return [];
 				if (error instanceof CollaborationError) throw error;
 				throw new CollaborationError("IO_ERROR", `列举任务失败: ${rootSessionId}`, { cause: error });
 			}
@@ -361,7 +365,7 @@ function createRecordStore(dataDir, deps = {}) {
 					await guard.assertDirectory(join(dir, taskName));
 					fileNames = await fs.readdir(join(dir, taskName));
 				} catch (error) {
-					if (isEnoent$3(error)) continue;
+					if (isEnoent$4(error)) continue;
 					if (error instanceof CollaborationError) throw error;
 					throw new CollaborationError("IO_ERROR", `列举记录失败: ${taskName}`, { cause: error });
 				}
@@ -380,7 +384,7 @@ function createRecordStore(dataDir, deps = {}) {
 			return records;
 		},
 		async update(rootSessionId, taskId, recordId, patch) {
-			requireNonEmptyString(rootSessionId, "rootSessionId");
+			requireNonEmptyString$1(rootSessionId, "rootSessionId");
 			requireUuid(taskId, "taskId");
 			requireUuid(recordId, "recordId");
 			validatePatch(patch);
@@ -424,7 +428,7 @@ function createRecordStore(dataDir, deps = {}) {
 			});
 		},
 		async removeTask(rootSessionId, taskId) {
-			requireNonEmptyString(rootSessionId, "rootSessionId");
+			requireNonEmptyString$1(rootSessionId, "rootSessionId");
 			requireUuid(taskId, "taskId");
 			const dir = join(tasksDir(rootSessionId), taskId);
 			const path = recordPath(rootSessionId, taskId, taskId);
@@ -1560,7 +1564,7 @@ const HISTORICAL_PRESET_DESCRIPTIONS = {
 //#region src/collaboration/roles.ts
 const ROLE_EXT = ".md";
 const LEGACY_EXT = ".json";
-const NAMESPACE$2 = "collaboration";
+const NAMESPACE$3 = "collaboration";
 /** 名字长度上限。 */
 const NAME_MAX = 64;
 /** ID 长度上限（ID 是文件名主干）。 */
@@ -1569,7 +1573,7 @@ const ID_MAX = 64;
 const BACKUP_PREFIX = "roles.bak-";
 let tmpSeq$1 = 0;
 /** 生产用 node:fs/promises 适配器。 */
-function nodeFs$1() {
+function nodeFs$2() {
 	return {
 		mkdirp: async (dir) => {
 			await mkdir(dir, { recursive: true });
@@ -1582,7 +1586,7 @@ function nodeFs$1() {
 		lstat: (p) => lstat(p)
 	};
 }
-function isEnoent$2(error) {
+function isEnoent$3(error) {
 	return typeof error === "object" && error !== null && error.code === "ENOENT";
 }
 /**
@@ -1634,9 +1638,9 @@ function toTemplate(file) {
 }
 /** 创建 RoleStore。dataDir 为插件数据根，内部拼一次 collaboration 命名空间。 */
 function createRoleStore(dataDir, deps = {}) {
-	const base = join(dataDir, NAMESPACE$2);
+	const base = join(dataDir, NAMESPACE$3);
 	const rolesDir = join(base, "roles");
-	const fs = deps.fs ?? nodeFs$1();
+	const fs = deps.fs ?? nodeFs$2();
 	const now = deps.now ?? (() => Date.now());
 	const guard = new PathGuard(fs, base);
 	const rolePath = (id) => join(rolesDir, `${id}${ROLE_EXT}`);
@@ -1656,7 +1660,7 @@ function createRoleStore(dataDir, deps = {}) {
 		try {
 			text = await fs.readFile(path);
 		} catch (error) {
-			if (isEnoent$2(error)) throw new CollaborationError("NOT_FOUND", `角色模板不存在: ${path}`);
+			if (isEnoent$3(error)) throw new CollaborationError("NOT_FOUND", `角色模板不存在: ${path}`);
 			throw new CollaborationError("IO_ERROR", `角色模板读取失败: ${path}`, { cause: error });
 		}
 		const parsed = parseRoleDocument(base$1, text);
@@ -1685,7 +1689,7 @@ function createRoleStore(dataDir, deps = {}) {
 			await guard.assertDirectory(rolesDir);
 			names = await fs.readdir(rolesDir);
 		} catch (error) {
-			if (isEnoent$2(error)) return [];
+			if (isEnoent$3(error)) return [];
 			if (error instanceof CollaborationError) throw error;
 			throw new CollaborationError("IO_ERROR", "列举角色模板失败", { cause: error });
 		}
@@ -1698,7 +1702,7 @@ function createRoleStore(dataDir, deps = {}) {
 			try {
 				files.push(await readRoleFile(base$1));
 			} catch (error) {
-				if (isEnoent$2(error)) continue;
+				if (isEnoent$3(error)) continue;
 				const message = error instanceof Error ? error.message : String(error);
 				rememberProblem({
 					file: base$1,
@@ -1736,7 +1740,7 @@ function createRoleStore(dataDir, deps = {}) {
 		try {
 			existing = await fs.readdir(base);
 		} catch (error) {
-			if (!isEnoent$2(error)) throw new CollaborationError("IO_ERROR", `读取协作目录失败: ${base}`, { cause: error });
+			if (!isEnoent$3(error)) throw new CollaborationError("IO_ERROR", `读取协作目录失败: ${base}`, { cause: error });
 		}
 		const previous = existing.filter((name$1) => name$1.startsWith(BACKUP_PREFIX)).sort();
 		if (previous.length > 0) return join(base, previous[0]);
@@ -1833,7 +1837,7 @@ function createRoleStore(dataDir, deps = {}) {
 				await guard.assertDirectory(rolesDir);
 				names = await fs.readdir(rolesDir);
 			} catch (error) {
-				if (isEnoent$2(error)) return;
+				if (isEnoent$3(error)) return;
 				if (error instanceof CollaborationError) throw error;
 				throw new CollaborationError("IO_ERROR", "迁移旧角色时列举目录失败", { cause: error });
 			}
@@ -1875,7 +1879,7 @@ function createRoleStore(dataDir, deps = {}) {
 					await guard.assertDirectory(rolesDir);
 					names = await fs.readdir(rolesDir);
 				} catch (error) {
-					if (isEnoent$2(error)) return {
+					if (isEnoent$3(error)) return {
 						migrated: 0,
 						removed: 0
 					};
@@ -1952,6 +1956,85 @@ function createRoleStore(dataDir, deps = {}) {
 		}
 	};
 }
+function firstNonEmptyLine(description) {
+	for (const line of description.split("\n")) {
+		const trimmed = line.trim();
+		if (trimmed !== "") return trimmed;
+	}
+	return "";
+}
+/**
+* 同步读角色目录（readdirSync / readFileSync）：解析规则与异步 readAll 相同——
+* 单个坏文件跳过，目录不存在＝空清单，目录本身读失败（含符号链接目录）＝failed。
+*/
+function readRoleCatalogSync(dataDir) {
+	const base = join(dataDir, NAMESPACE$3);
+	const rolesDir = join(base, "roles");
+	try {
+		for (const dir of [base, rolesDir]) {
+			let stat$1;
+			try {
+				stat$1 = lstatSync(dir);
+			} catch (error) {
+				if (isEnoent$3(error)) break;
+				throw error;
+			}
+			if (stat$1.isSymbolicLink()) return {
+				status: "failed",
+				message: `角色目录不接受符号链接目录: ${dir}`
+			};
+		}
+		let names;
+		try {
+			names = readdirSync(rolesDir);
+		} catch (error) {
+			if (isEnoent$3(error)) return {
+				status: "ok",
+				entries: []
+			};
+			throw error;
+		}
+		const entries = [];
+		for (const filename of names) {
+			if (!filename.endsWith(ROLE_EXT)) continue;
+			const stem = filename.slice(0, -3);
+			if (stem === "") continue;
+			try {
+				const path = join(rolesDir, filename);
+				const stat$1 = lstatSync(path);
+				if (stat$1.isSymbolicLink() || !stat$1.isFile()) continue;
+				const parsed = parseRoleDocument(stem, readFileSync(path, "utf8"));
+				const name$1 = parsed.id !== void 0 && parsed.name !== void 0 ? parsed.name : stem;
+				entries.push({
+					name: name$1,
+					description: parsed.description,
+					summary: firstNonEmptyLine(parsed.description)
+				});
+			} catch {}
+		}
+		entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+		return {
+			status: "ok",
+			entries
+		};
+	} catch (error) {
+		return {
+			status: "failed",
+			message: error instanceof Error ? error.message : String(error)
+		};
+	}
+}
+/** 创建同步角色目录缓存（构造时同步读一次）。 */
+function createRoleCatalogCache(dataDir) {
+	let current = readRoleCatalogSync(dataDir);
+	return {
+		get: () => current,
+		refresh: () => {
+			current = readRoleCatalogSync(dataDir);
+			return current;
+		}
+	};
+}
 /**
 * 幂等种入预置角色，与被替换文本都精确比较：
 * - 按**名称**找已有角色（不论它的 ID）——迁移后 ID 变了也不会重复种入。
@@ -2020,59 +2103,19 @@ function createCollaborationRuntime(input = {}) {
 }
 
 //#endregion
-//#region src/collaboration/active-tasks.ts
-/** 「已报告」之外都算活跃。 */
-const REPORTED = "已报告";
-const DEFAULT_MAX_ACTIVE_TASKS = 5;
-function createActiveTaskCache(records, options = {}) {
-	const maxTasks = Number.isSafeInteger(options.maxTasks) && options.maxTasks > 0 ? options.maxTasks : DEFAULT_MAX_ACTIVE_TASKS;
-	const cache = /* @__PURE__ */ new Map();
-	async function refresh(rootSessionId) {
-		const tasks = (await records.list(rootSessionId, { kind: "task" })).filter((task) => task.workLabel !== REPORTED).sort((left, right) => left.createdAt - right.createdAt || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0)).slice(0, maxTasks);
-		const views = [];
-		for (const task of tasks) {
-			const assignments = await records.list(rootSessionId, {
-				taskId: task.taskId,
-				kind: "assignment"
-			});
-			const sessions = [];
-			for (const row of assignments) for (const link of row.sessions ?? []) sessions.push({
-				sessionId: link.sessionId,
-				label: link.label
-			});
-			views.push({
-				taskId: task.taskId,
-				title: task.title,
-				body: task.body,
-				workLabel: task.workLabel ?? "未标注",
-				sessions
-			});
-		}
-		cache.set(rootSessionId, views);
-		return views;
-	}
-	return {
-		get(rootSessionId) {
-			return cache.get(rootSessionId);
-		},
-		refresh
-	};
-}
-
-//#endregion
 //#region src/collaboration/role-duty.ts
 /** 协作命名空间（与 RecordStore/RoleStore 一致）。 */
-const NAMESPACE$1 = "collaboration";
+const NAMESPACE$2 = "collaboration";
 /** 会话绑定目录名（collaboration/sessions/）。 */
-const SESSIONS_DIR = "sessions";
+const SESSIONS_DIR$1 = "sessions";
 /** 绑定文件路径：会话 id 哈希做文件名（只用于文件名，不产生权限）。 */
 function bindingPath(dataDir, sessionId) {
-	return join(dataDir, NAMESPACE$1, SESSIONS_DIR, `${createHash("sha256").update(sessionId).digest("hex")}.json`);
+	return join(dataDir, NAMESPACE$2, SESSIONS_DIR$1, `${createHash("sha256").update(sessionId).digest("hex")}.json`);
 }
 function isNonEmptyString(value) {
 	return typeof value === "string" && value.trim() !== "";
 }
-function isEnoent$1(error) {
+function isEnoent$2(error) {
 	return typeof error === "object" && error !== null && error.code === "ENOENT";
 }
 /** 解析绑定文件正文：形状不对返回 undefined（文件在 ≠ 绑定可用，但**仍是子会话**）。 */
@@ -2103,7 +2146,7 @@ async function readBindingState(dataDir, sessionId) {
 	try {
 		text = await readFile(bindingPath(dataDir, sessionId), "utf8");
 	} catch (error) {
-		if (isEnoent$1(error)) return { kind: "root" };
+		if (isEnoent$2(error)) return { kind: "root" };
 		return { kind: "unknown" };
 	}
 	return {
@@ -2120,7 +2163,7 @@ function syncBindingKind(dataDir, sessionId) {
 		lstatSync(bindingPath(dataDir, sessionId));
 		return "child";
 	} catch (error) {
-		if (isEnoent$1(error)) return "root";
+		if (isEnoent$2(error)) return "root";
 		return "unknown";
 	}
 }
@@ -2158,7 +2201,7 @@ async function readBindingText(dataDir, sessionId) {
 	try {
 		return await readFile(bindingPath(dataDir, sessionId), "utf8");
 	} catch (error) {
-		if (isEnoent$1(error)) return void 0;
+		if (isEnoent$2(error)) return void 0;
 		throw error;
 	}
 }
@@ -2305,7 +2348,7 @@ function createRoleDutyService(deps) {
 				rootSessionId: input.rootSessionId,
 				taskId: input.taskId
 			}, null, 2);
-			await mkdir(join(deps.dataDir, NAMESPACE$1, SESSIONS_DIR), { recursive: true });
+			await mkdir(join(deps.dataDir, NAMESPACE$2, SESSIONS_DIR$1), { recursive: true });
 			await writeTextAtomic(bindingPath(deps.dataDir, input.sessionId), written);
 			ownBindings.set(input.sessionId, {
 				before: ownBindings.get(input.sessionId)?.before ?? before,
@@ -2329,7 +2372,7 @@ function createRoleDutyService(deps) {
 			try {
 				current = await readBindingText(deps.dataDir, sessionId);
 			} catch (error) {
-				if (!isEnoent$1(error)) throw error;
+				if (!isEnoent$2(error)) throw error;
 			}
 			if (current !== own.written) return;
 			if (own.before === void 0) await rm(bindingPath(deps.dataDir, sessionId), { force: true });
@@ -2342,6 +2385,19 @@ function createRoleDutyService(deps) {
 			const sync = syncBindingKind(deps.dataDir, sessionId);
 			if (sync !== "root") return sync;
 			return kinds.get(sessionId) === "child" ? "child" : "root";
+		},
+		binding(sessionId) {
+			const path = bindingPath(deps.dataDir, sessionId);
+			try {
+				lstatSync(path);
+			} catch {
+				return;
+			}
+			try {
+				return parseBinding(readFileSync(path, "utf8"));
+			} catch {
+				return;
+			}
 		},
 		rootSessionId(sessionId) {
 			return syncBindingRootSessionId(deps.dataDir, sessionId);
@@ -2385,7 +2441,7 @@ function createRoleDutyService(deps) {
 * 由宿主 DSH 配置，本层不新造网络或通信通道，只负责记录、记忆与通知规则文本。
 */
 /** 预设 persona 的兜底人设：一句中性身份，不承载协作规则。 */
-const personaPrompt = ["你是 DSH Router 协作环境中的一个会话：协作规则由协作上下文按会话注入（根会话得到 Router 手册，子会话得到自己的角色与职责），按注入的规则行事。"].join("\n");
+const personaPrompt = ["你是 DSH Router 协作环境中的一个会话：协作规则在本会话开始时已固定注入系统提示词（根会话得到 Router 手册与角色目录，子会话得到自己的角色与职责），按注入的规则行事。"].join("\n");
 /** Router 手册默认文本（Router 视角）。种文件与读失败兜底都用这一份。 */
 const routerPrompt = [
 	"你是轻量团队协作中的 Router 主会话——本会话直接担任主管：与用户交流、理解需求、组队、派发、",
@@ -2525,8 +2581,9 @@ const routerPrompt = [
 	"- 找茬员只读不改：产出带证据/位置的问题清单，区分阻断与非阻断，指出应返回哪个环节（设计 / 实现 / 测试 / 文档），修改交对应环节的实现方。",
 	"",
 	"## 上下文与自交接（自己交给自己，用 router_compact）",
-	"协作上下文段每一步都会把当前活跃任务（待处理/进行中/受阻）的完整描述注入给你，它不占你的历史、每步重渲染、原地替换；",
-	"已报告的任务不再注入，要用 router_record_list 查。任务描述写清楚就是给未来的自己留状态。",
+	"本会话的规则（Router 手册、角色目录、角色职责）在会话创建时就固定进系统提示词，之后不再每步重渲染；改规则只影响之后新开的会话，要让本会话生效请人在工作台刷新该会话的规则。",
+	"工作记录（task / assignment / report / summary）不自动注入上下文，要用 router_record_list / router_record_read 按需查询；任务描述写清楚就是给未来的自己留状态。",
+	"什么时候交接：阶段结束、进入新阶段、或上下文明显变长时再 router_compact，不要每一步都压。",
 	"",
 	"历史过长时自己交给自己，工具是 router_compact：它把此前的全部工作对话（含更早的交接单）一次性替换成一份**交接单**",
 	"（从工作记录生成：每条任务的状态、一句目标、子会话、最近报告；子任务挂在父任务下；",
@@ -2547,7 +2604,7 @@ const routerPrompt = [
 	"模型汇总交用户判断；没有额外系统完成协议。",
 	"",
 	"角色模板（专业类型）只是职责文本，帮助选择合适类型，不注册运行时预设、不含插件树。",
-	"简单任务（单步可完成、低风险）派单个对口角色直达，不硬拉团队；角色清单见协作上下文，详情用 router_role_read 查。",
+	"简单任务（单步可完成、低风险）派单个对口角色直达，不硬拉团队；角色清单见系统提示词里的角色目录或 router_role_list，详情用 router_role_read 查。",
 	"",
 	"边界：父子邻接关系与最大深度（maxdepth）由下层宿主 DSH 配置，不是本层授权的协作拓扑；",
 	"本层不新建网络或通信通道，只负责记录、记忆与通知。"
@@ -2582,7 +2639,7 @@ function extractFocusSection(text) {
 	return text.slice(start, end).replace(/\n+$/, "");
 }
 /** 协作命名空间（与 RecordStore/RoleStore 一致）。 */
-const NAMESPACE = "collaboration";
+const NAMESPACE$1 = "collaboration";
 /** 提示词目录名（collaboration/prompts/）。 */
 const PROMPTS_DIR = "prompts";
 /** 固定名文件名（collaboration/prompts/router.md）。 */
@@ -2591,12 +2648,12 @@ const PROMPTS_FILE = "router.md";
 const DEFAULT_TTL_MS = 1e4;
 /** Router 手册文件路径（dataDir 是插件数据根，内部拼 collaboration/prompts/）。 */
 function routerPromptPath(dataDir) {
-	return join(dataDir, NAMESPACE, PROMPTS_DIR, PROMPTS_FILE);
+	return join(dataDir, NAMESPACE$1, PROMPTS_DIR, PROMPTS_FILE);
 }
 function isErrno(error, code) {
 	return typeof error === "object" && error !== null && error.code === code;
 }
-function errorText(error) {
+function errorText$1(error) {
 	return error instanceof Error ? error.message : String(error);
 }
 /**
@@ -2607,7 +2664,7 @@ function errorText(error) {
 async function ensureRouterPromptFile(dataDir, defaultText = routerPrompt) {
 	const path = routerPromptPath(dataDir);
 	try {
-		await mkdir(join(dataDir, NAMESPACE, PROMPTS_DIR), { recursive: true });
+		await mkdir(join(dataDir, NAMESPACE$1, PROMPTS_DIR), { recursive: true });
 		await writeFile(path, defaultText, {
 			encoding: "utf8",
 			flag: "wx"
@@ -2624,7 +2681,7 @@ async function ensureRouterPromptFile(dataDir, defaultText = routerPrompt) {
 		return {
 			path,
 			created: false,
-			error: errorText(error)
+			error: errorText$1(error)
 		};
 	}
 }
@@ -2638,7 +2695,7 @@ async function saveRouterPrompt(dataDir, text) {
 	const path = routerPromptPath(dataDir);
 	const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
 	try {
-		await mkdir(join(dataDir, NAMESPACE, PROMPTS_DIR), { recursive: true });
+		await mkdir(join(dataDir, NAMESPACE$1, PROMPTS_DIR), { recursive: true });
 		await writeFile(tmp, text, { encoding: "utf8" });
 		await rename(tmp, path);
 	} catch (error) {
@@ -2685,7 +2742,7 @@ async function replaceLegacyFocusSection(dataDir, defaultText = routerPrompt) {
 		raw = await readFile(routerPromptPath(dataDir), "utf8");
 	} catch (error) {
 		if (isErrno(error, "ENOENT")) return { replaced: false };
-		console.warn(`[dsh-router] 读取 Router 手册失败，本次未做「聚焦」节替换（不改盘）：${errorText(error)}`);
+		console.warn(`[dsh-router] 读取 Router 手册失败，本次未做「聚焦」节替换（不改盘）：${errorText$1(error)}`);
 		return { replaced: false };
 	}
 	if (FOCUS_SECTION_NEW !== void 0 && raw.includes(FOCUS_SECTION_NEW)) return { replaced: false };
@@ -2697,6 +2754,60 @@ async function replaceLegacyFocusSection(dataDir, defaultText = routerPrompt) {
 	if (raw.includes(LEGACY_FOCUS_TITLE_LINE)) return {
 		replaced: false,
 		warning: "Router 手册「聚焦」一节被改过，本次未替换，请对照内置默认手动更新"
+	};
+	return { replaced: false };
+}
+/**
+* 旧「活跃任务每步注入」整段的原文（方案 B 之前的内置默认）。
+* 启动时对盘上文件做一次性替换：整段逐字命中才换成新段，其余字节一个不动。
+*/
+const LEGACY_ACTIVE_TASK_TITLE_LINE = "## 上下文与自交接（自己交给自己，用 router_compact）";
+const LEGACY_ACTIVE_TASK_START_MARK = "协作上下文段每一步都会把当前活跃任务";
+const LEGACY_ACTIVE_TASK_SECTION = [
+	LEGACY_ACTIVE_TASK_TITLE_LINE,
+	"协作上下文段每一步都会把当前活跃任务（待处理/进行中/受阻）的完整描述注入给你，它不占你的历史、每步重渲染、原地替换；",
+	"已报告的任务不再注入，要用 router_record_list 查。任务描述写清楚就是给未来的自己留状态。"
+].join("\n");
+/**
+* 新段：直接取自内置默认 prompt.ts 的对应块（标题行 + 紧随的非空行，到空行或下一个 `## ` 为止）。
+* 单一来源，避免抄两份漂移；只切这一块（不是整节全文），替换旧块时不会把后续段落重复一遍。
+*/
+function extractActiveTaskBlock(text) {
+	const start = text.indexOf(LEGACY_ACTIVE_TASK_TITLE_LINE);
+	if (start < 0) return void 0;
+	const block = [];
+	for (const line of text.slice(start).split("\n")) {
+		if (line.trim() === "") break;
+		if (block.length > 0 && line.startsWith("## ")) break;
+		block.push(line);
+	}
+	return block.join("\n");
+}
+extractActiveTaskBlock(routerPrompt);
+/**
+* 启动时一次性替换旧「活跃任务每步注入」段（方案 B，设计 §9）：
+* - 整段逐字命中 → 只替换这一整节（用内置默认的新节），其余字节不动；
+* - 能认出旧段开头（或旧标题仍在且含旧句）但整段没逐字命中 → 不改文件，warning 请人对照新默认手工改；
+* - 文件里已经没有这段（已是新节 / 用户删了）→ 不动、不报警。
+*/
+async function replaceLegacyActiveTaskSection(dataDir, defaultText = routerPrompt) {
+	let raw;
+	try {
+		raw = await readFile(routerPromptPath(dataDir), "utf8");
+	} catch (error) {
+		if (isErrno(error, "ENOENT")) return { replaced: false };
+		console.warn(`[dsh-router] 读取 Router 手册失败，本次未做「活跃任务」段替换（不改盘）：${errorText$1(error)}`);
+		return { replaced: false };
+	}
+	const newSection = extractActiveTaskBlock(defaultText);
+	if (newSection !== void 0 && raw.includes(newSection)) return { replaced: false };
+	if (raw.includes(LEGACY_ACTIVE_TASK_SECTION) && newSection !== void 0) {
+		await saveRouterPrompt(dataDir, raw.replace(LEGACY_ACTIVE_TASK_SECTION, newSection));
+		return { replaced: true };
+	}
+	if (raw.includes(LEGACY_ACTIVE_TASK_START_MARK)) return {
+		replaced: false,
+		warning: "Router 手册「活跃任务每步注入」一段被改过，本次未替换，请对照内置默认手动更新"
 	};
 	return { replaced: false };
 }
@@ -2743,6 +2854,724 @@ function createRouterPromptService(deps) {
 	};
 	service.refresh().catch(() => {});
 	return service;
+}
+
+//#endregion
+//#region src/collaboration/reasoning-effort.ts
+/** 已知强度档的排序权重（越小越靠前；未知档归到 MAX_KNOWN 之后保持声明序）。 */
+const EFFORT_ORDER = {
+	"none": 0,
+	"off": 0,
+	"关闭": 0,
+	"minimal": 1,
+	"low": 2,
+	"light": 2,
+	"medium": 3,
+	"high": 4,
+	"xhigh": 5,
+	"extra_high": 5,
+	"max": 6
+};
+const UNKNOWN_RANK = 7;
+/**
+* 取强度档名（去空白、小写）的排序权重。未知档返回 UNKNOWN_RANK。
+*/
+function effortRank(id) {
+	return EFFORT_ORDER[id.trim().toLowerCase()] ?? UNKNOWN_RANK;
+}
+/**
+* 从模型声明的推理强度列表里取中间档（设计 §5 纯函数）。
+*
+* 规则：去空白后按 `none/off < minimal < low/light < medium < high < xhigh/extra_high < max`
+* 排序；未知档名在已知之后保持声明顺序（稳定排序）；同 id 去重留首；
+* 取 `floor((n-1)/2)`（0 基）；空数组 → undefined。
+* 返回的是输入列表里的原始 id（不动大小写）。
+*/
+function pickMidReasoningEffort(ids) {
+	if (ids.length === 0) return void 0;
+	const seen = /* @__PURE__ */ new Set();
+	const deduped = [];
+	for (const id of ids) {
+		const key = id.trim().toLowerCase();
+		if (seen.has(key)) continue;
+		seen.add(key);
+		deduped.push(id);
+	}
+	if (deduped.length === 0) return void 0;
+	const sorted = [...deduped].sort((a, b) => {
+		return effortRank(a) - effortRank(b);
+	});
+	return sorted[Math.floor((sorted.length - 1) / 2)];
+}
+/** 查目录的超时（毫秒）：目录是辅助信息，不值得为它拖住派发。 */
+const LOOKUP_TIMEOUT_MS = 2e3;
+/**
+* 查一次确切路由元数据，带超时。超时/失败都算「读不到」（不抛给调用方）。
+* 竞速用的 promise 一律不 reject（错误先被吃掉再判），避免留下没人接的 rejection。
+*/
+async function lookupModelInfo(llm, provider, model, signal) {
+	const settled = llm.resolveModelInfo(provider, model, signal).then((value) => ({
+		ok: true,
+		value
+	}), (error) => ({
+		ok: false,
+		error
+	}));
+	let timer;
+	const expired = new Promise((resolve) => {
+		timer = setTimeout(() => resolve({
+			ok: false,
+			error: /* @__PURE__ */ new Error("model catalog lookup timed out")
+		}), LOOKUP_TIMEOUT_MS);
+		if (typeof timer.unref === "function") timer.unref();
+	});
+	try {
+		const result = await Promise.race([settled, expired]);
+		if (result.ok) return result.value;
+		throw result.error;
+	} finally {
+		if (timer !== void 0) clearTimeout(timer);
+	}
+}
+/**
+* 派发/回退要用的强度选项：查目录取该模型声明的档位列表 → `pickMidReasoningEffort` 取中间档。
+* 目录读不到（llm 缺席 / resolveModelInfo 抛错 / 超时 / 无 reasoning 段 / 空档位表）→ `undefined`
+* （调用方据此**不出现** `reasoningEffort` 键，按该模型/通道自己的默认走）。
+*
+* 返回的是模型自己声明的原 id（不动大小写），不是归一后的名字。
+*/
+async function childReasoningEffortOption(llm, candidate, signal) {
+	if (llm === void 0 || typeof llm.resolveModelInfo !== "function") return void 0;
+	let info;
+	try {
+		info = await lookupModelInfo(llm, candidate.provider, candidate.model, signal);
+	} catch {
+		return;
+	}
+	if (typeof info !== "object" || info === null) return void 0;
+	const reasoning = info.reasoning;
+	if (typeof reasoning !== "object" || reasoning === null) return void 0;
+	const efforts = reasoning.efforts;
+	if (!Array.isArray(efforts)) return void 0;
+	return pickMidReasoningEffort(efforts.map((entry) => typeof entry === "object" && entry !== null ? entry.id : void 0).filter((id) => typeof id === "string"));
+}
+
+//#endregion
+//#region src/collaboration/model-catalog.ts
+/** provider 是否在目录名单里（判定的第一步；带缓存的取数方也用它决定要不要继续查该 provider 的清单）。 */
+function providerListed(providers, provider) {
+	return providers !== void 0 && providers.some((item) => item?.id === provider);
+}
+/**
+* 判定核心（唯一口径）：拿**预取到的** providers / models 判 present / missing / unreadable。
+* modelListed 取完数据走它；dispatch.ts 的 filterByCatalog 带缓存逐候选调它——两处共用同一份
+* 判定，不各写一份。undefined = 那份数据没取到（抛错 / 非数组 / 挂起超时）→ 判不了 → unreadable。
+*/
+function judgeListed(providers, models, provider, model) {
+	if (!providerListed(providers, provider)) return "unreadable";
+	if (models === void 0) return "unreadable";
+	return models.some((item) => item?.id === model) ? "present" : "missing";
+}
+/** 取 provider 名单：抛错 / 非数组 → undefined（判不了）。 */
+async function fetchProviders(llm) {
+	try {
+		const listed = await llm.listProviders();
+		return Array.isArray(listed) ? listed : void 0;
+	} catch {
+		return;
+	}
+}
+/** 取某 provider 的模型清单：抛错 / 非数组 → undefined（判不了）。 */
+async function fetchModels(llm, provider) {
+	try {
+		const listed = await llm.listModels(provider);
+		return Array.isArray(listed) ? listed : void 0;
+	} catch {
+		return;
+	}
+}
+/**
+* 判定某个模型是否仍在宿主模型目录里。唯一口径，派发与失败回退共用。
+* 一次判一个、无缓存的调用方走这里；带缓存的调用方（dispatch.ts 的 filterByCatalog）
+* 预取 providers / models 后逐候选走 judgeListed——判定仍是这一份。
+*/
+async function modelListed(llm, provider, model) {
+	if (llm === void 0 || typeof llm.listProviders !== "function" || typeof llm.listModels !== "function") return "unreadable";
+	const providers = await fetchProviders(llm);
+	if (!providerListed(providers, provider)) return "unreadable";
+	return judgeListed(providers, await fetchModels(llm, provider), provider, model);
+}
+/**
+* 用宿主 llm 面现拼一份目录（sessionController 的目录面拿不到时的兜底）。
+*
+* 为什么不叠在 modelCatalog() 上做容错：目录面是**会话作用域**的服务，运行中换实例/短暂缺席
+* 都会让取用器返回 undefined（2026-12-09 现场：同一进程 11:14 起能派，11:32 起持续报「目录为空」）；
+* 而 llm 是全局服务，listProviders + listModels 就是目录的来源本身。取不到目录面时直接向它要，
+* 比等宿主把目录面还回来可靠。
+*
+* 形状与 modelCatalog() 的结果一致（groups / routableProviders），调用方 parseModelCatalog 可直接吃。
+* 单个 provider 的清单读失败只跳过它，不让整份目录失败。
+*/
+async function buildCatalogFromLlm(llm) {
+	const providers = await fetchProviders(llm);
+	if (providers === void 0) throw new Error("llm.listProviders returned no list");
+	const groups = [];
+	const routableProviders = [];
+	for (const provider of providers) {
+		const id = typeof provider?.id === "string" ? provider.id : void 0;
+		if (id === void 0 || id === "") continue;
+		routableProviders.push(id);
+		const models = await fetchModels(llm, id);
+		if (models === void 0) continue;
+		const named = models.flatMap((model) => {
+			const modelId = typeof model?.id === "string" ? model.id : void 0;
+			if (modelId === void 0 || modelId === "") return [];
+			return [{
+				id: modelId,
+				name: modelId
+			}];
+		});
+		if (named.length === 0) continue;
+		groups.push({
+			id,
+			name: id,
+			models: named
+		});
+	}
+	return {
+		groups,
+		routableProviders,
+		failures: []
+	};
+}
+
+//#endregion
+//#region src/collaboration/model-levels.ts
+/** 文件形状版本号。形状变了才升。 */
+const FILE_VERSION$2 = 1;
+/** 文件相对 base 目录的文件名（base 缺省 $DSH_HOME/model-levels，2026-12-09 起为跨插件唯一事实源）。 */
+const FILE_NAME = "levels.json";
+/** 文件锁过期判定：锁文件 mtime 超过此时长视为持有者已死，可清理接管。 */
+const LOCK_STALE_MS = 5e3;
+/** 抢锁重试窗口：超过后降级为无锁写（不阻塞写，极端并发下可能丢一条）。不小于 stale 阈值：活着的慢持有者（<5s）不该被绕过。 */
+const LOCK_RETRY_MS = 5e3;
+function sleep(ms) {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+/**
+* 文件级互斥：`<file>.lock`，open(...,'wx') 独占创建 + 短重试；锁文件 mtime 超过
+* LOCK_STALE_MS 视为 stale、清理后重试；重试窗口耗尽则降级为无锁执行（不阻塞写）。
+* 只在 atomicWrite 外层包一层（set 与 migrate 共用），不新开第二条写队列——
+* 同进程仍靠 enqueue 串行，跨实例（两个插件各持 store）靠这份锁互斥。
+*/
+async function withFileLock(fs, lockPath, task) {
+	const deadline = Date.now() + LOCK_RETRY_MS;
+	for (;;) {
+		let handle;
+		try {
+			handle = await open(lockPath, "wx");
+		} catch (error) {
+			if (error.code !== "EEXIST") throw error;
+			try {
+				const stat$1 = await stat(lockPath);
+				if (Date.now() - stat$1.mtimeMs > LOCK_STALE_MS) {
+					tmpSeq += 1;
+					const stalePath = `${lockPath}.stale-${Date.now()}-${process.pid}-${tmpSeq}`;
+					try {
+						await fs.rename(lockPath, stalePath);
+					} catch {
+						continue;
+					}
+					await fs.remove(stalePath).catch(() => {});
+					continue;
+				}
+			} catch {
+				continue;
+			}
+			if (Date.now() >= deadline) {
+				console.warn(`[router] 模型能力级别文件锁重试超时（> ${LOCK_RETRY_MS}ms），降级为无锁写: ${lockPath}`);
+				return await task();
+			}
+			await sleep(25);
+			continue;
+		}
+		try {
+			return await task();
+		} finally {
+			await handle.close().catch(() => {});
+			await fs.remove(lockPath).catch(() => {});
+		}
+	}
+}
+let tmpSeq = 0;
+/** 生产用 node:fs/promises 适配器（与 roles.ts 同款）。 */
+function nodeFs$1() {
+	return {
+		mkdirp: async (dir) => {
+			await mkdir(dir, { recursive: true });
+		},
+		readFile: (p) => readFile(p, "utf8"),
+		readdir: () => Promise.reject(/* @__PURE__ */ new Error("readdir 不支持")),
+		writeFile: (p, content) => writeFile(p, content, "utf8"),
+		rename: (from, to) => rename(from, to),
+		remove: (p) => rm(p, { force: true }),
+		lstat: (p) => lstat(p)
+	};
+}
+function isEnoent$1(error) {
+	return typeof error === "object" && error !== null && error.code === "ENOENT";
+}
+function isRecord$2(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+/** 校验一个 (provider, model) 对：去两端空白后非空、无空字节、无反斜杠、无超过 200 字符。允许正斜杠（OpenRouter 路由 id 如 openai/gpt-6.2-astra）。 */
+function validatePair(rawProvider, rawModel) {
+	if (typeof rawProvider !== "string" || typeof rawModel !== "string") return void 0;
+	const provider = rawProvider.trim();
+	const model = rawModel.trim();
+	if (provider === "" || model === "") return void 0;
+	if (provider.length > 200 || model.length > 200) return void 0;
+	if (provider.includes("\0") || model.includes("\0")) return void 0;
+	if (provider.includes("\\") || model.includes("\\")) return void 0;
+	return {
+		provider,
+		model
+	};
+}
+function isModelLevel(value) {
+	return value === "high" || value === "medium" || value === "low";
+}
+/**
+* 内置预填：只列高、低（中靠默认）。匹配口径：provider 精确、model 去空白后大小写不敏感。
+*
+* 每对的核实依据（2026-12-08 静态核实，对照各插件仓 cordis.patch.yml 的挂载行 models 白名单、
+* 目录源码兜底表，以及盘上的角色模板候选围栏；证据随对注明）：
+* - acp-zcode/glm-5.4：dsh-zcode/cordis.patch.yml 挂载行 models 只声明 GLM-5.3/GLM-5.3-Flash/
+*   GLM-5.2；glm-5.4 来自网关动态目录（models.ts 头注释实测到 glm-4.5 … glm-5.4）。
+*   —— 动态，实机核对。
+* - acp-acp-qwen-office/glm-5.4、glm-5.3：dsh-qwen-office/cordis.patch.yml 挂载行 models 白名单
+*   含 glm-5.4（第 46 行）、glm-5.3；FALLBACK_MODELS 两份都在。静态核实为真。
+*   注：step-5-preview 已从上游消失、不再列（qwen-office models.ts 头注释与 FALLBACK_MODELS
+*   均无），原预填表里的 step-5 对是幽灵对、已删。
+* - acp:acp-workbuddy/kimi-k3.1-pro：dsh-workbuddy/cordis.patch.yml 挂载行 models 白名单含
+*   kimi-k3.1-pro。静态核实为真。
+* - acp:acp-trae-cn/minimax-m4、acp:acp-trae-cn/glm-5.3：dsh-trae-cn/cordis.patch.yml 挂载行
+*   models: []（空占位，真实清单 entry 挂载时读 state.vscdb 覆盖，用 src/trae-cn/models.ts 的
+*   FALLBACK_MODELS 兜底）；FALLBACK_MODELS 含 minimax-m4、glm-5.3。静态核实为真。
+* - acp:acp-qoder-global/gmodel、acp:acp-qoder-global/kmodel_latest：qoder/cordis.patch.yml 挂载行 models
+*   白名单含 gmodel（GLM-5.3 x0.8，第 46 行）、kmodel_latest（Kimi-K3.1-Pro x1，第 67 行）。
+*   静态核实为真。别名换绑风险：上游把「最新/推荐」编成别名（gmodel→GLM-5.3、
+*   kmodel_latest→Kimi-K3.1-Pro；model-tiers.ts 头注释已记过），上游换绑会让预填静默
+*   错档——界面始终显示预填值、用户可覆盖，列为已知风险而非再加机制。
+* - acp:acp-qodercn/gmodel、acp:acp-qodercn/kmodel_latest：qodercn/cordis.patch.yml 挂载行
+*   models 白名单含 gmodel、kmodel_latest（第 103 行）。静态核实为真；别名换绑风险同 qoder。
+* - acp:acp-codex-global/gpt-6-astra：dsh-codex/cordis.patch.yml 挂载行 models 含 gpt-6-astra。
+*   静态核实为真。
+* - acp:grok-global/grok-4.7：dsh-grok/cordis.patch.yml 挂载行 models 第一条即 grok-4.7。
+*   静态核实为真。
+* - acp:opencode-global/step-5、gemini-4-argon、hy4：dsh-opencode/cordis.patch.yml 只声明
+*   presetId、无静态 models 白名单（官方全量清单动态拉取）。仓内快照文档
+*   （docs/opencode-go-models.snapshot.json）含 step-5-preview、gemini-4-argon、hy4 ——
+*   —— 动态，实机核对。
+* - iquest/IQuest-Q1：桌面 profile 直连模型（~/.dsh/profiles/desktop/cordis.patch.yml 与
+*   superpowers 预设用 iquest/IQuest-Q1，大小写并存）；宿主 apikey 型 provider，不在任何
+*   插件挂载行里。静态核实为真（以桌面 profile 为源）。
+* - acp:acp-qwen-office/qwen4-max：qwen-office/cordis.patch.yml 挂载行 models 含 qwen4-max。
+*   静态核实为真。
+* - acp:acp-trae-cn/mimo-v2.6-pro：trae-cn FALLBACK_MODELS 含 mimo-v2.6-pro。静态核实为真。
+* - acp:acp-workbuddy/mimo-v2.6-pro、acp:acp-workbuddy/hy4std：workbuddy/cordis.patch.yml 挂载行
+*   models 白名单含 mimo-v2.6-pro、hy4std（第 36 行；WorkBuddy 的 Hy4 即 hy4std，用户原话
+*   「hy=hy4」）。hy4free 不在昨天的池里 → 默认中。静态核实为真。
+* - acp:acp-qodercn/jmodel、qmodel_latest：qodercn/cordis.patch.yml 挂载行 models 含 jmodel
+*   （Step-5-Preview）、qmodel_latest（Qwen4-Max）。静态核实为真。
+*/
+const PRESET_MODEL_LEVELS = {
+	high: [
+		["acp:acp-zcode", "GLM-5.3"],
+		["acp:acp-zcode", "glm-5.4"],
+		["acp:acp-qwen-office", "glm-5.3"],
+		["acp:acp-qwen-office", "glm-5.4"],
+		["acp:acp-workbuddy", "glm-5.3"],
+		["acp:acp-workbuddy", "kimi-k3.1-pro"],
+		["acp:acp-trae-cn", "glm-5.3"],
+		["acp:acp-trae-cn", "minimax-m4"],
+		["acp:acp-qoder-global", "gmodel"],
+		["acp:acp-qoder-global", "kmodel_latest"],
+		["acp:acp-qodercn", "gmodel"],
+		["acp:acp-qodercn", "kmodel_latest"],
+		["acp:acp-codex-global", "gpt-6-astra"],
+		["acp:acp-codex-global", "gpt-6.2-astra"],
+		["acp:grok-global", "grok-4.7"],
+		["acp:acp-qwen-office", "kimi-k3.1-pro"],
+		["acp:acp-trae-cn", "kimi-k3.1-pro"],
+		["acp:opencode-global", "kimi-k3.1-pro"],
+		["acp:acp-openrouter", "moonshotai/kimi-k3.1-pro"],
+		["acp:opencode-global", "glm-5.3"],
+		["acp:opencode-global", "glm-5.4"],
+		["acp:acp-openrouter", "z-ai/glm-5.3"],
+		["acp:acp-qwen-office", "minimax-m4"],
+		["acp:acp-minimax", "MiniMax-M4"],
+		["acp:opencode-global", "minimax-m4"],
+		["acp:opencode-global", "grok-4.7"],
+		["acp:acp-openrouter", "x-ai/grok-4.7"],
+		["acp:acp-openrouter", "openai/gpt-6.2-astra"]
+	],
+	low: [
+		["acp:opencode-global", "gemini-4-argon"],
+		["acp:opencode-global", "hy4"],
+		["acp:acp-qwen-office", "qwen4-max"],
+		["acp:acp-trae-cn", "mimo-v2.6-pro"],
+		["acp:acp-trae-cn", "qwen4-max"],
+		["acp:acp-workbuddy", "mimo-v2.6-pro"],
+		["acp:acp-workbuddy", "mimo-flash"],
+		["acp:opencode-global", "mimo-flash"],
+		["acp:acp-workbuddy", "hy4std"],
+		["acp:acp-qodercn", "qmodel_latest"],
+		["acp:opencode-global", "qwen4-max"],
+		["acp:acp-openrouter", "qwen/qwen4-max"],
+		["acp:opencode-global", "mimo-v2.6-pro"],
+		["acp:acp-openrouter", "xiaomi/mimo-v2.6-pro"],
+		["acp:acp-openrouter", "tencent/hy4"]
+	]
+};
+/** 预填索引（进程内常量，启动时建一次）：provider → 小写 model → 级别。 */
+const PRESET_INDEX = (() => {
+	const byProvider = /* @__PURE__ */ new Map();
+	for (const [level, pairs] of Object.entries(PRESET_MODEL_LEVELS)) for (const [provider, model] of pairs) {
+		let byModel = byProvider.get(provider);
+		if (byModel === void 0) {
+			byModel = /* @__PURE__ */ new Map();
+			byProvider.set(provider, byModel);
+		}
+		byModel.set(model.trim().toLowerCase(), level);
+	}
+	return byProvider;
+})();
+/**
+* 「模型 → 级别」全局索引（按小写 model id 归并）。
+*
+* 为什么要有它：级别是对**模型**的判断，不是对「某家 provider 的某个模型」的判断。
+* 同一个模型出现在多家 provider 下（kimi-k3.1-pro 在千问办公/WorkBuddy/Trae/OpenCode 都有）
+* 时，用户看到的选择器不该一家显示「高」、另一家显示「中」。预填对负责「这家有没有这个模型」，
+* 这张表负责「这个模型该是哪一档」——对表里没有列到的 provider 也回落到同一档。
+*
+* 同 id 配了两个不同档位就是数据写错了，这里保持先出现者并留断言在测试里钉住，不静默改档。
+*/
+const MODEL_INDEX = (() => {
+	const byModel = /* @__PURE__ */ new Map();
+	for (const [level, pairs] of Object.entries(PRESET_MODEL_LEVELS)) for (const [, model] of pairs) {
+		const key = model.trim().toLowerCase();
+		if (!byModel.has(key)) byModel.set(key, level);
+	}
+	return byModel;
+})();
+/** 预填级别查询（派发与面板用）：某 (provider, model) 的预填级别；provider 精确、model 大小写不敏感。 */
+function presetLevel(provider, model) {
+	const key = model.trim().toLowerCase();
+	const hit = PRESET_INDEX.get(provider)?.get(key);
+	if (hit !== void 0) return hit;
+	return MODEL_INDEX.get(key);
+}
+/** 模型级标签的保留 provider 键：一条记录代表「这个模型」，与哪家 provider 提供它无关。 */
+const MODEL_WIDE_PROVIDER = "*";
+/** 规范化后的模型键（去空白 + 小写）：级别是模型的属性，大小写不该分裂成两条。 */
+function modelKey(model) {
+	return model.trim().toLowerCase();
+}
+/** 校验并归一化文件形状；不合法抛 CollaborationError('CORRUPT_RECORD')。 */
+function parseFile$1(text) {
+	let parsed;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		throw new CollaborationError("CORRUPT_RECORD", "标签文件不是合法 JSON");
+	}
+	if (!isRecord$2(parsed)) throw new CollaborationError("CORRUPT_RECORD", "标签文件不是对象");
+	if (parsed["version"] !== FILE_VERSION$2) throw new CollaborationError("CORRUPT_RECORD", `标签文件版本不是 ${FILE_VERSION$2}`);
+	const levels = parsed["levels"];
+	if (!isRecord$2(levels)) throw new CollaborationError("CORRUPT_RECORD", "标签文件的 levels 不是对象");
+	const normalized = Object.create(null);
+	for (const [rawProvider, models] of Object.entries(levels)) {
+		const pair = validatePair(rawProvider, rawProvider);
+		if (pair === void 0) throw new CollaborationError("CORRUPT_RECORD", `标签文件提供方名非法: ${rawProvider}`);
+		if (!isRecord$2(models)) throw new CollaborationError("CORRUPT_RECORD", `标签文件 ${rawProvider} 下的模型表不是对象`);
+		const table = Object.create(null);
+		for (const [rawModel, level] of Object.entries(models)) {
+			const entry = validatePair(pair.provider, rawModel);
+			if (entry === void 0) throw new CollaborationError("CORRUPT_RECORD", `标签文件模型名非法: ${rawProvider}/${rawModel}`);
+			if (!isModelLevel(level)) throw new CollaborationError("CORRUPT_RECORD", `标签文件级别不在枚举: ${rawProvider}/${rawModel}`);
+			table[entry.model] = level;
+		}
+		if (Object.keys(table).length > 0) normalized[pair.provider] = table;
+	}
+	return {
+		version: FILE_VERSION$2,
+		levels: normalized
+	};
+}
+/** 序列化：按 provider、model 排序，同一份内容永远同一份字节。 */
+function serializeFile$1(file) {
+	const levels = Object.create(null);
+	for (const provider of Object.keys(file.levels).sort()) {
+		const table = file.levels[provider];
+		if (table === void 0) continue;
+		const sorted = Object.create(null);
+		for (const model of Object.keys(table).sort()) {
+			const level = table[model];
+			if (level !== void 0) sorted[model] = level;
+		}
+		if (Object.keys(sorted).length > 0) levels[provider] = sorted;
+	}
+	return `${JSON.stringify({
+		version: FILE_VERSION$2,
+		levels
+	}, null, 2)}\n`;
+}
+/** 原子写主体（不加锁）：同目录临时文件 → rename 覆盖；失败删临时文件、旧文件不动（照 roles.ts）。 */
+async function writeFileAtomic(fs, target, content) {
+	const tmp = `${target}.tmp-${process.pid}-${++tmpSeq}`;
+	try {
+		await fs.mkdirp(join(target, ".."));
+		await fs.writeFile(tmp, content);
+		await fs.rename(tmp, target);
+	} catch (error) {
+		await fs.remove(tmp).catch(() => {});
+		throw new CollaborationError("IO_ERROR", `写入失败: ${target}`, { cause: error });
+	}
+}
+/** 原子写：先建父目录，再在文件锁（<target>.lock）内做原子覆盖——跨实例写互斥；锁不可得时降级为无锁写。 */
+async function atomicWrite(fs, target, content) {
+	await fs.mkdirp(join(target, ".."));
+	await withFileLock(fs, `${target}.lock`, () => writeFileAtomic(fs, target, content));
+}
+/** 把读到的显式表拍平成按 provider、model 排序的条目列表。 */
+function flatten(levels) {
+	const out = [];
+	for (const provider of Object.keys(levels).sort()) {
+		const table = levels[provider];
+		for (const model of Object.keys(table).sort()) out.push({
+			provider,
+			model,
+			level: table[model],
+			source: "explicit"
+		});
+	}
+	return out;
+}
+/**
+* 创建模型级别存储。base 是落盘目录（缺省调用方传 $DSH_HOME/model-levels——2026-12-09 起的
+* 跨插件唯一事实源，与 dsh-model-levels 插件同一文件）；legacyPaths 是迁移来源（按序取第一个
+* 可读的，只读不删），由调用方按旧落点拼绝对路径传入，缺省无。
+*/
+function createModelLevelsStore(base, deps = {}) {
+	const path = join(base, FILE_NAME);
+	const legacyPaths = deps.legacyPaths ?? [];
+	const fs = deps.fs ?? nodeFs$1();
+	const guard = new PathGuard(fs, base);
+	/** 进程内写队列：完整写操作从调用入口排队，按提交顺序而非 IO 完成时刻排序。 */
+	let writeChain = Promise.resolve();
+	const enqueue = (task) => {
+		const run = writeChain.then(task, task);
+		writeChain = run.then(() => void 0, () => void 0);
+		return run;
+	};
+	/** 进程内告警一次（损坏按空表继续，不抛、不挡派发）。 */
+	let warnedCorrupt = false;
+	let warnedIo = false;
+	return {
+		path,
+		async migrate() {
+			await enqueue(async () => {
+				try {
+					try {
+						await guard.assertRegularFile(path, "模型能力级别文件");
+						return;
+					} catch (error) {
+						if (!(error instanceof CollaborationError)) return;
+						if (error.code !== "NOT_FOUND") return;
+					}
+					for (const legacy of legacyPaths) {
+						let text;
+						try {
+							text = await fs.readFile(legacy);
+						} catch {
+							continue;
+						}
+						try {
+							await guard.assertDirChain(path);
+							await atomicWrite(fs, path, text);
+						} catch {}
+						return;
+					}
+				} catch {}
+			});
+		},
+		async read() {
+			try {
+				await guard.assertDirChain(path);
+				await guard.assertRegularFile(path, "模型能力级别文件");
+				const text = await fs.readFile(path);
+				try {
+					return {
+						entries: flatten(parseFile$1(text).levels),
+						path
+					};
+				} catch (error) {
+					if (error instanceof CollaborationError && error.code === "CORRUPT_RECORD") {
+						if (!warnedCorrupt) {
+							warnedCorrupt = true;
+							console.warn(`[dsh-router] 模型能力级别文件损坏，按空表继续（用户显式标签暂不生效）: ${path}（${error.message}）`);
+						}
+						return {
+							entries: [],
+							problem: "corrupt",
+							path
+						};
+					}
+					throw error;
+				}
+			} catch (error) {
+				if (error instanceof CollaborationError) {
+					if (error.code === "NOT_FOUND") return {
+						entries: [],
+						path
+					};
+					if (error.code === "CORRUPT_RECORD") {
+						if (!warnedCorrupt) {
+							warnedCorrupt = true;
+							console.warn(`[dsh-router] 模型能力级别文件损坏，按空表继续（用户显式标签暂不生效）: ${path}（${error.message}）`);
+						}
+						return {
+							entries: [],
+							problem: "corrupt",
+							path
+						};
+					}
+					if (error.code === "INVALID_INPUT") {
+						const ioReason$2 = error.message;
+						if (!warnedIo) {
+							warnedIo = true;
+							console.warn(`[dsh-router] 模型能力级别文件不可读（io），按空表继续: ${path}（${ioReason$2}）`);
+						}
+						return {
+							entries: [],
+							problemIo: "io",
+							ioReason: ioReason$2,
+							path
+						};
+					}
+					const ioReason$1 = error instanceof Error ? error.message : String(error);
+					if (!warnedIo) {
+						warnedIo = true;
+						console.warn(`[dsh-router] 模型能力级别文件不可读（io），按空表继续: ${path}（${ioReason$1}）`);
+					}
+					return {
+						entries: [],
+						problemIo: "io",
+						ioReason: ioReason$1,
+						path
+					};
+				}
+				if (isEnoent$1(error)) return {
+					entries: [],
+					path
+				};
+				const ioReason = error instanceof Error ? error.message : String(error);
+				if (!warnedIo) {
+					warnedIo = true;
+					console.warn(`[dsh-router] 模型能力级别文件不可读（io），按空表继续: ${path}（${ioReason}）`);
+				}
+				return {
+					entries: [],
+					problemIo: "io",
+					ioReason,
+					path
+				};
+			}
+		},
+		async set(input) {
+			const pair = validatePair(input.provider, input.model);
+			if (pair === void 0) throw new CollaborationError("INVALID_INPUT", "提供方或模型名非法（空、超 200 字符或含路径分隔符）");
+			if (input.level !== null && !isModelLevel(input.level)) throw new CollaborationError("INVALID_INPUT", `级别不在枚举: ${String(input.level)}`);
+			return enqueue(async () => {
+				await fs.mkdirp(join(path, ".."));
+				return withFileLock(fs, `${path}.lock`, async () => {
+					const current = await this.read();
+					if (current.problem === "corrupt") throw new CollaborationError("CORRUPT_RECORD", `模型能力级别文件已损坏，拒绝写入以免覆盖: ${path}（删除该文件即可恢复）`);
+					if (current.problemIo === "io") throw new CollaborationError("IO_ERROR", `模型能力级别文件不可读，拒绝写入: ${path}${current.ioReason === void 0 ? "" : `（${current.ioReason}）`}`);
+					const levels = Object.create(null);
+					for (const entry of current.entries) {
+						let table = levels[entry.provider];
+						if (table === void 0) {
+							table = Object.create(null);
+							levels[entry.provider] = table;
+						}
+						table[entry.model] = entry.level;
+					}
+					if (pair.provider === MODEL_WIDE_PROVIDER) {
+						const key = modelKey(pair.model);
+						const wide = levels[MODEL_WIDE_PROVIDER];
+						if (wide !== void 0) {
+							for (const model of Object.keys(wide)) if (model !== pair.model && modelKey(model) === key) delete wide[model];
+						}
+						for (const provider of Object.keys(levels)) {
+							if (provider === MODEL_WIDE_PROVIDER) continue;
+							const table = levels[provider];
+							for (const model of Object.keys(table)) if (modelKey(model) === key || model === pair.model) delete table[model];
+							if (Object.keys(table).length === 0) delete levels[provider];
+						}
+					}
+					if (input.level === null) {
+						const table = levels[pair.provider];
+						if (table !== void 0) {
+							delete table[pair.model];
+							if (Object.keys(table).length === 0) delete levels[pair.provider];
+						}
+					} else {
+						let table = levels[pair.provider];
+						if (table === void 0) {
+							table = Object.create(null);
+							levels[pair.provider] = table;
+						}
+						table[pair.model] = input.level;
+					}
+					const file = {
+						version: FILE_VERSION$2,
+						levels
+					};
+					await guard.assertDirChain(path);
+					await fs.mkdirp(join(path, ".."));
+					await writeFileAtomic(fs, path, serializeFile$1(file));
+					return {
+						entry: effectiveLevelOf(pair.provider, pair.model, input.level),
+						file
+					};
+				});
+			});
+		}
+	};
+}
+/** 生效级别纯函数：显式标签 > 预填 > 默认 medium。 */
+function effectiveLevelOf(provider, model, explicit) {
+	if (explicit !== null && explicit !== void 0) return {
+		provider,
+		model,
+		level: explicit,
+		source: "explicit"
+	};
+	const preset = presetLevel(provider, model);
+	if (preset !== void 0) return {
+		provider,
+		model,
+		level: preset,
+		source: "preset"
+	};
+	return {
+		provider,
+		model,
+		level: "medium",
+		source: "default"
+	};
 }
 
 //#endregion
@@ -3009,191 +3838,815 @@ function formatBreakerLine(provider, model, state) {
 }
 
 //#endregion
-//#region src/collaboration/reasoning-effort.ts
-/** 已知强度档的排序权重（越小越靠前；未知档归到 MAX_KNOWN 之后保持声明序）。 */
-const EFFORT_ORDER = {
-	"none": 0,
-	"off": 0,
-	"关闭": 0,
-	"minimal": 1,
-	"low": 2,
-	"light": 2,
-	"medium": 3,
-	"high": 4,
-	"xhigh": 5,
-	"extra_high": 5,
-	"max": 6
+//#region src/collaboration/dispatch.ts
+/** 宿主 dsh-subagent.startActivation 内部第一行就 spec.signal.throwIfAborted()（非可选，
+*  0.2.1 与 0.2.2 皆然），缺 signal 直接 TypeError。优先用调用方 turn 的 exec.signal；
+*  缺席时兜底插件级 controller（同 agent-kernel D2），保证任何宿主下都传真实 AbortSignal。 */
+const dispatchLifetime = new AbortController();
+
+//#endregion
+//#region src/collaboration/tools.ts
+const RECORD_KINDS = [
+	"task",
+	"assignment",
+	"report",
+	"summary"
+];
+const WORK_LABELS = [
+	"待处理",
+	"进行中",
+	"受阻",
+	"已报告"
+];
+/** 关联会话条目（sessions 元素）。 */
+const SESSION_LINK_SCHEMA = {
+	type: "object",
+	additionalProperties: false,
+	properties: {
+		sessionId: {
+			type: "string",
+			description: "关联会话 ID"
+		},
+		label: {
+			type: "string",
+			description: "展示标签"
+		}
+	},
+	required: ["sessionId", "label"]
 };
-const UNKNOWN_RANK = 7;
-/**
-* 取强度档名（去空白、小写）的排序权重。未知档返回 UNKNOWN_RANK。
-*/
-function effortRank(id) {
-	return EFFORT_ORDER[id.trim().toLowerCase()] ?? UNKNOWN_RANK;
+/** 成果引用条目（artifacts 元素）。 */
+const ARTIFACT_REF_SCHEMA = {
+	type: "object",
+	additionalProperties: false,
+	properties: {
+		location: {
+			type: "string",
+			description: "成果位置"
+		},
+		label: {
+			type: "string",
+			description: "展示标签"
+		}
+	},
+	required: ["location", "label"]
+};
+/** 工作记录本体的 schema（存储返回值里 record 的形状）。 */
+const RECORD_SCHEMA = {
+	type: "object",
+	additionalProperties: false,
+	properties: {
+		id: {
+			type: "string",
+			description: "记录编号"
+		},
+		taskId: {
+			type: "string",
+			description: "归属任务 ID"
+		},
+		rootSessionId: {
+			type: "string",
+			description: "根会话 ID"
+		},
+		kind: {
+			type: "string",
+			enum: [...RECORD_KINDS],
+			description: "记录种类"
+		},
+		title: {
+			type: "string",
+			description: "标题"
+		},
+		body: {
+			type: "string",
+			description: "正文"
+		},
+		workLabel: {
+			type: "string",
+			enum: [...WORK_LABELS],
+			description: "工作标签"
+		},
+		parentRecordId: {
+			type: "string",
+			description: "父记录编号"
+		},
+		sessions: {
+			type: "array",
+			description: "关联会话",
+			items: SESSION_LINK_SCHEMA
+		},
+		artifacts: {
+			type: "array",
+			description: "成果引用",
+			items: ARTIFACT_REF_SCHEMA
+		},
+		createdAt: {
+			type: "number",
+			description: "创建时间戳"
+		},
+		updatedAt: {
+			type: "number",
+			description: "更新时间戳"
+		}
+	},
+	required: [
+		"id",
+		"taskId",
+		"rootSessionId",
+		"kind",
+		"title",
+		"body",
+		"createdAt",
+		"updatedAt"
+	]
+};
+/** 固定工具名（注册与上下文共用的基准顺序；router_open_session 视依赖注入情况注册，见 buildCollaborationTools）。 */
+const COLLABORATION_TOOL_NAMES = [
+	"router_dispatch",
+	"router_record_create",
+	"router_record_read",
+	"router_record_list",
+	"router_record_update",
+	"router_role_list",
+	"router_role_read",
+	"router_role_save",
+	"router_open_session",
+	"router_compact"
+];
+
+//#endregion
+//#region src/collaboration/context.ts
+/** 协作目录名（与 RecordStore/RoleStore 的命名空间一致；只拼一次）。 */
+const COLLABORATION_DIR = "collaboration";
+/** 规则快照不可用时的固定句（缺 agent.id、快照损坏且无内存、懒生成失败都用它）。 */
+const UNAVAILABLE_RULES_NOTE = "规则快照不可用，用工具查记录。";
+/** 根会话快照里的工具用法与规则更新说明（纯静态，逐字稳定）。 */
+const RULES_TOOL_USAGE_HEADING = "## 工具用法与规则更新";
+const RULES_TOOL_USAGE_LINES = ["- 工作记录（task / assignment / report / summary）不自动注入上下文；查记录用 router_record_list / router_record_read，派发用 router_dispatch，交接用 router_compact（阶段结束、进入新阶段或上下文明显变长时再调）。", "- 规则（Router 手册、角色目录、角色职责）在本会话创建时固定进系统提示词；改规则只影响之后新开的会话。要让本会话生效，请人在工作台刷新该会话的规则（POST /router/collaboration/session-rules/refresh）。"].join("\n");
+/** 非空字符串校验（坏入参直接拒绝，不产出误导文本）。 */
+function requireNonEmptyString(value, what) {
+	if (typeof value !== "string" || value.length === 0) throw new CollaborationError("INVALID_INPUT", `${what} 必须是非空字符串`);
+	return value;
+}
+/** 规则快照不可用时的固定常量文本（协作目录 + 固定句）。 */
+function unavailableRulesText(dataDir) {
+	return [
+		"协作记录目录：" + (typeof dataDir === "string" && dataDir !== "" ? join(dataDir, COLLABORATION_DIR) : "collaboration"),
+		"所有工作记录与角色模板都存在该目录下的 JSON 文件里，文件是唯一事实源。",
+		UNAVAILABLE_RULES_NOTE
+	].join("\n");
 }
 /**
-* 从模型声明的推理强度列表里取中间档（设计 §5 纯函数）。
+* 构建协作规则快照正文。纯函数：相同入参恒等输出。
 *
-* 规则：去空白后按 `none/off < minimal < low/light < medium < high < xhigh/extra_high < max`
-* 排序；未知档名在已知之后保持声明顺序（稳定排序）；同 id 去重留首；
-* 取 `floor((n-1)/2)`（0 基）；空数组 → undefined。
-* 返回的是输入列表里的原始 id（不动大小写）。
+* 根会话与子会话的正文不同（由 sessionKind 决定）；不再渲染活跃任务段。
 */
-function pickMidReasoningEffort(ids) {
-	if (ids.length === 0) return void 0;
-	const seen = /* @__PURE__ */ new Set();
-	const deduped = [];
-	for (const id of ids) {
-		const key = id.trim().toLowerCase();
-		if (seen.has(key)) continue;
-		seen.add(key);
-		deduped.push(id);
-	}
-	if (deduped.length === 0) return void 0;
-	const sorted = [...deduped].sort((a, b) => {
-		return effortRank(a) - effortRank(b);
-	});
-	return sorted[Math.floor((sorted.length - 1) / 2)];
-}
-/** 查目录的超时（毫秒）：目录是辅助信息，不值得为它拖住派发。 */
-const LOOKUP_TIMEOUT_MS = 2e3;
-/**
-* 查一次确切路由元数据，带超时。超时/失败都算「读不到」（不抛给调用方）。
-* 竞速用的 promise 一律不 reject（错误先被吃掉再判），避免留下没人接的 rejection。
-*/
-async function lookupModelInfo(llm, provider, model, signal) {
-	const settled = llm.resolveModelInfo(provider, model, signal).then((value) => ({
-		ok: true,
-		value
-	}), (error) => ({
-		ok: false,
-		error
-	}));
-	let timer;
-	const expired = new Promise((resolve) => {
-		timer = setTimeout(() => resolve({
-			ok: false,
-			error: /* @__PURE__ */ new Error("model catalog lookup timed out")
-		}), LOOKUP_TIMEOUT_MS);
-		if (typeof timer.unref === "function") timer.unref();
-	});
-	try {
-		const result = await Promise.race([settled, expired]);
-		if (result.ok) return result.value;
-		throw result.error;
-	} finally {
-		if (timer !== void 0) clearTimeout(timer);
-	}
+function buildCollaborationContext(input) {
+	if (typeof input !== "object" || input === null || Array.isArray(input)) throw new CollaborationError("INVALID_INPUT", "input 必须是对象");
+	const sessionId = requireNonEmptyString(input.sessionId, "sessionId");
+	const collaborationDir = join(requireNonEmptyString(input.dataDir, "dataDir"), COLLABORATION_DIR);
+	const toolList = COLLABORATION_TOOL_NAMES.join(", ");
+	const isChild = input.sessionKind === "child";
+	const lines = [
+		personaPrompt,
+		"",
+		"协作记录目录：" + collaborationDir,
+		"所有工作记录与角色模板都存在该目录下的 JSON 文件里，文件是唯一事实源。",
+		"",
+		"可用的协作工具（共 " + String(COLLABORATION_TOOL_NAMES.length) + " 个）：" + toolList,
+		"记录种类：task（任务说明）、assignment（分工记录）、report（工作报告）、summary（汇总报告）。",
+		"",
+		"当前会话 ID：" + sessionId,
+		...renderRootSessionInfo(input)
+	];
+	if (isChild) lines.push("", ...renderRoleSection(input), ...renderChildProtocol(input));
+	else lines.push("", ...renderRoleSection(input), ...renderRoles(input.roles, input.roleCatalogFailed), "", RULES_TOOL_USAGE_HEADING, RULES_TOOL_USAGE_LINES);
+	while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+	return lines.join("\n");
 }
 /**
-* 派发/回退要用的强度选项：查目录取该模型声明的档位列表 → `pickMidReasoningEffort` 取中间档。
-* 目录读不到（llm 缺席 / resolveModelInfo 抛错 / 超时 / 无 reasoning 段 / 空档位表）→ `undefined`
-* （调用方据此**不出现** `reasoningEffort` 键，按该模型/通道自己的默认走）。
-*
-* 返回的是模型自己声明的原 id（不动大小写），不是归一后的名字。
+* 根会话信息段（按会话种类，宁缺勿错，绝不臆造根）：
+* - 'child' 且拿到 rootSessionId → 注入真值；
+* - 'root' → 注入「rootSessionId = 本会话 ID」；
+* - 'unknown' / child 但 root 取不到 → 保留「向上级询问」的纪律。
 */
-async function childReasoningEffortOption(llm, candidate, signal) {
-	if (llm === void 0 || typeof llm.resolveModelInfo !== "function") return void 0;
-	let info;
-	try {
-		info = await lookupModelInfo(llm, candidate.provider, candidate.model, signal);
-	} catch {
-		return;
+function renderRootSessionInfo(input) {
+	if (input.sessionKind === "root") return [`你是本任务树的根会话：rootSessionId = 本会话 ID（${input.sessionId}）。保存工作记录时用它做 rootSessionId。`];
+	if (input.sessionKind === "child" && typeof input.rootSessionId === "string" && input.rootSessionId !== "") return [`根会话（rootSessionId）：${input.rootSessionId}（你的根；本会话 ID：${input.sessionId}）`];
+	return [
+		"根会话（rootSessionId）必须由父级会话随每次操作显式传入；",
+		"如果你拿不到 rootSessionId，请向上级会话询问，不要自行推断或猜测。",
+		"根会话身份解析中，暂不可用。"
+	];
+}
+/**
+* 角色段：按**会话种类**分三种情况。
+* - 'child' → 职责已解析就注入「你的角色与职责」；没解析 → 不渲染（宁缺勿错）。
+* - 'root' → 注入 Router 手册（手册缺席时不渲染空段）。
+* - 'unknown' → 两段都不渲染。
+*/
+function renderRoleSection(input) {
+	if (input.sessionKind === "child") return input.duty === void 0 ? [] : renderDuty(input.duty);
+	if (input.duty !== void 0) return renderDuty(input.duty);
+	if (input.sessionKind !== "root") return [];
+	const manual = input.routerPrompt;
+	if (manual === void 0 || manual.trim() === "") return [];
+	const lines = ["## Router 手册", "你是 Router 主会话——没有派发角色职责的会话按 Router 工作。下面是 Router 手册（你的行事规则）："];
+	if (typeof input.routerPromptPath === "string" && input.routerPromptPath !== "") lines.push(`（手册来自文件：${input.routerPromptPath}——改这个文件即可改 Router 规则；已有会话要生效请在工作台刷新该会话。）`);
+	lines.push(manual.trim());
+	lines.push("");
+	return lines;
+}
+/** 角色职责段：被派发的子会话才有的「你的角色与职责」。 */
+function renderDuty(duty) {
+	const lines = [
+		"## 你的角色与职责",
+		"你的角色：" + duty.roleName + "。",
+		"下面是你的职责说明（你的角色设定，按它行事）："
+	];
+	if (duty.description.trim() === "") lines.push("（该角色模板未写职责说明）");
+	else lines.push(duty.description.trim());
+	lines.push("");
+	return lines;
+}
+/** 子会话工作协议：任务 id、报告链、不要猜根会话。 */
+function renderChildProtocol(input) {
+	const lines = ["## 子会话工作协议"];
+	if (typeof input.taskId === "string" && input.taskId !== "") lines.push(`- 本任务 taskId：${input.taskId}——你的分工记录与工作报告都挂在这个任务下。`);
+	lines.push("- 报告链：进度、问题与结果报给上级 Router；完成后用 router_record_create 保存工作报告（report，标注工作标签），并把结果与产物位置写清楚。");
+	lines.push("- rootSessionId 必须由上级显式传入；拿不到就问上级，不要自行推断或猜测。");
+	return lines;
+}
+/** 角色清单段：注入名称与首行摘要（v2 两层结构）+ 用法指引；缺失/失败/为空各自如实说明并指向工具。 */
+function renderRoles(roles, failed) {
+	const header = "角色模板（专业类型）：派子会话时只写任务要求；选中角色的职责说明由代码注入子会话的系统提示词。";
+	if (failed === true) return [header, "角色目录读取失败，用 router_role_list 查询。"];
+	if (roles === void 0) return [header, "角色清单暂不可用（尚未加载完成）：用 router_role_list 查询最新。"];
+	if (roles.length === 0) return [header, "暂无角色模板：用 router_role_save 新建，或在协作页角色区创建。"];
+	return [
+		header,
+		...roles.map((role) => `- ${role.name}：${dutySummary(role.description) === "" ? "（无职责说明）" : dutySummary(role.description)}`),
+		"最新清单与详情用 router_role_list / router_role_read 查询；router_role_save 可新增或修改。"
+	];
+}
+/** 职责摘要：取第一个非空行（v2 两层结构的首行）。 */
+function dutySummary(description) {
+	for (const line of description.split("\n")) {
+		const trimmed = line.trim();
+		if (trimmed !== "") return trimmed;
 	}
-	if (typeof info !== "object" || info === null) return void 0;
-	const reasoning = info.reasoning;
-	if (typeof reasoning !== "object" || reasoning === null) return void 0;
-	const efforts = reasoning.efforts;
-	if (!Array.isArray(efforts)) return void 0;
-	return pickMidReasoningEffort(efforts.map((entry) => typeof entry === "object" && entry !== null ? entry.id : void 0).filter((id) => typeof id === "string"));
+	return "";
 }
 
 //#endregion
-//#region src/collaboration/model-catalog.ts
-/** provider 是否在目录名单里（判定的第一步；带缓存的取数方也用它决定要不要继续查该 provider 的清单）。 */
-function providerListed(providers, provider) {
-	return providers !== void 0 && providers.some((item) => item?.id === provider);
+//#region src/collaboration/session-rules.ts
+const NAMESPACE = "collaboration";
+const SESSIONS_DIR = "sessions";
+const PROMPTS_REL = "prompts/router.md";
+const RULES_VERSION = 1;
+const SAFETY_FILE = ".safety.json";
+const RULES_SUFFIX = ".rules.json";
+function sha256(text) {
+	return createHash("sha256").update(text).digest("hex");
 }
-/**
-* 判定核心（唯一口径）：拿**预取到的** providers / models 判 present / missing / unreadable。
-* modelListed 取完数据走它；dispatch.ts 的 filterByCatalog 带缓存逐候选调它——两处共用同一份
-* 判定，不各写一份。undefined = 那份数据没取到（抛错 / 非数组 / 挂起超时）→ 判不了 → unreadable。
-*/
-function judgeListed(providers, models, provider, model) {
-	if (!providerListed(providers, provider)) return "unreadable";
-	if (models === void 0) return "unreadable";
-	return models.some((item) => item?.id === model) ? "present" : "missing";
+function isEnoent(error) {
+	return typeof error === "object" && error !== null && error.code === "ENOENT";
 }
-/** 取 provider 名单：抛错 / 非数组 → undefined（判不了）。 */
-async function fetchProviders(llm) {
+function errorText(error) {
+	return error instanceof Error ? error.message : String(error);
+}
+/** sessionId 合法性：非空、不含路径分隔符与空字节（文件名只用 sha256，不拼用户路径）。 */
+function isValidSessionId(value) {
+	if (typeof value !== "string" || value.trim() === "") return false;
+	for (const ch of value) {
+		const code = ch.codePointAt(0);
+		if (code === 47 || code === 92 || code === 0) return false;
+	}
+	return true;
+}
+function rulesPath(dataDir, sessionId) {
+	return join(dataDir, NAMESPACE, SESSIONS_DIR, `${sha256(sessionId)}${RULES_SUFFIX}`);
+}
+function safetyPath(dataDir, sessionId) {
+	return join(dataDir, NAMESPACE, SESSIONS_DIR, `${sha256(sessionId)}${SAFETY_FILE}`);
+}
+function securityPath(dataDir) {
+	return join(dataDir, NAMESPACE, "security.json");
+}
+function sessionsDir(dataDir) {
+	return join(dataDir, NAMESPACE, SESSIONS_DIR);
+}
+function nodeFs() {
+	return {
+		mkdirp: async (dir) => {
+			await mkdir(dir, { recursive: true });
+		},
+		readFile: (p) => readFile(p, "utf8"),
+		readdir: async () => [],
+		writeFile: (p, content) => writeFile(p, content, "utf8"),
+		rename: (from, to) => rename(from, to),
+		remove: (p) => rm(p, { force: true }),
+		lstat: (p) => lstat(p)
+	};
+}
+/** 同步校验 collaboration/sessions 目录链不得有符号链接（懒生成同步路径兜底）。 */
+function assertSessionsDirSync(dataDir) {
+	const base = join(dataDir, NAMESPACE);
+	for (const dir of [base, sessionsDir(dataDir)]) try {
+		if (lstatSync(dir).isSymbolicLink()) throw new Error(`会话规则目录不接受符号链接目录: ${dir}`);
+	} catch (error) {
+		if (isEnoent(error)) continue;
+		throw error;
+	}
+}
+function writeFileAtomicSync(target, content) {
+	const tmp = `${target}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
 	try {
-		const listed = await llm.listProviders();
-		return Array.isArray(listed) ? listed : void 0;
+		mkdirSync(dirname(target), { recursive: true });
+		writeFileSync(tmp, content, "utf8");
+		renameSync(tmp, target);
+	} catch (error) {
+		try {
+			rmSync(tmp, { force: true });
+		} catch {}
+		throw error;
+	}
+}
+/** 校验并解析规则文件；任何形状/版本/哈希不对都返回 undefined（当成没有文件）。 */
+function parseRulesFile(text) {
+	let raw;
+	try {
+		raw = JSON.parse(text);
 	} catch {
 		return;
 	}
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return void 0;
+	const obj = raw;
+	if (obj.version !== RULES_VERSION) return void 0;
+	if (typeof obj.sessionId !== "string" || obj.sessionId.trim() === "") return void 0;
+	if (obj.kind !== "root" && obj.kind !== "child") return void 0;
+	if (typeof obj.text !== "string" || obj.text.trim() === "") return void 0;
+	if (typeof obj.contentHash !== "string" || obj.contentHash !== sha256(obj.text)) return void 0;
+	const frozenAt = typeof obj.frozenAt === "number" && Number.isFinite(obj.frozenAt) ? obj.frozenAt : 0;
+	const sourcesRaw = typeof obj.sources === "object" && obj.sources !== null && !Array.isArray(obj.sources) ? obj.sources : {};
+	const str = (value) => typeof value === "string" ? value : null;
+	const sources = {
+		protocol: str(sourcesRaw.protocol) ?? "",
+		handbook: str(sourcesRaw.handbook),
+		roleCatalog: str(sourcesRaw.roleCatalog),
+		duty: str(sourcesRaw.duty),
+		toolNotes: str(sourcesRaw.toolNotes) ?? ""
+	};
+	const file = {
+		version: RULES_VERSION,
+		sessionId: obj.sessionId,
+		kind: obj.kind,
+		frozenAt,
+		contentHash: obj.contentHash,
+		sources,
+		text: obj.text
+	};
+	if (typeof obj.parentSessionId === "string" && obj.parentSessionId !== "") file.parentSessionId = obj.parentSessionId;
+	return file;
 }
-/** 取某 provider 的模型清单：抛错 / 非数组 → undefined（判不了）。 */
-async function fetchModels(llm, provider) {
+function readRulesFileSync(dataDir, sessionId) {
+	let text;
 	try {
-		const listed = await llm.listModels(provider);
-		return Array.isArray(listed) ? listed : void 0;
+		text = readFileSync(rulesPath(dataDir, sessionId), "utf8");
 	} catch {
 		return;
 	}
+	const parsed = parseRulesFile(text);
+	if (parsed === void 0 || parsed.sessionId !== sessionId) return void 0;
+	return parsed;
 }
-/**
-* 判定某个模型是否仍在宿主模型目录里。唯一口径，派发与失败回退共用。
-* 一次判一个、无缓存的调用方走这里；带缓存的调用方（dispatch.ts 的 filterByCatalog）
-* 预取 providers / models 后逐候选走 judgeListed——判定仍是这一份。
-*/
-async function modelListed(llm, provider, model) {
-	if (llm === void 0 || typeof llm.listProviders !== "function" || typeof llm.listModels !== "function") return "unreadable";
-	const providers = await fetchProviders(llm);
-	if (!providerListed(providers, provider)) return "unreadable";
-	return judgeListed(providers, await fetchModels(llm, provider), provider, model);
+function readSafetyFileSync(dataDir, sessionId) {
+	try {
+		const raw = JSON.parse(readFileSync(safetyPath(dataDir, sessionId), "utf8"));
+		if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return {
+			adoptedIds: [],
+			text: ""
+		};
+		const obj = raw;
+		const adoptedIds = Array.isArray(obj.adoptedIds) ? obj.adoptedIds.filter((id) => typeof id === "string") : [];
+		const text = typeof obj.text === "string" ? obj.text : "";
+		return {
+			adoptedIds: [...new Set(adoptedIds)].sort(),
+			text
+		};
+	} catch {
+		return {
+			adoptedIds: [],
+			text: ""
+		};
+	}
 }
-/**
-* 用宿主 llm 面现拼一份目录（sessionController 的目录面拿不到时的兜底）。
-*
-* 为什么不叠在 modelCatalog() 上做容错：目录面是**会话作用域**的服务，运行中换实例/短暂缺席
-* 都会让取用器返回 undefined（2026-12-09 现场：同一进程 11:14 起能派，11:32 起持续报「目录为空」）；
-* 而 llm 是全局服务，listProviders + listModels 就是目录的来源本身。取不到目录面时直接向它要，
-* 比等宿主把目录面还回来可靠。
-*
-* 形状与 modelCatalog() 的结果一致（groups / routableProviders），调用方 parseModelCatalog 可直接吃。
-* 单个 provider 的清单读失败只跳过它，不让整份目录失败。
-*/
-async function buildCatalogFromLlm(llm) {
-	const providers = await fetchProviders(llm);
-	if (providers === void 0) throw new Error("llm.listProviders returned no list");
-	const groups = [];
-	const routableProviders = [];
-	for (const provider of providers) {
-		const id = typeof provider?.id === "string" ? provider.id : void 0;
-		if (id === void 0 || id === "") continue;
-		routableProviders.push(id);
-		const models = await fetchModels(llm, id);
-		if (models === void 0) continue;
-		const named = models.flatMap((model) => {
-			const modelId = typeof model?.id === "string" ? model.id : void 0;
-			if (modelId === void 0 || modelId === "") return [];
-			return [{
-				id: modelId,
-				name: modelId
-			}];
+function writeSafetyFileSync(dataDir, sessionId, safety) {
+	assertSessionsDirSync(dataDir);
+	writeFileAtomicSync(safetyPath(dataDir, sessionId), `${JSON.stringify({
+		adoptedIds: safety.adoptedIds,
+		text: safety.text
+	}, null, 2)}\n`);
+}
+/** 读 security.json 并规范化（缺文件/坏文件按没有收紧处理）。 */
+function readSecuritySync(dataDir) {
+	let raw;
+	try {
+		raw = JSON.parse(readFileSync(securityPath(dataDir), "utf8"));
+	} catch {
+		raw = void 0;
+	}
+	const obj = typeof raw === "object" && raw !== null && !Array.isArray(raw) ? raw : {};
+	const rawTools = Array.isArray(obj.revokedToolNames) ? obj.revokedToolNames : [];
+	const tools = [...new Set(rawTools.filter((name$1) => typeof name$1 === "string").map((name$1) => name$1.trim()).filter((name$1) => name$1 !== ""))].sort();
+	const notices = /* @__PURE__ */ new Map();
+	for (const item of Array.isArray(obj.notices) ? obj.notices : []) {
+		if (typeof item !== "object" || item === null) continue;
+		const entry = item;
+		if (typeof entry.id !== "string" || entry.id.trim() === "" || typeof entry.text !== "string") continue;
+		if (!notices.has(entry.id)) notices.set(entry.id, entry.text);
+	}
+	const sortedNotices = [...notices.entries()].map(([id, text]) => ({
+		id,
+		text
+	})).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+	return {
+		ids: [...tools.map((name$1) => `tool:${name$1}`), ...sortedNotices.map((notice) => `notice:${notice.id}:${sha256(notice.text).slice(0, 16)}`)].sort(),
+		tools,
+		notices: sortedNotices,
+		hash: sha256(JSON.stringify({
+			revokedToolNames: tools,
+			notices: sortedNotices
+		}))
+	};
+}
+function buildSafetyText(security) {
+	const parts = [];
+	if (security.tools.length > 0) parts.push(`已撤销的工具：${security.tools.join("、")}`);
+	for (const notice of security.notices) parts.push(`- ${notice.text}`);
+	if (parts.length === 0) return "";
+	return `## 安全收紧（立即生效）\n${parts.join("\n")}`;
+}
+/** 严格真超集：已采纳的每个 id 都在新集合里，且新集合更大。 */
+function isProperSuperset(next, adopted) {
+	if (next.length <= adopted.length) return false;
+	const set = new Set(next);
+	return adopted.every((id) => set.has(id));
+}
+function combineText(snapshotText, safetyText) {
+	return safetyText.trim() === "" ? snapshotText : `${snapshotText}\n\n${safetyText}`;
+}
+function makeRulesFile(input) {
+	const file = {
+		version: RULES_VERSION,
+		sessionId: input.sessionId,
+		kind: input.kind,
+		frozenAt: input.now,
+		contentHash: sha256(input.text),
+		sources: input.sources,
+		text: input.text
+	};
+	if (input.parentSessionId !== void 0 && input.parentSessionId !== "") file.parentSessionId = input.parentSessionId;
+	return file;
+}
+async function writeRulesFile(deps, sessionId, file, options) {
+	const base = join(deps.dataDir, NAMESPACE);
+	const guard = new PathGuard(nodeFs(), base);
+	await guard.assertDirectory(sessionsDir(deps.dataDir));
+	const target = rulesPath(deps.dataDir, sessionId);
+	await guard.assertDirChain(target);
+	await deps.hooks?.beforeWrite?.(target, options.kind);
+	await mkdir(dirname(target), { recursive: true });
+	if (!options.overwrite && existsSync(target)) return;
+	const tmp = `${target}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
+	const content = `${JSON.stringify(file, null, 2)}\n`;
+	try {
+		await writeFile(tmp, content, "utf8");
+		if (!options.overwrite && existsSync(target)) {
+			await rm(tmp, { force: true });
+			return;
+		}
+		await rename(tmp, target);
+	} catch (error) {
+		await rm(tmp, { force: true }).catch(() => {});
+		throw error;
+	}
+}
+/** 创建会话级规则服务。 */
+function createSessionRulesService(deps) {
+	const now = deps.now ?? (() => Date.now());
+	const states = /* @__PURE__ */ new Map();
+	/** 懒生成在途写：同一 sessionId 只开一份。 */
+	const lazyWrites = /* @__PURE__ */ new Map();
+	/** 刷新串行队列（按 sessionId）：刷新不跳过、不与懒生成共用「正在写就返回」的锁。 */
+	const refreshChains = /* @__PURE__ */ new Map();
+	/** 以内存状态为准的最近已知能否写入安全文件（失败只告警）。 */
+	const warn$1 = (what, error) => {
+		console.warn(`[dsh-router] ${what}:`, errorText(error));
+	};
+	function buildRootFile(sessionId) {
+		const handbook = deps.handbook();
+		const catalog = deps.roleCatalog.get();
+		const roles = catalog.status === "ok" ? catalog.entries.map((entry) => ({
+			name: entry.name,
+			description: entry.description
+		})) : void 0;
+		return makeRulesFile({
+			sessionId,
+			kind: "root",
+			text: buildCollaborationContext({
+				sessionId,
+				dataDir: deps.dataDir,
+				sessionKind: "root",
+				roles,
+				roleCatalogFailed: catalog.status === "failed",
+				routerPrompt: handbook,
+				routerPromptPath: join(deps.dataDir, NAMESPACE, PROMPTS_REL)
+			}),
+			now: now(),
+			sources: {
+				protocol: sha256("router-rules-v1"),
+				handbook: sha256(handbook),
+				roleCatalog: sha256(JSON.stringify(catalog)),
+				duty: null,
+				toolNotes: sha256(RULES_TOOL_USAGE_LINES)
+			}
 		});
-		if (named.length === 0) continue;
-		groups.push({
-			id,
-			name: id,
-			models: named
+	}
+	function buildChildFile(input) {
+		const text = buildCollaborationContext({
+			sessionId: input.sessionId,
+			dataDir: deps.dataDir,
+			sessionKind: "child",
+			rootSessionId: input.rootSessionId,
+			parentSessionId: input.parentSessionId,
+			taskId: input.taskId,
+			duty: {
+				roleName: input.roleName,
+				description: input.description
+			}
 		});
+		return makeRulesFile({
+			sessionId: input.sessionId,
+			kind: "child",
+			text,
+			parentSessionId: input.parentSessionId,
+			now: now(),
+			sources: {
+				protocol: sha256("router-rules-v1"),
+				handbook: null,
+				roleCatalog: null,
+				duty: sha256(`${input.roleName}\n${input.description}`),
+				toolNotes: sha256(RULES_TOOL_USAGE_LINES)
+			}
+		});
+	}
+	function startLazyWrite(sessionId, file) {
+		const existing = lazyWrites.get(sessionId);
+		if (existing !== void 0) return existing;
+		let run;
+		run = (async () => {
+			try {
+				await writeRulesFile(deps, sessionId, file, {
+					overwrite: false,
+					kind: "lazy"
+				});
+			} catch (error) {
+				warn$1("session rules lazy write failed", error);
+			}
+		})().finally(() => {
+			if (lazyWrites.get(sessionId) === run) lazyWrites.delete(sessionId);
+		});
+		lazyWrites.set(sessionId, run);
+		return run;
+	}
+	function stateFromSnapshot(snap, safety) {
+		return {
+			snap,
+			safety,
+			finalText: combineText(snap.text, safety.text),
+			securityHash: void 0
+		};
+	}
+	function applySecurity(state, sessionId) {
+		const security = readSecuritySync(deps.dataDir);
+		if (state.securityHash === security.hash) return state.finalText;
+		if (isProperSuperset(security.ids, state.safety.adoptedIds)) {
+			const safetyText = buildSafetyText(security);
+			state.safety = {
+				adoptedIds: [...security.ids],
+				text: safetyText
+			};
+			state.finalText = combineText(state.snap.text, safetyText);
+			try {
+				writeSafetyFileSync(deps.dataDir, sessionId, state.safety);
+			} catch (error) {
+				warn$1("session safety write failed", error);
+			}
+		}
+		state.securityHash = security.hash;
+		return state.finalText;
+	}
+	function textFor(sessionId) {
+		try {
+			if (!isValidSessionId(sessionId)) return unavailableRulesText(deps.dataDir);
+			let state = states.get(sessionId);
+			if (state === void 0) {
+				const file = readRulesFileSync(deps.dataDir, sessionId);
+				if (file !== void 0) {
+					state = stateFromSnapshot(file, readSafetyFileSync(deps.dataDir, sessionId));
+					states.set(sessionId, state);
+				} else {
+					const kind = deps.kindOf?.(sessionId);
+					if (kind === "root") {
+						const generated = buildRootFile(sessionId);
+						state = stateFromSnapshot(generated, {
+							adoptedIds: [],
+							text: ""
+						});
+						states.set(sessionId, state);
+						startLazyWrite(sessionId, generated);
+					} else if (kind === "child") {
+						const binding = deps.bindingOf?.(sessionId);
+						const duty = deps.childDutyOf?.(sessionId);
+						if (binding === void 0 || duty === void 0) {
+							deps.kickChildDuty?.(sessionId);
+							return unavailableRulesText(deps.dataDir);
+						}
+						const generated = buildChildFile({
+							sessionId,
+							rootSessionId: binding.rootSessionId,
+							taskId: binding.taskId,
+							roleName: duty.roleName,
+							description: duty.description
+						});
+						state = stateFromSnapshot(generated, {
+							adoptedIds: [],
+							text: ""
+						});
+						states.set(sessionId, state);
+						startLazyWrite(sessionId, generated);
+					} else return unavailableRulesText(deps.dataDir);
+				}
+			}
+			return applySecurity(state, sessionId);
+		} catch (error) {
+			warn$1("session rules text failed", error);
+			return states.get(sessionId)?.finalText ?? unavailableRulesText(deps.dataDir);
+		}
+	}
+	function enqueueRefresh(sessionId, task) {
+		const run = (refreshChains.get(sessionId) ?? Promise.resolve()).then(task, task);
+		const tail = run.then(() => void 0, () => void 0);
+		refreshChains.set(sessionId, tail);
+		tail.finally(() => {
+			if (refreshChains.get(sessionId) === tail) refreshChains.delete(sessionId);
+		});
+		return run;
+	}
+	async function refresh(sessionId) {
+		if (!isValidSessionId(sessionId)) return {
+			ok: false,
+			code: "INVALID_INPUT",
+			message: "sessionId 必须是非空字符串，且不含路径分隔符或空字节"
+		};
+		return enqueueRefresh(sessionId, async () => {
+			try {
+				const pending = lazyWrites.get(sessionId);
+				if (pending !== void 0) await pending.catch(() => {});
+				const previousHash = readRulesFileSync(deps.dataDir, sessionId)?.contentHash;
+				const kind = deps.kindOf?.(sessionId) ?? "unknown";
+				let file;
+				if (kind === "child") {
+					const resolved = await deps.resolveChildForRefresh?.(sessionId);
+					if (resolved === void 0) return {
+						ok: false,
+						code: "NOT_FOUND",
+						message: "子会话的绑定或角色职责不可用，无法刷新规则"
+					};
+					file = buildChildFile({
+						...resolved,
+						sessionId
+					});
+				} else if (kind === "root") {
+					try {
+						await deps.refreshHandbook?.();
+					} catch (error) {
+						warn$1("refresh handbook failed", error);
+					}
+					deps.roleCatalog.refresh();
+					file = buildRootFile(sessionId);
+				} else return {
+					ok: false,
+					code: "KIND_UNKNOWN",
+					message: "无法确认该会话是根会话还是子会话，未刷新规则"
+				};
+				await writeRulesFile(deps, sessionId, file, {
+					overwrite: true,
+					kind: "refresh"
+				});
+				let readBack;
+				try {
+					readBack = parseRulesFile(readFileSync(rulesPath(deps.dataDir, sessionId), "utf8"));
+				} catch (error) {
+					readBack = void 0;
+					warn$1("session rules read-back failed", error);
+				}
+				if (readBack === void 0 || readBack.sessionId !== sessionId || readBack.text !== file.text || sha256(readBack.text) !== file.contentHash) return {
+					ok: false,
+					code: "IO_ERROR",
+					message: "规则快照落盘后校验失败：读回内容与写入不一致"
+				};
+				const safety = states.get(sessionId)?.safety ?? readSafetyFileSync(deps.dataDir, sessionId);
+				states.set(sessionId, stateFromSnapshot(file, safety));
+				return {
+					ok: true,
+					contentHash: file.contentHash,
+					...previousHash === void 0 ? {} : { previousHash }
+				};
+			} catch (error) {
+				return {
+					ok: false,
+					code: "IO_ERROR",
+					message: `刷新规则快照失败：${errorText(error)}`
+				};
+			}
+		});
+	}
+	async function freezeRoot(sessionId) {
+		try {
+			if (!isValidSessionId(sessionId)) return {
+				ok: false,
+				message: "sessionId 非法"
+			};
+			const pending = lazyWrites.get(sessionId);
+			if (pending !== void 0) await pending.catch(() => {});
+			const file = buildRootFile(sessionId);
+			await writeRulesFile(deps, sessionId, file, {
+				overwrite: true,
+				kind: "freeze"
+			});
+			const safety = states.get(sessionId)?.safety ?? readSafetyFileSync(deps.dataDir, sessionId);
+			states.set(sessionId, stateFromSnapshot(file, safety));
+			return {
+				ok: true,
+				contentHash: file.contentHash
+			};
+		} catch (error) {
+			return {
+				ok: false,
+				message: `冻结根会话规则快照失败：${errorText(error)}`
+			};
+		}
+	}
+	async function freezeChild(input) {
+		try {
+			if (!isValidSessionId(input.sessionId)) return {
+				ok: false,
+				message: "sessionId 非法"
+			};
+			const file = buildChildFile(input);
+			await writeRulesFile(deps, input.sessionId, file, {
+				overwrite: true,
+				kind: "freeze"
+			});
+			states.set(input.sessionId, stateFromSnapshot(file, {
+				adoptedIds: [],
+				text: ""
+			}));
+			return {
+				ok: true,
+				contentHash: file.contentHash
+			};
+		} catch (error) {
+			return {
+				ok: false,
+				message: `冻结子会话规则快照失败：${errorText(error)}`
+			};
+		}
+	}
+	async function remove(sessionId) {
+		if (!isValidSessionId(sessionId)) return;
+		states.delete(sessionId);
+		const pending = lazyWrites.get(sessionId);
+		if (pending !== void 0) await pending.catch(() => {});
+		try {
+			await rm(rulesPath(deps.dataDir, sessionId), { force: true });
+			await rm(safetyPath(deps.dataDir, sessionId), { force: true });
+		} catch (error) {
+			warn$1("session rules remove failed", error);
+		}
 	}
 	return {
-		groups,
-		routableProviders,
-		failures: []
+		textFor,
+		refresh,
+		freezeRoot,
+		freezeChild,
+		remove,
+		roleCatalog: () => deps.roleCatalog.get(),
+		refreshRoleCatalog: () => deps.roleCatalog.refresh(),
+		async flush() {
+			await Promise.all([...lazyWrites.values()].map((task) => task.catch(() => {})));
+		}
 	};
 }
 
@@ -3296,12 +4749,6 @@ function createModelSwitch(deps) {
 	const markBlocked = async (run) => {
 		try {
 			await records.update(run.rootSessionId, run.taskId, run.taskId, { workLabel: "受阻" });
-		} catch (error) {
-			warn(error);
-		}
-		if (deps.activeTasks === void 0) return;
-		try {
-			await deps.activeTasks.refresh(run.rootSessionId);
 		} catch (error) {
 			warn(error);
 		}
@@ -3706,535 +5153,6 @@ function createModelSwitch(deps) {
 				await proceed(childId);
 			}
 		}
-	};
-}
-
-//#endregion
-//#region src/collaboration/model-levels.ts
-/** 文件形状版本号。形状变了才升。 */
-const FILE_VERSION$2 = 1;
-/** 文件相对 base 目录的文件名（base 缺省 $DSH_HOME/model-levels，2026-12-09 起为跨插件唯一事实源）。 */
-const FILE_NAME = "levels.json";
-/** 文件锁过期判定：锁文件 mtime 超过此时长视为持有者已死，可清理接管。 */
-const LOCK_STALE_MS = 5e3;
-/** 抢锁重试窗口：超过后降级为无锁写（不阻塞写，极端并发下可能丢一条）。不小于 stale 阈值：活着的慢持有者（<5s）不该被绕过。 */
-const LOCK_RETRY_MS = 5e3;
-function sleep(ms) {
-	return new Promise((resolve) => setTimeout(resolve, ms));
-}
-/**
-* 文件级互斥：`<file>.lock`，open(...,'wx') 独占创建 + 短重试；锁文件 mtime 超过
-* LOCK_STALE_MS 视为 stale、清理后重试；重试窗口耗尽则降级为无锁执行（不阻塞写）。
-* 只在 atomicWrite 外层包一层（set 与 migrate 共用），不新开第二条写队列——
-* 同进程仍靠 enqueue 串行，跨实例（两个插件各持 store）靠这份锁互斥。
-*/
-async function withFileLock(fs, lockPath, task) {
-	const deadline = Date.now() + LOCK_RETRY_MS;
-	for (;;) {
-		let handle;
-		try {
-			handle = await open(lockPath, "wx");
-		} catch (error) {
-			if (error.code !== "EEXIST") throw error;
-			try {
-				const stat$1 = await stat(lockPath);
-				if (Date.now() - stat$1.mtimeMs > LOCK_STALE_MS) {
-					tmpSeq += 1;
-					const stalePath = `${lockPath}.stale-${Date.now()}-${process.pid}-${tmpSeq}`;
-					try {
-						await fs.rename(lockPath, stalePath);
-					} catch {
-						continue;
-					}
-					await fs.remove(stalePath).catch(() => {});
-					continue;
-				}
-			} catch {
-				continue;
-			}
-			if (Date.now() >= deadline) {
-				console.warn(`[router] 模型能力级别文件锁重试超时（> ${LOCK_RETRY_MS}ms），降级为无锁写: ${lockPath}`);
-				return await task();
-			}
-			await sleep(25);
-			continue;
-		}
-		try {
-			return await task();
-		} finally {
-			await handle.close().catch(() => {});
-			await fs.remove(lockPath).catch(() => {});
-		}
-	}
-}
-let tmpSeq = 0;
-/** 生产用 node:fs/promises 适配器（与 roles.ts 同款）。 */
-function nodeFs() {
-	return {
-		mkdirp: async (dir) => {
-			await mkdir(dir, { recursive: true });
-		},
-		readFile: (p) => readFile(p, "utf8"),
-		readdir: () => Promise.reject(/* @__PURE__ */ new Error("readdir 不支持")),
-		writeFile: (p, content) => writeFile(p, content, "utf8"),
-		rename: (from, to) => rename(from, to),
-		remove: (p) => rm(p, { force: true }),
-		lstat: (p) => lstat(p)
-	};
-}
-function isEnoent(error) {
-	return typeof error === "object" && error !== null && error.code === "ENOENT";
-}
-function isRecord$2(value) {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-/** 校验一个 (provider, model) 对：去两端空白后非空、无空字节、无反斜杠、无超过 200 字符。允许正斜杠（OpenRouter 路由 id 如 openai/gpt-6.2-astra）。 */
-function validatePair(rawProvider, rawModel) {
-	if (typeof rawProvider !== "string" || typeof rawModel !== "string") return void 0;
-	const provider = rawProvider.trim();
-	const model = rawModel.trim();
-	if (provider === "" || model === "") return void 0;
-	if (provider.length > 200 || model.length > 200) return void 0;
-	if (provider.includes("\0") || model.includes("\0")) return void 0;
-	if (provider.includes("\\") || model.includes("\\")) return void 0;
-	return {
-		provider,
-		model
-	};
-}
-function isModelLevel(value) {
-	return value === "high" || value === "medium" || value === "low";
-}
-/**
-* 内置预填：只列高、低（中靠默认）。匹配口径：provider 精确、model 去空白后大小写不敏感。
-*
-* 每对的核实依据（2026-12-08 静态核实，对照各插件仓 cordis.patch.yml 的挂载行 models 白名单、
-* 目录源码兜底表，以及盘上的角色模板候选围栏；证据随对注明）：
-* - acp-zcode/glm-5.4：dsh-zcode/cordis.patch.yml 挂载行 models 只声明 GLM-5.3/GLM-5.3-Flash/
-*   GLM-5.2；glm-5.4 来自网关动态目录（models.ts 头注释实测到 glm-4.5 … glm-5.4）。
-*   —— 动态，实机核对。
-* - acp-acp-qwen-office/glm-5.4、glm-5.3：dsh-qwen-office/cordis.patch.yml 挂载行 models 白名单
-*   含 glm-5.4（第 46 行）、glm-5.3；FALLBACK_MODELS 两份都在。静态核实为真。
-*   注：step-5-preview 已从上游消失、不再列（qwen-office models.ts 头注释与 FALLBACK_MODELS
-*   均无），原预填表里的 step-5 对是幽灵对、已删。
-* - acp:acp-workbuddy/kimi-k3.1-pro：dsh-workbuddy/cordis.patch.yml 挂载行 models 白名单含
-*   kimi-k3.1-pro。静态核实为真。
-* - acp:acp-trae-cn/minimax-m4、acp:acp-trae-cn/glm-5.3：dsh-trae-cn/cordis.patch.yml 挂载行
-*   models: []（空占位，真实清单 entry 挂载时读 state.vscdb 覆盖，用 src/trae-cn/models.ts 的
-*   FALLBACK_MODELS 兜底）；FALLBACK_MODELS 含 minimax-m4、glm-5.3。静态核实为真。
-* - acp:acp-qoder-global/gmodel、acp:acp-qoder-global/kmodel_latest：qoder/cordis.patch.yml 挂载行 models
-*   白名单含 gmodel（GLM-5.3 x0.8，第 46 行）、kmodel_latest（Kimi-K3.1-Pro x1，第 67 行）。
-*   静态核实为真。别名换绑风险：上游把「最新/推荐」编成别名（gmodel→GLM-5.3、
-*   kmodel_latest→Kimi-K3.1-Pro；model-tiers.ts 头注释已记过），上游换绑会让预填静默
-*   错档——界面始终显示预填值、用户可覆盖，列为已知风险而非再加机制。
-* - acp:acp-qodercn/gmodel、acp:acp-qodercn/kmodel_latest：qodercn/cordis.patch.yml 挂载行
-*   models 白名单含 gmodel、kmodel_latest（第 103 行）。静态核实为真；别名换绑风险同 qoder。
-* - acp:acp-codex-global/gpt-6-astra：dsh-codex/cordis.patch.yml 挂载行 models 含 gpt-6-astra。
-*   静态核实为真。
-* - acp:grok-global/grok-4.7：dsh-grok/cordis.patch.yml 挂载行 models 第一条即 grok-4.7。
-*   静态核实为真。
-* - acp:opencode-global/step-5、gemini-4-argon、hy4：dsh-opencode/cordis.patch.yml 只声明
-*   presetId、无静态 models 白名单（官方全量清单动态拉取）。仓内快照文档
-*   （docs/opencode-go-models.snapshot.json）含 step-5-preview、gemini-4-argon、hy4 ——
-*   —— 动态，实机核对。
-* - iquest/IQuest-Q1：桌面 profile 直连模型（~/.dsh/profiles/desktop/cordis.patch.yml 与
-*   superpowers 预设用 iquest/IQuest-Q1，大小写并存）；宿主 apikey 型 provider，不在任何
-*   插件挂载行里。静态核实为真（以桌面 profile 为源）。
-* - acp:acp-qwen-office/qwen4-max：qwen-office/cordis.patch.yml 挂载行 models 含 qwen4-max。
-*   静态核实为真。
-* - acp:acp-trae-cn/mimo-v2.6-pro：trae-cn FALLBACK_MODELS 含 mimo-v2.6-pro。静态核实为真。
-* - acp:acp-workbuddy/mimo-v2.6-pro、acp:acp-workbuddy/hy4std：workbuddy/cordis.patch.yml 挂载行
-*   models 白名单含 mimo-v2.6-pro、hy4std（第 36 行；WorkBuddy 的 Hy4 即 hy4std，用户原话
-*   「hy=hy4」）。hy4free 不在昨天的池里 → 默认中。静态核实为真。
-* - acp:acp-qodercn/jmodel、qmodel_latest：qodercn/cordis.patch.yml 挂载行 models 含 jmodel
-*   （Step-5-Preview）、qmodel_latest（Qwen4-Max）。静态核实为真。
-*/
-const PRESET_MODEL_LEVELS = {
-	high: [
-		["acp:acp-zcode", "GLM-5.3"],
-		["acp:acp-zcode", "glm-5.4"],
-		["acp:acp-qwen-office", "glm-5.3"],
-		["acp:acp-qwen-office", "glm-5.4"],
-		["acp:acp-workbuddy", "glm-5.3"],
-		["acp:acp-workbuddy", "kimi-k3.1-pro"],
-		["acp:acp-trae-cn", "glm-5.3"],
-		["acp:acp-trae-cn", "minimax-m4"],
-		["acp:acp-qoder-global", "gmodel"],
-		["acp:acp-qoder-global", "kmodel_latest"],
-		["acp:acp-qodercn", "gmodel"],
-		["acp:acp-qodercn", "kmodel_latest"],
-		["acp:acp-codex-global", "gpt-6-astra"],
-		["acp:acp-codex-global", "gpt-6.2-astra"],
-		["acp:grok-global", "grok-4.7"],
-		["acp:acp-qwen-office", "kimi-k3.1-pro"],
-		["acp:acp-trae-cn", "kimi-k3.1-pro"],
-		["acp:opencode-global", "kimi-k3.1-pro"],
-		["acp:acp-openrouter", "moonshotai/kimi-k3.1-pro"],
-		["acp:opencode-global", "glm-5.3"],
-		["acp:opencode-global", "glm-5.4"],
-		["acp:acp-openrouter", "z-ai/glm-5.3"],
-		["acp:acp-qwen-office", "minimax-m4"],
-		["acp:acp-minimax", "MiniMax-M4"],
-		["acp:opencode-global", "minimax-m4"],
-		["acp:opencode-global", "grok-4.7"],
-		["acp:acp-openrouter", "x-ai/grok-4.7"],
-		["acp:acp-openrouter", "openai/gpt-6.2-astra"]
-	],
-	low: [
-		["acp:opencode-global", "gemini-4-argon"],
-		["acp:opencode-global", "hy4"],
-		["acp:acp-qwen-office", "qwen4-max"],
-		["acp:acp-trae-cn", "mimo-v2.6-pro"],
-		["acp:acp-trae-cn", "qwen4-max"],
-		["acp:acp-workbuddy", "mimo-v2.6-pro"],
-		["acp:acp-workbuddy", "mimo-flash"],
-		["acp:opencode-global", "mimo-flash"],
-		["acp:acp-workbuddy", "hy4std"],
-		["acp:acp-qodercn", "qmodel_latest"],
-		["acp:opencode-global", "qwen4-max"],
-		["acp:acp-openrouter", "qwen/qwen4-max"],
-		["acp:opencode-global", "mimo-v2.6-pro"],
-		["acp:acp-openrouter", "xiaomi/mimo-v2.6-pro"],
-		["acp:acp-openrouter", "tencent/hy4"]
-	]
-};
-/** 预填索引（进程内常量，启动时建一次）：provider → 小写 model → 级别。 */
-const PRESET_INDEX = (() => {
-	const byProvider = /* @__PURE__ */ new Map();
-	for (const [level, pairs] of Object.entries(PRESET_MODEL_LEVELS)) for (const [provider, model] of pairs) {
-		let byModel = byProvider.get(provider);
-		if (byModel === void 0) {
-			byModel = /* @__PURE__ */ new Map();
-			byProvider.set(provider, byModel);
-		}
-		byModel.set(model.trim().toLowerCase(), level);
-	}
-	return byProvider;
-})();
-/**
-* 「模型 → 级别」全局索引（按小写 model id 归并）。
-*
-* 为什么要有它：级别是对**模型**的判断，不是对「某家 provider 的某个模型」的判断。
-* 同一个模型出现在多家 provider 下（kimi-k3.1-pro 在千问办公/WorkBuddy/Trae/OpenCode 都有）
-* 时，用户看到的选择器不该一家显示「高」、另一家显示「中」。预填对负责「这家有没有这个模型」，
-* 这张表负责「这个模型该是哪一档」——对表里没有列到的 provider 也回落到同一档。
-*
-* 同 id 配了两个不同档位就是数据写错了，这里保持先出现者并留断言在测试里钉住，不静默改档。
-*/
-const MODEL_INDEX = (() => {
-	const byModel = /* @__PURE__ */ new Map();
-	for (const [level, pairs] of Object.entries(PRESET_MODEL_LEVELS)) for (const [, model] of pairs) {
-		const key = model.trim().toLowerCase();
-		if (!byModel.has(key)) byModel.set(key, level);
-	}
-	return byModel;
-})();
-/** 预填级别查询（派发与面板用）：某 (provider, model) 的预填级别；provider 精确、model 大小写不敏感。 */
-function presetLevel(provider, model) {
-	const key = model.trim().toLowerCase();
-	const hit = PRESET_INDEX.get(provider)?.get(key);
-	if (hit !== void 0) return hit;
-	return MODEL_INDEX.get(key);
-}
-/** 模型级标签的保留 provider 键：一条记录代表「这个模型」，与哪家 provider 提供它无关。 */
-const MODEL_WIDE_PROVIDER = "*";
-/** 规范化后的模型键（去空白 + 小写）：级别是模型的属性，大小写不该分裂成两条。 */
-function modelKey(model) {
-	return model.trim().toLowerCase();
-}
-/** 校验并归一化文件形状；不合法抛 CollaborationError('CORRUPT_RECORD')。 */
-function parseFile$1(text) {
-	let parsed;
-	try {
-		parsed = JSON.parse(text);
-	} catch {
-		throw new CollaborationError("CORRUPT_RECORD", "标签文件不是合法 JSON");
-	}
-	if (!isRecord$2(parsed)) throw new CollaborationError("CORRUPT_RECORD", "标签文件不是对象");
-	if (parsed["version"] !== FILE_VERSION$2) throw new CollaborationError("CORRUPT_RECORD", `标签文件版本不是 ${FILE_VERSION$2}`);
-	const levels = parsed["levels"];
-	if (!isRecord$2(levels)) throw new CollaborationError("CORRUPT_RECORD", "标签文件的 levels 不是对象");
-	const normalized = Object.create(null);
-	for (const [rawProvider, models] of Object.entries(levels)) {
-		const pair = validatePair(rawProvider, rawProvider);
-		if (pair === void 0) throw new CollaborationError("CORRUPT_RECORD", `标签文件提供方名非法: ${rawProvider}`);
-		if (!isRecord$2(models)) throw new CollaborationError("CORRUPT_RECORD", `标签文件 ${rawProvider} 下的模型表不是对象`);
-		const table = Object.create(null);
-		for (const [rawModel, level] of Object.entries(models)) {
-			const entry = validatePair(pair.provider, rawModel);
-			if (entry === void 0) throw new CollaborationError("CORRUPT_RECORD", `标签文件模型名非法: ${rawProvider}/${rawModel}`);
-			if (!isModelLevel(level)) throw new CollaborationError("CORRUPT_RECORD", `标签文件级别不在枚举: ${rawProvider}/${rawModel}`);
-			table[entry.model] = level;
-		}
-		if (Object.keys(table).length > 0) normalized[pair.provider] = table;
-	}
-	return {
-		version: FILE_VERSION$2,
-		levels: normalized
-	};
-}
-/** 序列化：按 provider、model 排序，同一份内容永远同一份字节。 */
-function serializeFile$1(file) {
-	const levels = Object.create(null);
-	for (const provider of Object.keys(file.levels).sort()) {
-		const table = file.levels[provider];
-		if (table === void 0) continue;
-		const sorted = Object.create(null);
-		for (const model of Object.keys(table).sort()) {
-			const level = table[model];
-			if (level !== void 0) sorted[model] = level;
-		}
-		if (Object.keys(sorted).length > 0) levels[provider] = sorted;
-	}
-	return `${JSON.stringify({
-		version: FILE_VERSION$2,
-		levels
-	}, null, 2)}\n`;
-}
-/** 原子写主体（不加锁）：同目录临时文件 → rename 覆盖；失败删临时文件、旧文件不动（照 roles.ts）。 */
-async function writeFileAtomic(fs, target, content) {
-	const tmp = `${target}.tmp-${process.pid}-${++tmpSeq}`;
-	try {
-		await fs.mkdirp(join(target, ".."));
-		await fs.writeFile(tmp, content);
-		await fs.rename(tmp, target);
-	} catch (error) {
-		await fs.remove(tmp).catch(() => {});
-		throw new CollaborationError("IO_ERROR", `写入失败: ${target}`, { cause: error });
-	}
-}
-/** 原子写：先建父目录，再在文件锁（<target>.lock）内做原子覆盖——跨实例写互斥；锁不可得时降级为无锁写。 */
-async function atomicWrite(fs, target, content) {
-	await fs.mkdirp(join(target, ".."));
-	await withFileLock(fs, `${target}.lock`, () => writeFileAtomic(fs, target, content));
-}
-/** 把读到的显式表拍平成按 provider、model 排序的条目列表。 */
-function flatten(levels) {
-	const out = [];
-	for (const provider of Object.keys(levels).sort()) {
-		const table = levels[provider];
-		for (const model of Object.keys(table).sort()) out.push({
-			provider,
-			model,
-			level: table[model],
-			source: "explicit"
-		});
-	}
-	return out;
-}
-/**
-* 创建模型级别存储。base 是落盘目录（缺省调用方传 $DSH_HOME/model-levels——2026-12-09 起的
-* 跨插件唯一事实源，与 dsh-model-levels 插件同一文件）；legacyPaths 是迁移来源（按序取第一个
-* 可读的，只读不删），由调用方按旧落点拼绝对路径传入，缺省无。
-*/
-function createModelLevelsStore(base, deps = {}) {
-	const path = join(base, FILE_NAME);
-	const legacyPaths = deps.legacyPaths ?? [];
-	const fs = deps.fs ?? nodeFs();
-	const guard = new PathGuard(fs, base);
-	/** 进程内写队列：完整写操作从调用入口排队，按提交顺序而非 IO 完成时刻排序。 */
-	let writeChain = Promise.resolve();
-	const enqueue = (task) => {
-		const run = writeChain.then(task, task);
-		writeChain = run.then(() => void 0, () => void 0);
-		return run;
-	};
-	/** 进程内告警一次（损坏按空表继续，不抛、不挡派发）。 */
-	let warnedCorrupt = false;
-	let warnedIo = false;
-	return {
-		path,
-		async migrate() {
-			await enqueue(async () => {
-				try {
-					try {
-						await guard.assertRegularFile(path, "模型能力级别文件");
-						return;
-					} catch (error) {
-						if (!(error instanceof CollaborationError)) return;
-						if (error.code !== "NOT_FOUND") return;
-					}
-					for (const legacy of legacyPaths) {
-						let text;
-						try {
-							text = await fs.readFile(legacy);
-						} catch {
-							continue;
-						}
-						try {
-							await guard.assertDirChain(path);
-							await atomicWrite(fs, path, text);
-						} catch {}
-						return;
-					}
-				} catch {}
-			});
-		},
-		async read() {
-			try {
-				await guard.assertDirChain(path);
-				await guard.assertRegularFile(path, "模型能力级别文件");
-				const text = await fs.readFile(path);
-				try {
-					return {
-						entries: flatten(parseFile$1(text).levels),
-						path
-					};
-				} catch (error) {
-					if (error instanceof CollaborationError && error.code === "CORRUPT_RECORD") {
-						if (!warnedCorrupt) {
-							warnedCorrupt = true;
-							console.warn(`[dsh-router] 模型能力级别文件损坏，按空表继续（用户显式标签暂不生效）: ${path}（${error.message}）`);
-						}
-						return {
-							entries: [],
-							problem: "corrupt",
-							path
-						};
-					}
-					throw error;
-				}
-			} catch (error) {
-				if (error instanceof CollaborationError) {
-					if (error.code === "NOT_FOUND") return {
-						entries: [],
-						path
-					};
-					if (error.code === "CORRUPT_RECORD") {
-						if (!warnedCorrupt) {
-							warnedCorrupt = true;
-							console.warn(`[dsh-router] 模型能力级别文件损坏，按空表继续（用户显式标签暂不生效）: ${path}（${error.message}）`);
-						}
-						return {
-							entries: [],
-							problem: "corrupt",
-							path
-						};
-					}
-					if (error.code === "INVALID_INPUT") {
-						const ioReason$2 = error.message;
-						if (!warnedIo) {
-							warnedIo = true;
-							console.warn(`[dsh-router] 模型能力级别文件不可读（io），按空表继续: ${path}（${ioReason$2}）`);
-						}
-						return {
-							entries: [],
-							problemIo: "io",
-							ioReason: ioReason$2,
-							path
-						};
-					}
-					const ioReason$1 = error instanceof Error ? error.message : String(error);
-					if (!warnedIo) {
-						warnedIo = true;
-						console.warn(`[dsh-router] 模型能力级别文件不可读（io），按空表继续: ${path}（${ioReason$1}）`);
-					}
-					return {
-						entries: [],
-						problemIo: "io",
-						ioReason: ioReason$1,
-						path
-					};
-				}
-				if (isEnoent(error)) return {
-					entries: [],
-					path
-				};
-				const ioReason = error instanceof Error ? error.message : String(error);
-				if (!warnedIo) {
-					warnedIo = true;
-					console.warn(`[dsh-router] 模型能力级别文件不可读（io），按空表继续: ${path}（${ioReason}）`);
-				}
-				return {
-					entries: [],
-					problemIo: "io",
-					ioReason,
-					path
-				};
-			}
-		},
-		async set(input) {
-			const pair = validatePair(input.provider, input.model);
-			if (pair === void 0) throw new CollaborationError("INVALID_INPUT", "提供方或模型名非法（空、超 200 字符或含路径分隔符）");
-			if (input.level !== null && !isModelLevel(input.level)) throw new CollaborationError("INVALID_INPUT", `级别不在枚举: ${String(input.level)}`);
-			return enqueue(async () => {
-				await fs.mkdirp(join(path, ".."));
-				return withFileLock(fs, `${path}.lock`, async () => {
-					const current = await this.read();
-					if (current.problem === "corrupt") throw new CollaborationError("CORRUPT_RECORD", `模型能力级别文件已损坏，拒绝写入以免覆盖: ${path}（删除该文件即可恢复）`);
-					if (current.problemIo === "io") throw new CollaborationError("IO_ERROR", `模型能力级别文件不可读，拒绝写入: ${path}${current.ioReason === void 0 ? "" : `（${current.ioReason}）`}`);
-					const levels = Object.create(null);
-					for (const entry of current.entries) {
-						let table = levels[entry.provider];
-						if (table === void 0) {
-							table = Object.create(null);
-							levels[entry.provider] = table;
-						}
-						table[entry.model] = entry.level;
-					}
-					if (pair.provider === MODEL_WIDE_PROVIDER) {
-						const key = modelKey(pair.model);
-						const wide = levels[MODEL_WIDE_PROVIDER];
-						if (wide !== void 0) {
-							for (const model of Object.keys(wide)) if (model !== pair.model && modelKey(model) === key) delete wide[model];
-						}
-						for (const provider of Object.keys(levels)) {
-							if (provider === MODEL_WIDE_PROVIDER) continue;
-							const table = levels[provider];
-							for (const model of Object.keys(table)) if (modelKey(model) === key || model === pair.model) delete table[model];
-							if (Object.keys(table).length === 0) delete levels[provider];
-						}
-					}
-					if (input.level === null) {
-						const table = levels[pair.provider];
-						if (table !== void 0) {
-							delete table[pair.model];
-							if (Object.keys(table).length === 0) delete levels[pair.provider];
-						}
-					} else {
-						let table = levels[pair.provider];
-						if (table === void 0) {
-							table = Object.create(null);
-							levels[pair.provider] = table;
-						}
-						table[pair.model] = input.level;
-					}
-					const file = {
-						version: FILE_VERSION$2,
-						levels
-					};
-					await guard.assertDirChain(path);
-					await fs.mkdirp(join(path, ".."));
-					await writeFileAtomic(fs, path, serializeFile$1(file));
-					return {
-						entry: effectiveLevelOf(pair.provider, pair.model, input.level),
-						file
-					};
-				});
-			});
-		}
-	};
-}
-/** 生效级别纯函数：显式标签 > 预填 > 默认 medium。 */
-function effectiveLevelOf(provider, model, explicit) {
-	if (explicit !== null && explicit !== void 0) return {
-		provider,
-		model,
-		level: explicit,
-		source: "explicit"
-	};
-	const preset = presetLevel(provider, model);
-	if (preset !== void 0) return {
-		provider,
-		model,
-		level: preset,
-		source: "preset"
-	};
-	return {
-		provider,
-		model,
-		level: "medium",
-		source: "default"
 	};
 }
 
@@ -5253,17 +6171,61 @@ function apply(ctx, rawConfig) {
 		}
 	}, SLOT_SWEEP_INTERVAL_MS);
 	if (typeof slotSweepTimer.unref === "function") slotSweepTimer.unref();
+	const roleDuties = createRoleDutyService({
+		dataDir: runtime.dataDir,
+		records: runtime.records,
+		roles: runtime.roles
+	});
+	const roleCatalog = createRoleCatalogCache(runtime.dataDir);
+	const sessionRules = createSessionRulesService({
+		dataDir: runtime.dataDir,
+		handbook: () => routerPrompt$1.get(),
+		refreshHandbook: async () => {
+			await routerPrompt$1.refresh();
+		},
+		roleCatalog,
+		kindOf: (sessionId) => roleDuties.kind(sessionId),
+		childDutyOf: (sessionId) => roleDuties.get(sessionId),
+		bindingOf: (sessionId) => roleDuties.binding?.(sessionId),
+		kickChildDuty: (sessionId) => {
+			roleDuties.refresh(sessionId).catch(() => {});
+		},
+		resolveChildForRefresh: async (sessionId) => {
+			const binding = roleDuties.binding?.(sessionId);
+			if (binding === void 0) return void 0;
+			const duty = await roleDuties.refresh(sessionId);
+			if (duty === void 0) return void 0;
+			let parentSessionId;
+			try {
+				const rows = await runtime.records.list(binding.rootSessionId, {
+					taskId: binding.taskId,
+					kind: "assignment"
+				});
+				for (const row of rows) {
+					const link = (row.sessions ?? []).find((item) => item.sessionId === sessionId);
+					if (link?.parentSessionId !== void 0 && link.parentSessionId !== "") {
+						parentSessionId = link.parentSessionId;
+						break;
+					}
+				}
+			} catch {}
+			return {
+				sessionId,
+				rootSessionId: binding.rootSessionId,
+				...parentSessionId === void 0 ? {} : { parentSessionId },
+				taskId: binding.taskId,
+				roleName: duty.roleName,
+				description: duty.description
+			};
+		}
+	});
 	const face = {
 		records: runtime.records,
 		roles: runtime.roles,
 		dataDir: runtime.dataDir,
-		activeTasks: createActiveTaskCache(runtime.records),
-		roleDuties: createRoleDutyService({
-			dataDir: runtime.dataDir,
-			records: runtime.records,
-			roles: runtime.roles
-		}),
+		roleDuties,
 		routerPrompt: routerPrompt$1,
+		sessionRules,
 		childModelRuns,
 		nextDispatchRandom,
 		modelBreakers,
@@ -5347,7 +6309,9 @@ function apply(ctx, rawConfig) {
 	const disposeService = typeof released === "function" ? released : () => {};
 	runtime.roles.migrateLegacyJson().then(() => runtime.roles.migrateToIds()).then((report) => {
 		if (report.migrated > 0 || report.removed > 0) console.log(`[dsh-router] roles migrated to id-named files: ${report.migrated} migrated, ${report.removed} leftovers removed` + (report.backupPath !== void 0 ? `, backup: ${report.backupPath}` : ""));
-	}).then(() => seedPresetRoles(runtime.roles)).catch((error) => {
+	}).then(() => seedPresetRoles(runtime.roles)).then(() => {
+		sessionRules.refreshRoleCatalog();
+	}).catch((error) => {
 		console.warn("[dsh-router] migrate/seed roles failed:", error instanceof Error ? error.message : String(error));
 	});
 	routerPrompt$1.seed().then((result) => {
@@ -5358,6 +6322,14 @@ function apply(ctx, rawConfig) {
 				console.log("[dsh-router] router prompt legacy focus section replaced");
 				routerPrompt$1.refresh();
 			} else if (replaced.warning !== void 0) console.warn(`[dsh-router] router prompt ${replaced.warning}`);
+			return replaceLegacyActiveTaskSection(runtime.dataDir).then((migrated) => {
+				if (migrated.replaced) {
+					console.log("[dsh-router] router prompt legacy active-task section replaced");
+					routerPrompt$1.refresh();
+				} else if (migrated.warning !== void 0) console.warn(`[dsh-router] router prompt ${migrated.warning}`);
+			}, (error) => {
+				console.warn("[dsh-router] router prompt legacy active-task section replace failed:", error instanceof Error ? error.message : String(error));
+			});
 		}, (error) => {
 			console.warn("[dsh-router] router prompt legacy focus section replace failed:", error instanceof Error ? error.message : String(error));
 		});
@@ -5371,7 +6343,6 @@ function apply(ctx, rawConfig) {
 	const switcher = createModelSwitch({
 		runs: childModelRuns,
 		records: runtime.records,
-		activeTasks: face.activeTasks,
 		signal: watcher.signal,
 		getAgents: () => agentsFace,
 		getSubagents: () => subagentsFace,

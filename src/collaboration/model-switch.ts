@@ -94,7 +94,6 @@ export interface ModelSwitchLlm extends ModelCatalogFace {
 export interface ModelSwitchDeps {
   runs: Map<string, ChildModelRun>
   records: Pick<RecordStore, 'create' | 'update'>
-  activeTasks?: { refresh(rootSessionId: string): Promise<unknown> }
   signal: AbortSignal
   getAgents(): ModelSwitchAgents | undefined
   getSubagents(): ModelSwitchSubagents | undefined
@@ -242,12 +241,6 @@ export function createModelSwitch(deps: ModelSwitchDeps): ModelSwitchController 
   const markBlocked = async (run: ChildModelRun): Promise<void> => {
     try {
       await records.update(run.rootSessionId, run.taskId, run.taskId, { workLabel: '受阻' })
-    } catch (error) {
-      warn(error)
-    }
-    if (deps.activeTasks === undefined) return
-    try {
-      await deps.activeTasks.refresh(run.rootSessionId)
     } catch (error) {
       warn(error)
     }

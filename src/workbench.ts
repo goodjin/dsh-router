@@ -24,6 +24,7 @@ import {
 } from './collaboration/routes.ts'
 import type { RecordStore, RoleStore } from './collaboration/types.ts'
 import type { RouterPromptService } from './collaboration/router-prompt.ts'
+import type { SessionRulesService } from './collaboration/session-rules.ts'
 import { createModelLevelsStore } from './collaboration/model-levels.ts'
 import { createDispatchedSessionsSource } from './collaboration/dispatched-sessions.ts'
 
@@ -34,7 +35,7 @@ export const name = 'router-workbench'
 export const inject = ['webServer', 'connection', 'routerCollaboration'] as const
 
 /** 行配置：无（与 tools 行同款空对象，让形状显式、可测）。 */
-export const Config = Schema.object({})
+export const Config: ReturnType<typeof Schema.object> = Schema.object({})
 
 /** 本入口需要的宿主面（注入后都必然在）。 */
 interface WorkbenchContext {
@@ -45,6 +46,7 @@ interface WorkbenchContext {
     records: RecordStore
     roles: RoleStore
     routerPrompt: RouterPromptService
+    sessionRules?: Pick<SessionRulesService, 'refresh' | 'refreshRoleCatalog'>
     dataDir: string
     /** 模型能力级别存储（GET/PUT model-levels 用）。 */
     modelLevels: ReturnType<typeof createModelLevelsStore>
@@ -116,6 +118,7 @@ export function apply(ctx: WorkbenchContext): () => void {
       records: ctx.routerCollaboration.records,
       roles: ctx.routerCollaboration.roles,
       routerPrompt: ctx.routerCollaboration.routerPrompt,
+      sessionRules: ctx.routerCollaboration.sessionRules,
       sessionController: () => scFace,
       llm: () => llmFace,
       modelLevels: ctx.routerCollaboration.modelLevels,
@@ -126,7 +129,7 @@ export function apply(ctx: WorkbenchContext): () => void {
       dispatchedSessions: createDispatchedSessionsSource({ dataDir: ctx.routerCollaboration.dataDir }),
     })
     console.log(
-      '[dsh-router] workbench routes registered: /router/collaboration/records, /router/collaboration/record, /router/collaboration/roles, /router/collaboration/models, /router/collaboration/prompt, /router/collaboration/model-levels, /router/collaboration/model-weights, /router/collaboration/provider-concurrency, /router/collaboration/role-problems, /router/collaboration/dispatched-sessions',
+      '[dsh-router] workbench routes registered: /router/collaboration/records, /router/collaboration/record, /router/collaboration/roles, /router/collaboration/models, /router/collaboration/prompt, /router/collaboration/model-levels, /router/collaboration/model-weights, /router/collaboration/provider-concurrency, /router/collaboration/role-problems, /router/collaboration/dispatched-sessions, /router/collaboration/session-rules/refresh',
     )
   } catch (error) {
     console.warn(

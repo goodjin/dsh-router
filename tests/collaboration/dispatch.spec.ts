@@ -187,27 +187,15 @@ describe('dispatch_composes_duty — 代码拼装初始指令（公共段 + 末�
     expect(text).toContain('你的角色与职责')
   })
 
-  it('给 duty：公共段原样在前，角色名与职责正文在 briefing 之后的末尾个体段', () => {
+  it('不再有职责正文尾巴：初始指令只剩共享背景（可选）+ 公共段', () => {
     const input = { task: '改造登录模块', taskId: 'task-1', rootSessionId: 'root-1' }
-    const common = composeDispatchInstruction(input)
-    const text = composeDispatchInstruction({ ...input, duty: { roleName: '执行者', description: '接受分工后独立完成具体工作。' } })
-    // 公共段结构与顺序不变：两段式 = 公共段 + 追加在末尾的个体段。
-    expect(text.startsWith(common)).toBe(true)
-    expect(text).toContain('你的角色：执行者。')
-    expect(text).toContain('接受分工后独立完成具体工作。')
-    expect(text.indexOf('接受分工后独立完成具体工作。')).toBeGreaterThan(text.indexOf('改造登录模块'))
-    expect(text.endsWith('接受分工后独立完成具体工作。')).toBe(true)
-  })
-
-  it('职责正文为空：个体段照给角色名，并如实说明模板没写职责', () => {
-    const text = composeDispatchInstruction({
-      task: '改造登录模块',
-      taskId: 'task-1',
-      rootSessionId: 'root-1',
-      duty: { roleName: '执行者', description: '   ' },
-    })
-    expect(text).toContain('你的角色：执行者。')
-    expect(text).toContain('（该角色模板未写职责说明）')
+    const text = composeDispatchInstruction(input)
+    expect(text.startsWith('本次任务：')).toBe(true)
+    expect(text).toContain('改造登录模块')
+    expect(text).toContain('你的角色与职责在系统提示词')
+    expect(text).not.toContain('## 你的角色与职责')
+    // 纯函数：相同入参恒等输出
+    expect(composeDispatchInstruction(input)).toBe(text)
   })
 })
 
@@ -241,11 +229,10 @@ describe('dispatch_spawns_and_records — 创建子会话并登记分工记录',
     expect(result.childId).toBe('child-9')
     const started = sub.started()!
     expect(started.provider).toBe('spawn')
-    // B1 双轨：初始指令末尾带角色名与职责正文（个体段，在 briefing 之后）；系统层另有同一份。
+    // 方案 B：初始指令不再附职责正文（职责只进子会话的系统提示词快照）。
     expect(started.promptText).toContain('改造登录模块')
-    expect(started.promptText).toContain('你的角色：执行者。')
-    expect(started.promptText).toContain('拆解并汇总。')
-    expect(started.promptText.indexOf('拆解并汇总。')).toBeGreaterThan(started.promptText.indexOf('改造登录模块'))
+    expect(started.promptText).not.toContain('你的角色：执行者。')
+    expect(started.promptText).not.toContain('拆解并汇总。')
     expect(started.parent).toBe(EXEC.agent)
     expect(started.maxDepth).toBe(2)
     expect(started.delivery).toBe('parent')
@@ -611,11 +598,10 @@ describe('dispatch role models', () => {
     // 洗牌：random=0 → j=0, 交换 [0] 和 [1] → [openai, deepseek]
     expect(request?.agentOptions).toEqual({ provider: 'openai', model: 'gpt-4.1', reasoningEffort: 'medium' })
     expect(Object.keys(request!.agentOptions!)).toEqual(['provider', 'model', 'reasoningEffort'])
-    // 职责只在个体段（末尾），不在公共段；模型围栏标记与模型名都不混进指令。
+    // 方案 B：职责不进初始指令；模型围栏标记与模型名也不混进指令。
     expect(request?.prompt?.[0]?.text).not.toContain('dsh-router:models')
     expect(request?.prompt?.[0]?.text).not.toContain('openai')
-    expect(request?.prompt?.[0]?.text).toContain('只写职责')
-    expect(request?.prompt?.[0]?.text.indexOf('只写职责')).toBeGreaterThan(request!.prompt![0]!.text.indexOf('改造登录模块'))
+    expect(request?.prompt?.[0]?.text).not.toContain('只写职责')
     expect(result.model).toEqual({ provider: 'openai', model: 'gpt-4.1' })
     expect(runs.get('child-model')?.parentSessionId).toBe('parent-9')
     expect(runs.get('child-model')?.sequence).toEqual([
@@ -1536,7 +1522,6 @@ describe('dispatch explicit model — B4 边界覆盖', () => {
     const switcher = createModelSwitch({
       runs,
       records,
-      activeTasks: { refresh: async () => undefined },
       signal: new AbortController().signal,
       getAgents: () => ({ get: (id: string) => (id === 'child-sw' ? child : id === 'parent-1' ? parent : undefined) }),
       getSubagents: () => ({ sendMessage }),
@@ -1901,7 +1886,6 @@ describe('dispatch explicit model list — models 数组', () => {
     const switcher = createModelSwitch({
       runs,
       records,
-      activeTasks: { refresh: async () => undefined },
       signal: new AbortController().signal,
       getAgents: () => ({ get: (id: string) => (id === 'child-list-sw' ? child : id === 'parent-1' ? parent : undefined) }),
       getSubagents: () => ({ sendMessage }),

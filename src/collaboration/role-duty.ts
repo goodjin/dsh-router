@@ -75,6 +75,11 @@ export interface RoleDutyService {
    */
   kind(sessionId: string): SessionKind
   /**
+   * 同步读盘上的会话绑定（子会话绑定文件在才返回；根会话、读不了、坏文件 → undefined）。
+   * 与 rootSessionId 同款语义：同步、宁缺勿错、绝不抛。
+   */
+  binding?(sessionId: string): SessionBinding | undefined
+  /**
    * 同步取根会话 ID（渲染期可用）：子会话（绑定文件在）读盘 parseBinding 取 rootSessionId；
    * 根会话（确认不在）、读不了、坏文件 → undefined。与 kind() 同一条 lstat 路径，
    * 同款语义：同步、宁缺勿错、绝不抛。
@@ -372,6 +377,19 @@ export function createRoleDutyService(deps: RoleDutyDeps): RoleDutyService {
       if (sync !== 'root') return sync
       // 3) 后台确认过是子会话的仍按子会话算（绑定写盘失败等异常路径的兜底）。
       return kinds.get(sessionId) === 'child' ? 'child' : 'root'
+    },
+    binding(sessionId: string): SessionBinding | undefined {
+      const path = bindingPath(deps.dataDir, sessionId)
+      try {
+        lstatSync(path)
+      } catch {
+        return undefined
+      }
+      try {
+        return parseBinding(readFileSync(path, 'utf8'))
+      } catch {
+        return undefined
+      }
     },
     rootSessionId(sessionId: string): string | undefined {
       // 与 kind() 同一条 lstat 路径：绑定文件在（子会话）才读盘取 rootSessionId；

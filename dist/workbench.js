@@ -478,6 +478,8 @@ const COLLABORATION_ROLE_PROBLEMS_PATH = "/router/collaboration/role-problems";
 * GET → { rows, generatedAt }，带 ETag；If-None-Match 命中返回 304。只读。
 */
 const COLLABORATION_DISPATCHED_SESSIONS_PATH = "/router/collaboration/dispatched-sessions";
+/** 工作台显式刷新某个会话的规则快照（人管理面；模型没有对应工具）。 */
+const COLLABORATION_SESSION_RULES_REFRESH_PATH = "/router/collaboration/session-rules/refresh";
 /** POST 体上限：1MiB（1024×1024）简单 UI 传输限（非源存储约束）；按累计字节计，非 string 长度。 */
 const BODY_LIMIT = 1024 * 1024;
 /**
@@ -667,6 +669,9 @@ function registerCollaborationRoutes(ctx, deps) {
 		};
 		if (typeof body.id === "string" && body.id.trim() !== "") input.id = body.id.trim();
 		const saved = await deps.roles.save(input);
+		try {
+			deps.sessionRules?.refreshRoleCatalog?.();
+		} catch {}
 		return {
 			status: 200,
 			body: JSON.stringify(saved)
@@ -992,6 +997,53 @@ function registerCollaborationRoutes(ctx, deps) {
 			})
 		};
 	});
+	/**
+	* 工作台显式刷新某个会话的规则快照（人管理面；模型没有对应工具，不做跨会话程序化通道）。
+	* 只刷新操作者点名的一个会话；服务端校验 sessionId 合法（非空、无路径分隔符），
+	* 目标文件由服务端用 PathGuard 守在 collaboration/sessions 里；安全文件不动。
+	* 成功 → { ok:true, contentHash, previousHash }（contentHash 为落盘后再读回校验的哈希）；
+	* 失败 → 非 200 + { ok:false, code, message }，不装成功。
+	*/
+	handle(COLLABORATION_SESSION_RULES_REFRESH_PATH, ["POST"], async (request) => {
+		const sessionId = (await parseJsonObject(request)).sessionId;
+		if (typeof sessionId !== "string" || sessionId.trim() === "" || /[/\\\0]/.test(sessionId)) return {
+			status: 400,
+			body: JSON.stringify({
+				ok: false,
+				code: "INVALID_INPUT",
+				message: "sessionId 必须是非空字符串，且不含路径分隔符或空字节"
+			})
+		};
+		const service = deps.sessionRules;
+		if (service === void 0) return {
+			status: 500,
+			body: JSON.stringify({
+				ok: false,
+				code: "IO_ERROR",
+				message: "会话规则快照服务不可用"
+			})
+		};
+		const result = await service.refresh(sessionId);
+		if (!result.ok) {
+			const code = result.code ?? "IO_ERROR";
+			return {
+				status: code === "INVALID_INPUT" ? 400 : code === "NOT_FOUND" ? 404 : 500,
+				body: JSON.stringify({
+					ok: false,
+					code,
+					message: result.message ?? "刷新规则失败"
+				})
+			};
+		}
+		return {
+			status: 200,
+			body: JSON.stringify({
+				ok: true,
+				contentHash: result.contentHash,
+				previousHash: result.previousHash ?? null
+			})
+		};
+	});
 	handle(COLLABORATION_ROLE_PROBLEMS_PATH, ["GET"], async () => {
 		const problems = deps.roleProblems === void 0 ? [] : await deps.roleProblems();
 		return {
@@ -1079,6 +1131,7 @@ function apply(ctx) {
 			records: ctx.routerCollaboration.records,
 			roles: ctx.routerCollaboration.roles,
 			routerPrompt: ctx.routerCollaboration.routerPrompt,
+			sessionRules: ctx.routerCollaboration.sessionRules,
 			sessionController: () => scFace,
 			llm: () => llmFace,
 			modelLevels: ctx.routerCollaboration.modelLevels,
@@ -1087,7 +1140,7 @@ function apply(ctx) {
 			roleProblems: ctx.routerCollaboration.roleProblems,
 			dispatchedSessions: createDispatchedSessionsSource({ dataDir: ctx.routerCollaboration.dataDir })
 		});
-		console.log("[dsh-router] workbench routes registered: /router/collaboration/records, /router/collaboration/record, /router/collaboration/roles, /router/collaboration/models, /router/collaboration/prompt, /router/collaboration/model-levels, /router/collaboration/model-weights, /router/collaboration/provider-concurrency, /router/collaboration/role-problems, /router/collaboration/dispatched-sessions");
+		console.log("[dsh-router] workbench routes registered: /router/collaboration/records, /router/collaboration/record, /router/collaboration/roles, /router/collaboration/models, /router/collaboration/prompt, /router/collaboration/model-levels, /router/collaboration/model-weights, /router/collaboration/provider-concurrency, /router/collaboration/role-problems, /router/collaboration/dispatched-sessions, /router/collaboration/session-rules/refresh");
 	} catch (error) {
 		console.warn("[dsh-router] workbench routes registration failed:", error instanceof Error ? error.message : String(error));
 	}

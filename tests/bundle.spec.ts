@@ -168,8 +168,14 @@ describe('cordis.patch.yml 的装载行', () => {
     const names = new Set([...PATCH_TEXT.matchAll(/name:\s*'(@deepseek-ai\/[^']+)'/g)].map((m) => m[1]))
     expect(names).toContain('@deepseek-ai/dsh-compaction-basic')
     expect(names).toContain('@deepseek-ai/dsh-command-compact')
-    expect(names).toContain('@deepseek-ai/dsh-compaction-tool-result-pruner')
+    // 方案 B：去掉 tool-result-pruner 行（正常压力下不改写历史中间）；回滚只需把该行加回。
+    expect(names).not.toContain('@deepseek-ai/dsh-compaction-tool-result-pruner')
+    expect(PATCH_TEXT).not.toContain('toolResultPruner')
     expect(names).not.toContain('@goodjin2/dsh-router/compaction')
+    // 压缩阈值：0.92 / retain 0.16 / auto true（auto 保持 true，溢出恢复依赖它）。
+    expect(PATCH_TEXT).toMatch(/thresholdRatio:\s*0\.92/)
+    expect(PATCH_TEXT).toMatch(/retainRatio:\s*0\.16/)
+    expect(PATCH_TEXT).toMatch(/auto:\s*true/)
   })
 })
 
@@ -192,19 +198,19 @@ function routerPresetPlugins(doc: unknown): unknown[] {
 }
 
 describe('persona 文本与 personaPrompt 单一来源逐字同步', () => {
-  it('Router persona complete:true，prefix 即 personaPrompt（生成脚本实际导入）', () => {
+  it('Router persona 不再 complete:true（唯一 complete 段是 router-rules），prefix 即 personaPrompt', () => {
     const doc = parseYml(PATCH_TEXT)
     const plugins = routerPresetPlugins(doc)
     const persona = plugins
       .map((p) => p as { name?: string; config?: { prefix?: string; complete?: boolean } })
       .find((p) => p.name === '@deepseek-ai/dsh-persona')
     expect(persona, 'Router 预设必须有 persona 行').toBeTruthy()
-    expect(persona?.config?.complete).toBe(true)
+    // 不得与 router-rules 形成两个 complete 段（宿主会拒绝）。
+    expect(persona?.config?.complete).not.toBe(true)
     const prefix = persona?.config?.prefix ?? ''
     expect(prefix.trim()).toBe(personaPrompt.trim())
-    // C5 看守：complete 段唯一——不残留 persona 行之外的 complete 来源
+    // C5 看守：不残留第二份 complete 来源。
     expect(PATCH_TEXT).not.toMatch(/id:\s*router-prompt-section\b/)
-    // Router 手册不再进 persona（persona 只是中性兜底身份）
     expect(prefix).not.toContain('拷问式对齐')
   })
 

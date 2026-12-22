@@ -1,28 +1,39 @@
 /**
- * 轻量协作上下文构建 buildCollaborationContext（计划 Task 2A，Layer 2）。
+ * 协作规则快照正文构建 buildCollaborationContext（方案 B，2026-12-22 起）。
  *
- * 纯函数：只依据 {sessionId, dataDir} 产出一段面向模型的文本，无任何 DB/文件系统/宿主
- * 访问，不含时间戳、动态账本或推断归属。dataDir 是插件数据根，按正常路径拼接一次
- * collaboration 子目录（仅 node:path，宿主侧）。报告的是当前会话 sessionId（不是推断的
- * root）；根会话信息按会话种类渲染：child 且拿到 rootSessionId 就注入真值（不再要子会话
- * 向上级问）；root 注入「rootSessionId = 本会话 ID」；取不到时宁缺勿错，保留「向上级
- * 询问」的纪律与一句轻提示。当前会话 ID 永不会被改写成（臆造的）root。
+ * 纯函数：只依据入参产出面向模型的文本，无任何 DB/文件系统/宿主访问，不含时间戳、
+ * 动态任务状态或推断归属。根会话与子会话各一份固定正文，写入会话级规则快照
+ * （session-rules.ts）后，系统提示词里只返回快照文本（+ 已采纳的安全收紧文本）。
  *
- * 段落顺序按「共享在前、个体在后」排：协作目录 / 工具清单在同一任务树的各个会话里
- * 逐字节相同（放在前面就是所有成员共享的那段前缀）；活跃任务与角色清单只给 root
- * （子会话不渲染这两节，见 buildCollaborationContext）；按会话/角色不同的内容（当前
- * 会话 ID、根会话信息、你的角色与职责 / Router 手册）放在后面，不提前打断前缀。
+ * 方案 B 的核心变化：
+ * - **不再注入活跃任务**（删除原 renderTasks 与 tasks 入参）；工作记录只由工具按需查询。
+ * - 根会话快照包含：中性身份、协作目录与「文件是唯一事实源」、十条工具与记录种类、
+ *   当前会话 ID 与「rootSessionId = 本会话 ID」、Router 手册全文、角色目录（名称 + 职责首行）
+ *   与工具用法（记录按需查、规则固定、刷新走工作台）。
+ * - 子会话快照包含：同一句中性身份、协作目录与工具名、本会话 ID / 根会话 ID / 父会话 ID、
+ *   角色名与职责全文、子会话工作协议（taskId、报告链、不要猜根会话）。
+ * - 不含手册、角色目录、任务总览。
  */
 
 import { join } from 'node:path'
 
+import { personaPrompt } from './prompt.ts'
 import { CollaborationError } from './types.ts'
 import { COLLABORATION_TOOL_NAMES } from './tools.ts'
-import type { ActiveTaskView } from './active-tasks.ts'
 import type { RoleDuty, SessionKind } from './role-duty.ts'
 
 /** 协作目录名（与 RecordStore/RoleStore 的命名空间一致；只拼一次）。 */
 const COLLABORATION_DIR = 'collaboration'
+
+/** 规则快照不可用时的固定句（缺 agent.id、快照损坏且无内存、懒生成失败都用它）。 */
+export const UNAVAILABLE_RULES_NOTE = '规则快照不可用，用工具查记录。'
+
+/** 根会话快照里的工具用法与规则更新说明（纯静态，逐字稳定）。 */
+export const RULES_TOOL_USAGE_HEADING = '## 工具用法与规则更新'
+export const RULES_TOOL_USAGE_LINES = [
+  '- 工作记录（task / assignment / report / summary）不自动注入上下文；查记录用 router_record_list / router_record_read，派发用 router_dispatch，交接用 router_compact（阶段结束、进入新阶段或上下文明显变长时再调）。',
+  '- 规则（Router 手册、角色目录、角色职责）在本会话创建时固定进系统提示词；改规则只影响之后新开的会话。要让本会话生效，请人在工作台刷新该会话的规则（POST /router/collaboration/session-rules/refresh）。',
+].join('\n')
 
 export interface CollaborationContextInput {
   /** 当前会话 ID（原样报告，不当作 root 推断）。 */
@@ -30,43 +41,31 @@ export interface CollaborationContextInput {
   /** 插件数据根，内部拼一次 collaboration 子目录。 */
   dataDir: string
   /**
-   * 角色模板清单（注入给模型挑选）：undefined = 尚未加载（提示用工具自查）；
-   * 空数组 = 库里没有角色（指引新建）。纯函数不取数，由调用方喂入。
+   * 角色模板清单（根会话懒生成时来自同步角色目录缓存；undefined = 未提供/尚未加载）。
+   * 只用于根会话快照。
    */
   roles?: ReadonlyArray<{ name: string; description: string }>
+  /** 角色目录读取失败（懒生成时目录读失败）：写固定句「角色目录读取失败，用 router_role_list 查询」。 */
+  roleCatalogFailed?: boolean
   /**
-   * 当前会话的活跃任务视图（完整描述 + 子会话）：undefined = 尚未加载（渲染「加载中」）；
-   * 空数组 = 没有活跃任务。纯函数不取数，由调用方喂入（见 active-tasks.ts）。
-   */
-  tasks?: readonly ActiveTaskView[]
-  /**
-   * 当前会话的角色职责（角色名 + 职责正文）：undefined = 这不是被派发的子会话，或职责
-   * 还没解析出来（宁缺勿错，不渲染职责段）。纯函数不取数，由调用方喂入（见 role-duty.ts）。
+   * 当前会话的角色职责（角色名 + 职责正文）：子会话快照渲染它；根会话不渲染。
+   * 纯函数不取数，由调用方喂入（见 role-duty.ts）。
    */
   duty?: RoleDuty
-  /**
-   * Router 手册文本（来自固定名文件 collaboration/prompts/router.md；渲染期读失败时
-   * 由调用方给内置默认）。**只在会话种类是 'root' 时注入**。纯函数不取数，由调用方
-   * 喂入（见 router-prompt.ts）。
-   */
+  /** Router 手册文本（根会话快照渲染；**只在会话种类是 'root' 时注入**）。 */
   routerPrompt?: string
   /** Router 手册文件路径（注入时告知用户这个文件可改；纯展示）。 */
   routerPromptPath?: string
   /**
-   * 会话种类（判据＝盘上的会话绑定文件，见 role-duty.ts）：
-   * 'root' ＝确认不是被派发子会话（根会话 / Router 会话）；
-   * 'child' ＝被派发的子会话（手册一个字不进）；
-   * 'unknown' ＝还没查到（宁缺勿错，两段都不渲染）。
-   * **不要用「职责缓存有没有命中」当判据**——缓存未命中既可能是根会话，也可能是
-   * 子会话的缓存过期；用错判据会把根会话专属内容注进子会话。
+   * 会话种类：'root' 根会话；'child' 被派发的子会话；'unknown' 还没查到（宁缺勿错）。
    */
   sessionKind?: SessionKind
-  /**
-   * 当前会话的根会话 ID（子会话来自盘上绑定文件，见 role-duty.ts 的 rootSessionId()；
-   * 根会话没有绑定文件 → undefined）。只有 sessionKind === 'child' 且有值时注入根会话行；
-   * 'root' 由种类自己说明「rootSessionId = 本会话 ID」；取不到时宁缺勿错（不臆造根）。
-   */
+  /** 当前会话的根会话 ID（子会话来自绑定文件；根会话没有绑定文件 → undefined）。 */
   rootSessionId?: string
+  /** 父会话 ID（派发子会话时已知才写；只用于子会话快照）。 */
+  parentSessionId?: string
+  /** 子会话归属的任务 ID（派发时写入；只用于子会话快照的工作协议）。 */
+  taskId?: string
 }
 
 /** 非空字符串校验（坏入参直接拒绝，不产出误导文本）。 */
@@ -77,17 +76,20 @@ function requireNonEmptyString(value: unknown, what: string): string {
   return value
 }
 
+/** 规则快照不可用时的固定常量文本（协作目录 + 固定句）。 */
+export function unavailableRulesText(dataDir: string): string {
+  const dir = typeof dataDir === 'string' && dataDir !== '' ? join(dataDir, COLLABORATION_DIR) : 'collaboration'
+  return [
+    '协作记录目录：' + dir,
+    '所有工作记录与角色模板都存在该目录下的 JSON 文件里，文件是唯一事实源。',
+    UNAVAILABLE_RULES_NOTE,
+  ].join('\n')
+}
+
 /**
- * 构建协作上下文文本。纯函数：相同入参恒等输出，可安全在渲染期重复调用。
+ * 构建协作规则快照正文。纯函数：相同入参恒等输出。
  *
- * **段落顺序按「共享在前、个体在后」排**（2026-12-17 起）：协作目录 / 工具清单在同一任务树的
- * 各个会话里逐字节相同（放在前面就是所有成员共享的那段前缀）；活跃任务与角色清单只给 root
- * （子会话不渲染这两节，见下）；按会话/角色不同的内容（当前会话 ID、根会话信息、你的角色与职责
- * / Router 手册）放在后面，不提前打断前缀。
- *
- * **子会话（sessionKind === 'child'）不渲染「活跃任务」与「角色模板（专业类型）」两节**：
- * 这两节是 Router 挑人、对账用的总览，子会话的活由派发时的任务说明与初始指令承载，不需要
- * 再注入这两节占上下文。root 与 unknown 保持原样（unknown 还没查到种类，宁可都渲染也不漏）。
+ * 根会话与子会话的正文不同（由 sessionKind 决定）；不再渲染活跃任务段。
  */
 export function buildCollaborationContext(input: CollaborationContextInput): string {
   if (typeof input !== 'object' || input === null || Array.isArray(input)) {
@@ -95,35 +97,38 @@ export function buildCollaborationContext(input: CollaborationContextInput): str
   }
   const sessionId = requireNonEmptyString(input.sessionId, 'sessionId')
   const dataDir = requireNonEmptyString(input.dataDir, 'dataDir')
-  // 正常路径拼接一次协作子目录；node:path 仅做路径计算，不触碰文件系统。
   const collaborationDir = join(dataDir, COLLABORATION_DIR)
   const toolList = COLLABORATION_TOOL_NAMES.join(', ')
-  // 子会话不渲染活跃任务与角色清单两节；root / unknown 照常渲染。
   const isChild = input.sessionKind === 'child'
 
-  return [
+  const lines: string[] = [
+    personaPrompt,
+    '',
     '协作记录目录：' + collaborationDir,
     '所有工作记录与角色模板都存在该目录下的 JSON 文件里，文件是唯一事实源。',
     '',
     '可用的协作工具（共 ' + String(COLLABORATION_TOOL_NAMES.length) + ' 个）：' + toolList,
     '记录种类：task（任务说明）、assignment（分工记录）、report（工作报告）、summary（汇总报告）。',
-    ...(isChild ? [] : ['', ...renderTasks(input.tasks), ...renderRoles(input.roles)]),
     '',
     '当前会话 ID：' + sessionId,
     ...renderRootSessionInfo(input),
-    '',
-    ...renderRoleSection(input),
-  ].join('\n')
+  ]
+
+  if (isChild) {
+    lines.push('', ...renderRoleSection(input), ...renderChildProtocol(input))
+  } else {
+    lines.push('', ...renderRoleSection(input), ...renderRoles(input.roles, input.roleCatalogFailed), '', RULES_TOOL_USAGE_HEADING, RULES_TOOL_USAGE_LINES)
+  }
+  // 去掉末尾多余空行，保证正文稳定以非空行结尾。
+  while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop()
+  return lines.join('\n')
 }
 
 /**
  * 根会话信息段（按会话种类，宁缺勿错，绝不臆造根）：
- *
- * - 'child' 且拿到 rootSessionId → 注入真值（子会话明确自己的根，不用再向上级问）；
- * - 'root' → 注入「你就是本任务树的根会话：rootSessionId = 本会话 ID」与用法
- *   （根会话没有上级，不再出现「向上级询问」的误导）；
- * - 'unknown' / 'child' 但 root 取不到 / 种类缺失 → 不注入根会话行；保留「必须由父级
- *   显式传入、拿不到就向上级询问」的纪律与一句轻提示「解析中，暂不可用」。
+ * - 'child' 且拿到 rootSessionId → 注入真值；
+ * - 'root' → 注入「rootSessionId = 本会话 ID」；
+ * - 'unknown' / child 但 root 取不到 → 保留「向上级询问」的纪律。
  */
 function renderRootSessionInfo(input: CollaborationContextInput): string[] {
   if (input.sessionKind === 'root') {
@@ -143,15 +148,14 @@ function renderRootSessionInfo(input: CollaborationContextInput): string[] {
 
 /**
  * 角色段：按**会话种类**分三种情况。
- *
- * - 'child'（被派发的子会话）→ 职责已解析就注入「你的角色与职责」；没解析（缓存过期、
- *   角色模板缺失、解析失败）→ **两段都不渲染**（宁缺勿错，与引入手册之前一致）。
- *   手册一个字都不进子会话。
- * - 'root'（确认不是子会话：根会话 / Router 会话）→ 注入 **Router 手册**（内容来自固定名
- *   文件 collaboration/prompts/router.md，用户可改）。手册缺席时宁缺勿错，不渲染空段。
- * - 'unknown'（还没查到）→ 两段都不渲染，后台继续查。
+ * - 'child' → 职责已解析就注入「你的角色与职责」；没解析 → 不渲染（宁缺勿错）。
+ * - 'root' → 注入 Router 手册（手册缺席时不渲染空段）。
+ * - 'unknown' → 两段都不渲染。
  */
 function renderRoleSection(input: CollaborationContextInput): string[] {
+  if (input.sessionKind === 'child') {
+    return input.duty === undefined ? [] : renderDuty(input.duty)
+  }
   if (input.duty !== undefined) return renderDuty(input.duty)
   if (input.sessionKind !== 'root') return []
   const manual = input.routerPrompt
@@ -161,17 +165,14 @@ function renderRoleSection(input: CollaborationContextInput): string[] {
     '你是 Router 主会话——没有派发角色职责的会话按 Router 工作。下面是 Router 手册（你的行事规则）：',
   ]
   if (typeof input.routerPromptPath === 'string' && input.routerPromptPath !== '') {
-    lines.push(`（手册来自文件：${input.routerPromptPath}——改这个文件即可改 Router 规则，无需重建插件。）`)
+    lines.push(`（手册来自文件：${input.routerPromptPath}——改这个文件即可改 Router 规则；已有会话要生效请在工作台刷新该会话。）`)
   }
   lines.push(manual.trim())
   lines.push('')
   return lines
 }
 
-/**
- * 角色职责段：被派发的子会话才有的「你的角色与职责」。职责由角色模板设定，在系统提示词
- * 里注入——初始指令里不再重复角色名与职责正文。非派发会话（根会话等）没有这一段。
- */
+/** 角色职责段：被派发的子会话才有的「你的角色与职责」。 */
 function renderDuty(duty: RoleDuty): string[] {
   const lines = [
     '## 你的角色与职责',
@@ -187,36 +188,23 @@ function renderDuty(duty: RoleDuty): string[] {
   return lines
 }
 
-/**
- * 活跃任务段：每步重渲染、原地替换、不进历史。注入**完整描述**（用户选择）与子会话，
- * 让「现在要做什么」「追加需求该发给谁」始终在眼前；写清任务描述就是给未来的自己留状态。
- */
-function renderTasks(tasks: readonly ActiveTaskView[] | undefined): string[] {
-  const header = '## 活跃任务（每步重渲染，不占历史；任务描述是「现在要做什么」的权威来源，写清楚它）'
-  if (tasks === undefined) {
-    return [header, '活跃任务视图加载中；需要立刻核对用 router_record_list(kind=task)。', '']
+/** 子会话工作协议：任务 id、报告链、不要猜根会话。 */
+function renderChildProtocol(input: CollaborationContextInput): string[] {
+  const lines = ['## 子会话工作协议']
+  if (typeof input.taskId === 'string' && input.taskId !== '') {
+    lines.push(`- 本任务 taskId：${input.taskId}——你的分工记录与工作报告都挂在这个任务下。`)
   }
-  if (tasks.length === 0) {
-    return [header, '当前没有活跃任务。', '']
-  }
-  const lines: string[] = [header]
-  for (const task of tasks) {
-    lines.push(`### [${task.workLabel}] ${task.title}（taskId：${task.taskId}）`)
-    lines.push(task.body.trim() === '' ? '（无描述）' : task.body)
-    if (task.sessions.length === 0) {
-      lines.push('子会话：尚未派发（用 router_dispatch 派发；省略 taskId 会新建任务，给 taskId 就挂在本任务下）。')
-    } else {
-      lines.push('子会话（追加/修改需求用 router_dispatch(mode=continue, expectedChildId=…)）：')
-      for (const link of task.sessions) lines.push(`- ${link.label}：${link.sessionId}`)
-    }
-    lines.push('')
-  }
+  lines.push('- 报告链：进度、问题与结果报给上级 Router；完成后用 router_record_create 保存工作报告（report，标注工作标签），并把结果与产物位置写清楚。')
+  lines.push('- rootSessionId 必须由上级显式传入；拿不到就问上级，不要自行推断或猜测。')
   return lines
 }
 
-/** 角色清单段：注入名称与首行摘要（v2 两层结构）+ 用法指引；缺失/为空各自如实说明并指向工具。 */
-function renderRoles(roles: ReadonlyArray<{ name: string; description: string }> | undefined): string[] {
+/** 角色清单段：注入名称与首行摘要（v2 两层结构）+ 用法指引；缺失/失败/为空各自如实说明并指向工具。 */
+function renderRoles(roles: ReadonlyArray<{ name: string; description: string }> | undefined, failed?: boolean): string[] {
   const header = '角色模板（专业类型）：派子会话时只写任务要求；选中角色的职责说明由代码注入子会话的系统提示词。'
+  if (failed === true) {
+    return [header, '角色目录读取失败，用 router_role_list 查询。']
+  }
   if (roles === undefined) {
     return [header, '角色清单暂不可用（尚未加载完成）：用 router_role_list 查询最新。']
   }
@@ -230,7 +218,7 @@ function renderRoles(roles: ReadonlyArray<{ name: string; description: string }>
   ]
 }
 
-/** 职责摘要：取第一个非空行（v2 两层结构的首行；清单只注入摘要，控制上下文体积，全文派发时才用）。 */
+/** 职责摘要：取第一个非空行（v2 两层结构的首行）。 */
 function dutySummary(description: string): string {
   for (const line of description.split('\n')) {
     const trimmed = line.trim()

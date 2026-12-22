@@ -554,3 +554,29 @@ describe('buildCollaborationTools — real owned store roundtrip', () => {
     expect(manualRead.name).toBe('文档')
   })
 })
+
+describe('router_role_save — 角色保存成功后同步重读角色目录缓存', () => {
+  it('save 成功调用一次 refreshRoleCatalog；保存失败不调用', async () => {
+    const { records, roles } = makeFakeStores()
+    let refreshed = 0
+    const sessionRules = {
+      freezeChild: async () => ({ ok: true }),
+      freezeRoot: async () => ({ ok: true }),
+      remove: async () => {},
+      refreshRoleCatalog: () => {
+        refreshed += 1
+        return { status: 'ok' as const, entries: [] }
+      },
+    }
+    const tools = buildCollaborationTools({ records, roles, sessionRules: sessionRules as never })
+    const save = tools.find((tool) => tool.name === 'router_role_save')!
+    await save.execute({ input: { name: '新角色', description: '职责' } }, {})
+    expect(refreshed).toBe(1)
+
+    const failingRoles: RoleStore = { ...roles, save: async () => { throw new CollaborationError('IO_ERROR', '写失败') } }
+    const failingTools = buildCollaborationTools({ records, roles: failingRoles, sessionRules: sessionRules as never })
+    const failingSave = failingTools.find((tool) => tool.name === 'router_role_save')!
+    await expect(failingSave.execute({ input: { name: '新角色', description: '职责' } }, {})).rejects.toMatchObject({ code: 'IO_ERROR' })
+    expect(refreshed).toBe(1)
+  })
+})

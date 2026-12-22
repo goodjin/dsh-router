@@ -64,19 +64,17 @@ describe('preset_one_entry — exactly one user-selectable Router preset', () =>
     expect(presets[0]?.name).toBe('Router')
   })
 
-  it('preset persona is complete:true with the neutral one-line personaPrompt single source', () => {
+  it('preset persona 不再 complete:true，prefix 即 personaPrompt 单一来源', () => {
     const plugins = presetConfigs()[0]?.plugins ?? []
     const persona = plugins
       .map((p) => p as { name?: string; config?: { prefix?: string; complete?: boolean } })
       .find((p) => p.name === '@deepseek-ai/dsh-persona')
     expect(persona, 'Router 预设必须有 persona 行').toBeTruthy()
-    expect(persona?.config?.complete).toBe(true)
-    // prefix 即 personaPrompt（单一来源；逐字一致，允许末尾换行的块标量归一）
+    // 唯一 complete 段是 router-rules；persona 不得再声明 complete。
+    expect(persona?.config?.complete).not.toBe(true)
     const prefix = persona?.config?.prefix ?? ''
     expect(prefix.trim()).toBe(personaPrompt.trim())
-    // Router 手册不在 persona 里（它在固定名文件，由协作上下文行注入）
     expect(prefix).not.toContain('拷问式对齐')
-    // 不得残留第二份 persona/complete 来源（prompt-section 行已退役）
     expect(PATCH_TEXT).not.toMatch(/id:\s*router-prompt-section\b/)
   })
 
@@ -124,8 +122,8 @@ describe('preset_one_entry — exactly one user-selectable Router preset', () =>
     // 默认压缩（原生 compaction 组，非旧 @goodjin2/dsh-router/compaction）
     expect(names).toContain('@deepseek-ai/dsh-compaction-basic')
     expect(names).toContain('@deepseek-ai/dsh-command-compact')
-    expect(names).toContain('@deepseek-ai/dsh-compaction-tool-result-pruner')
-    // 旧自定义压缩行退役
+    // 方案 B：preset 去掉 tool-result-pruner 行
+    expect(names).not.toContain('@deepseek-ai/dsh-compaction-tool-result-pruner')
     expect(names).not.toContain('@goodjin2/dsh-router/compaction')
   })
 })

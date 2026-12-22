@@ -26,7 +26,6 @@ import {
 import { buildCollaborationContext } from '../../src/collaboration/context.ts'
 import { createRecordStore } from '../../src/collaboration/records.ts'
 import { createRoleStore } from '../../src/collaboration/roles.ts'
-import { apply as contextApply } from '../../src/context.ts'
 
 const roots: string[] = []
 afterAll(async () => {
@@ -101,11 +100,11 @@ describe('共享任务背景 — 同一任务树的成员拿到同一段文字',
     expect(bgOf(first!)).toContain('改造登录模块')
     expect(bgOf(first!)).toContain('验收：三条用例全过')
     expect(bgOf(first!)).toContain(main.record.taskId)
-    // 各自的任务与职责仍在后面（背景不吞掉个体段）。
+    // 各自的任务仍在后面；职责只进系统提示词快照，不再拼进初始指令。
     expect(first!).toContain('改登录接口')
     expect(second!).toContain('补登录用例')
-    expect(first!).toContain('按分工完成改动并自检。')
-    expect(second!).toContain('写用例并跑回归。')
+    expect(first!).not.toContain('按分工完成改动并自检。')
+    expect(second!).not.toContain('写用例并跑回归。')
   })
 
   it('背景来自任务树的顶层任务：在子任务下派发，拿到的仍是顶层那段', async () => {
@@ -161,28 +160,21 @@ describe('共享任务背景 — 同一任务树的成员拿到同一段文字',
     expect(prompt.startsWith('本次任务：')).toBe(true)
   })
 
-  it('composeDispatchInstruction 是纯函数：背景块在最前，「本次任务：」在其后；不给背景时逐字节不变', () => {
+  it('composeDispatchInstruction 是纯函数：背景块在最前、「本次任务：」在其后；不带职责尾巴', () => {
     const base = { task: '改造登录模块', taskId: 'task-1', rootSessionId: 'root-1' }
     const withoutBackground = composeDispatchInstruction(base)
-    // 不给背景：输出与 B1 之前逐字节一致（公共段 + 末尾个体段）。
     expect(withoutBackground.startsWith('本次任务：')).toBe(true)
     const withBackground = composeDispatchInstruction({
       ...base,
-      duty: { roleName: '执行者', description: '按分工完成改动并自检。' },
       sharedBackground: formatTaskBackground({ taskId: 'task-1', title: '登录改造', body: '目标：改造登录' }),
     })
     expect(withBackground.startsWith(TASK_BACKGROUND_HEADING)).toBe(true)
     expect(withBackground.indexOf(TASK_BACKGROUND_HEADING)).toBeLessThan(withBackground.indexOf('本次任务：'))
-    // 职责个体段仍在末尾。
-    expect(withBackground.endsWith('按分工完成改动并自检。')).toBe(true)
-    // 纯函数：相同入参恒等输出。
-    expect(withBackground).toBe(
-      composeDispatchInstruction({
-        ...base,
-        duty: { roleName: '执行者', description: '按分工完成改动并自检。' },
-        sharedBackground: formatTaskBackground({ taskId: 'task-1', title: '登录改造', body: '目标：改造登录' }),
-      }),
-    )
+    expect(withBackground).not.toContain('## 你的角色与职责')
+    expect(withBackground).toBe(composeDispatchInstruction({
+      ...base,
+      sharedBackground: formatTaskBackground({ taskId: 'task-1', title: '登录改造', body: '目标：改造登录' }),
+    }))
   })
 
   it('formatTaskBackground：标题 + 完整说明，空说明如实标注', () => {
@@ -194,114 +186,15 @@ describe('共享任务背景 — 同一任务树的成员拿到同一段文字',
   })
 })
 
-describe('子会话的活跃任务 — 子会话不渲染任务段（2026-12-22 起）', () => {
-  interface CapturedEntry { name: string; order: number; text(assembly?: unknown): string }
-
-  function registerRow(face: Record<string, unknown>): CapturedEntry {
-    let captured: CapturedEntry | undefined
-    contextApply(
-      { systemPrompt: { context: (e: CapturedEntry) => { captured = e } }, routerCollaboration: face as never },
-      { order: 100 } as never,
-    )
-    return captured!
-  }
-
-  it('子会话：不查 activeTasks、不渲染任务段', () => {
-    const asked: string[] = []
-    const entry = registerRow({
-      dataDir: '/tmp/router-bg-child',
-      roles: { list: async () => [] },
-      roleDuties: {
-        get: () => undefined,
-        refresh: async () => undefined,
-        kind: () => 'child' as const,
-        rootSessionId: () => 'root-1',
-      },
-      activeTasks: {
-        get: (key: string) => {
-          asked.push(key)
-          return [{ taskId: 't-1', title: '改造登录', body: '目标：改造登录\n验收：三条用例全过', workLabel: '进行中', sessions: [] }]
-        },
-        refresh: async (key: string) => {
-          asked.push(key)
-          return []
-        },
-      },
-    })
-    const text = entry.text({ agent: { id: 'child-1' } })
-    // 子会话不查 activeTasks（因为不渲染任务段）
-    expect(asked).toHaveLength(0)
-    // 子会话不渲染任务段
-    expect(text).not.toContain('### [进行中] 改造登录（taskId：t-1）')
-    expect(text).not.toContain('验收：三条用例全过')
-    expect(text).not.toContain('## 活跃任务')
-  })
-
-  it('根会话：仍按本会话 ID 取（根会话 ID 就是它的会话 ID，行为不变）', () => {
-    const asked: string[] = []
-    const entry = registerRow({
-      dataDir: '/tmp/router-bg-root',
-      roles: { list: async () => [] },
-      roleDuties: {
-        get: () => undefined,
-        refresh: async () => undefined,
-        kind: () => 'root' as const,
-        rootSessionId: () => undefined,
-      },
-      activeTasks: {
-        get: (key: string) => {
-          asked.push(key)
-          return []
-        },
-        refresh: async (key: string) => {
-          asked.push(key)
-          return []
-        },
-      },
-    })
-    entry.text({ agent: { id: 'root-1' } })
-    expect(asked).toContain('root-1')
-  })
-})
-
-describe('上下文快照顺序 — 共享内容在前、个体内容在后', () => {
-  it('root 会话：协作目录/工具/活跃任务/角色清单在前；会话 ID、根会话信息、手册在后', () => {
-    const text = buildCollaborationContext({
-      sessionId: 'root-1',
-      dataDir: '/data/plugin',
-      sessionKind: 'root',
-      routerPrompt: '你是 Router 主会话。',
-      routerPromptPath: '/data/plugin/collaboration/prompts/router.md',
-      tasks: [{ taskId: 't-1', title: '改造登录', body: '目标', workLabel: '进行中', sessions: [] }],
-      roles: [{ name: '测试工程师', description: '写用例并跑回归。' }],
-    })
-    const at = (needle: string): number => text.indexOf(needle)
-    expect(at('协作记录目录')).toBeLessThan(at('可用的协作工具'))
-    expect(at('可用的协作工具')).toBeLessThan(at('## 活跃任务'))
-    expect(at('## 活跃任务')).toBeLessThan(at('角色模板（专业类型）'))
-    // 个体内容（按会话/角色不同）一律在后。
-    expect(at('角色模板（专业类型）')).toBeLessThan(at('当前会话 ID：root-1'))
-    expect(at('当前会话 ID：root-1')).toBeLessThan(at('你是本任务树的根会话'))
-    expect(at('你是本任务树的根会话')).toBeLessThan(at('## Router 手册'))
-  })
-
-  it('子会话：协作目录/工具在前；会话 ID、根会话信息、职责段在后（无任务段与角色清单）', () => {
-    const text = buildCollaborationContext({
-      sessionId: 'child-1',
-      dataDir: '/data/plugin',
-      sessionKind: 'child',
-      rootSessionId: 'root-1',
-      duty: { roleName: '执行者', description: '按分工完成改动并自检。' },
-      tasks: [{ taskId: 't-1', title: '改造登录', body: '目标', workLabel: '进行中', sessions: [] }],
-      roles: [{ name: '测试工程师', description: '写用例并跑回归。' }],
-    })
-    const at = (needle: string): number => text.indexOf(needle)
-    expect(at('协作记录目录')).toBeLessThan(at('可用的协作工具'))
-    expect(at('可用的协作工具')).toBeLessThan(at('当前会话 ID：child-1'))
-    expect(at('当前会话 ID：child-1')).toBeLessThan(at('根会话（rootSessionId）：root-1'))
-    expect(at('根会话（rootSessionId）：root-1')).toBeLessThan(at('## 你的角色与职责'))
-    // 子会话不渲染任务段与角色清单
-    expect(text).not.toContain('## 活跃任务')
-    expect(text).not.toContain('角色模板（专业类型）')
+describe('上下文快照 — 不再渲染活跃任务段', () => {
+  it('根会话与子会话正文都不含活跃任务段；共享内容在前', () => {
+    const root = buildCollaborationContext({ sessionId: 'root-1', dataDir: '/data/plugin', sessionKind: 'root', routerPrompt: '手册', roles: [{ name: '测试工程师', description: '写用例并跑回归。' }] })
+    expect(root).not.toContain('## 活跃任务')
+    expect(root.indexOf('协作记录目录')).toBeLessThan(root.indexOf('可用的协作工具'))
+    const child = buildCollaborationContext({ sessionId: 'child-1', dataDir: '/data/plugin', sessionKind: 'child', rootSessionId: 'root-1', duty: { roleName: '执行者', description: '按分工完成改动并自检。' } })
+    expect(child).not.toContain('## 活跃任务')
+    expect(child).not.toContain('角色模板（专业类型）')
+    expect(child.indexOf('协作记录目录')).toBeLessThan(child.indexOf('可用的协作工具'))
+    expect(child.indexOf('可用的协作工具')).toBeLessThan(child.indexOf('当前会话 ID：child-1'))
   })
 })

@@ -29,8 +29,9 @@ import { afterAll, describe, expect, it, vi } from 'vitest'
 import { buildDispatchTool, type RoleDutyBinder, type SubagentsFace } from '../../src/collaboration/dispatch.ts'
 import { createChildIdReserver } from '../../src/collaboration/child-id.ts'
 import { createRecordStore } from '../../src/collaboration/records.ts'
-import { createRoleStore } from '../../src/collaboration/roles.ts'
+import { createRoleCatalogCache, createRoleStore } from '../../src/collaboration/roles.ts'
 import { createRoleDutyService } from '../../src/collaboration/role-duty.ts'
+import { createSessionRulesService } from '../../src/collaboration/session-rules.ts'
 import type { RecordStore } from '../../src/collaboration/types.ts'
 
 const roots: string[] = []
@@ -47,6 +48,23 @@ async function tempDir(prefix: string): Promise<string> {
 /** 绑定文件路径（与 role-duty.ts 的 bindingPath 同一约定）。 */
 function bindingFile(dir: string, sessionId: string): string {
   return join(dir, 'collaboration', 'sessions', `${createHash('sha256').update(sessionId).digest('hex')}.json`)
+}
+
+/** 规则快照文件路径（与 session-rules.ts 同一约定）。 */
+function rulesFile(dir: string, sessionId: string): string {
+  return join(dir, 'collaboration', 'sessions', `${createHash('sha256').update(sessionId).digest('hex')}.rules.json`)
+}
+
+/** 会话规则服务（真实实现，用真实角色目录缓存）。 */
+function sessionRulesFor(dir: string, duties: ReturnType<typeof createRoleDutyService>) {
+  return createSessionRulesService({
+    dataDir: dir,
+    handbook: () => '## Router 手册\n手册正文。',
+    roleCatalog: createRoleCatalogCache(dir),
+    kindOf: (id) => duties.kind(id),
+    childDutyOf: (id) => duties.get(id),
+    bindingOf: (id) => duties.binding?.(id),
+  })
 }
 
 /** 取 ID 里的序号：ID 形如 t<任务>-<角色>-<序号>-<发号器标记>，序号在倒数第二段。 */
@@ -393,50 +411,79 @@ describe('派发：绑定与职责先于启动', () => {
     expect((await records.list('root-1')).map((r) => r.title)).toEqual(['任务', '登录改造'])
   })
 
-  it('旧宿主忽略预分配 ID：撤销预留 ID 的绑定，对宿主实际 ID 补做预热与绑定', async () => {
+  it('宿主返回的 childId 与预留不一致：撤销本次派发（不补绑定、删规则、不写 childModelRuns、清理任务、返回失败）', async () => {
     const { dir, records, roles, duties, taskId } = await setup()
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const rules = sessionRulesFor(dir, duties)
+    const runs = new Map<string, import('../../src/collaboration/model-switch.ts').ChildModelRun>()
     let reserved: string | undefined
+    let started = 0
     const tool = buildDispatchTool({
       records,
       roles,
       roleDuties: duties,
+      sessionRules: rules,
+      childModelRuns: runs,
       childIds: createChildIdReserver({ dataDir: dir }),
       modelCatalog: catalog,
       subagents: {
         async startActivation(spec) {
+          started += 1
           reserved = spec.childId
           return { childId: 'host-generated-1' }
         },
       },
     })
-
-    const result = await tool.execute(ARGS(taskId), EXEC) as { childId: string }
-
-    expect(reserved).toBeDefined()
-    expect(result.childId).toBe('host-generated-1')
-    // 退回旧时序要看得见：返回值带说明，宿主日志有与「发号失败」同款的告警。
-    expect((result as { dutyBinding?: { timing: string; reason: string; note: string } }).dutyBinding).toEqual({
-      timing: 'after-start',
-      reason: expect.stringContaining('宿主没有采纳'),
-      note: expect.stringContaining('启动后绑定'),
-    })
-    expect(warn).toHaveBeenCalledWith(
-      '[dsh-router] host did not adopt the reserved child id, binding after start instead:',
-      expect.stringContaining(reserved!),
-    )
-    warn.mockRestore()
+    const failure = await tool.execute(
+      { rootSessionId: 'root-1', role: '执行者', task: '改造登录模块', mode: 'spawn', taskTitle: '新建任务' },
+      EXEC,
+    ).then(() => undefined, (error: unknown) => error)
+    expect(failure).toBeInstanceOf(Error)
+    expect((failure as Error).message).toContain('子会话 ID 不一致')
+    expect((failure as Error).message).toContain(String(reserved))
+    expect((failure as Error).message).toContain('host-generated-1')
+    expect((failure as Error).message).toContain('作废')
+    expect(started).toBe(1)
+    // 预留 ID 与实际 ID 都没有绑定 / 规则文件；不补绑定、不写 childModelRuns；自动新建任务被清理。
     expect(existsSync(bindingFile(dir, reserved!))).toBe(false)
-    expect(duties.get(reserved!)).toBeUndefined()
+    expect(existsSync(rulesFile(dir, reserved!))).toBe(false)
+    expect(existsSync(bindingFile(dir, 'host-generated-1'))).toBe(false)
+    expect(existsSync(rulesFile(dir, 'host-generated-1'))).toBe(false)
     expect(duties.kind(reserved!)).toBe('root')
-    expect(JSON.parse(await readFile(bindingFile(dir, 'host-generated-1'), 'utf8'))).toEqual({
-      sessionId: 'host-generated-1',
-      rootSessionId: 'root-1',
-      taskId,
+    expect(runs.size).toBe(0)
+    expect(await records.list('root-1', { kind: 'assignment' })).toHaveLength(0)
+    expect((await records.list('root-1', { kind: 'task' })).map((r) => r.title)).toEqual(['任务'])
+    await rules.flush()
+  })
+
+  it('预分配抛错：拒绝派发（不调用 startActivation、不留任务记录）', async () => {
+    const { dir, records, roles, duties } = await setup()
+    await writeFile(join(dir, 'collaboration', 'child-id-seq.json'), '坏文件', 'utf8')
+    const rules = sessionRulesFor(dir, duties)
+    let started = 0
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      roleDuties: duties,
+      sessionRules: rules,
+      childIds: createChildIdReserver({ dataDir: dir }),
+      modelCatalog: catalog,
+      subagents: {
+        async startActivation() {
+          started += 1
+          return { childId: 'never' }
+        },
+      },
     })
-    expect(duties.get('host-generated-1')).toEqual({ roleName: '执行者', description: '接受分工后独立完成具体工作。' })
-    const assignments = await records.list('root-1', { taskId, kind: 'assignment' })
-    expect(assignments[0]!.sessions).toEqual([{ sessionId: 'host-generated-1', label: '执行者', parentSessionId: 'parent-1' }])
+    const failure = await tool.execute(
+      { rootSessionId: 'root-1', role: '执行者', task: '改造登录模块', mode: 'spawn', taskTitle: '新建任务' },
+      EXEC,
+    ).then(() => undefined, (error: unknown) => error)
+    expect(failure).toBeInstanceOf(Error)
+    expect((failure as Error).message).toMatch(/预分配失败，已拒绝派发/)
+    expect((failure as Error).message).toContain('不是合法 JSON')
+    expect(started).toBe(0)
+    expect((await records.list('root-1')).map((r) => r.title)).toEqual(['任务'])
+    await rules.flush()
   })
 
   it('发号器缺席：走旧时序（启动时没有 childId、也没有绑定）', async () => {
@@ -462,45 +509,6 @@ describe('派发：绑定与职责先于启动', () => {
     expect(existsSync(bindingFile(dir, 'child-legacy'))).toBe(true)
   })
 
-  it('发号失败不拦派发：退回启动后再绑定', async () => {
-    const { dir, records, roles, duties, taskId } = await setup()
-    await writeFile(join(dir, 'collaboration', 'child-id-seq.json'), '坏文件', 'utf8')
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
-    let seen: { hasChildId: boolean } | undefined
-    const tool = buildDispatchTool({
-      records,
-      roles,
-      roleDuties: duties,
-      childIds: createChildIdReserver({ dataDir: dir }),
-      modelCatalog: catalog,
-      subagents: {
-        async startActivation(spec) {
-          seen = { hasChildId: 'childId' in spec }
-          return { childId: 'child-fallback' }
-        },
-      },
-    })
-
-    const result = await tool.execute(ARGS(taskId), EXEC) as { childId: string }
-
-    expect(seen).toEqual({ hasChildId: false })
-    expect(result.childId).toBe('child-fallback')
-    // 发号失败退回旧时序：返回值也要带说明（不只控制台一行告警）。
-    const binding = (result as { dutyBinding?: { timing: string; reason: string; note: string } }).dutyBinding
-    expect(binding).toEqual({
-      timing: 'after-start',
-      reason: expect.stringContaining('预分配失败（'),
-      note: expect.stringContaining('启动后绑定'),
-    })
-    // 退回原因带得走：返回值与宿主日志都写明是发号失败、具体错在哪。
-    expect(binding?.reason).toContain('不是合法 JSON')
-    expect(warn).toHaveBeenCalledWith(
-      '[dsh-router] child id reservation failed, binding after start instead:',
-      expect.stringContaining('不是合法 JSON'),
-    )
-    warn.mockRestore()
-    expect(existsSync(bindingFile(dir, 'child-fallback'))).toBe(true)
-  })
 })
 
 describe('职责服务：预热值不被空结果冲掉', () => {

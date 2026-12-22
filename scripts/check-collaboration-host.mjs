@@ -10,8 +10,9 @@
  *
  * 与 check-subrows 的差别（brief Phase B）：check-subrows 只证「行能 import + 过包 Config」。
  * 本 wrapper 额外**只读地**断言候选的组合继承契约（不 import 运行时、不驱动 Agent）：
- *   - 恰好一条用户可选预设 dsh-router/Router，persona complete:true（prefix 是一句中性兜底身份；
- *     Router 手册在固定名文件 collaboration/prompts/router.md，由协作上下文行按会话注入）；
+ *   - 恰好一条用户可选预设 dsh-router/Router；persona 不再 complete:true（唯一 complete 段是
+ *     context 行注册的 router-rules section）；context 行（@goodjin2/dsh-router/context）在预设里；
+ *     Router 手册在固定名文件 collaboration/prompts/router.md，写进会话级固定规则快照；
  *   - delegation 组只挂 subagent-control；派发统一走 router_dispatch（原生 spawn 工具行已删）；
  *   - 无旧 dsh-router-executor/supervisor/worker 别名、无旧动态服务行。
  * 这些是纯文本/preset 结构断言（Layer3 已用 tests/collaboration/preset.spec.ts 证过运行时组合），
@@ -67,8 +68,19 @@ function assertCompositionInheritance(candidate, patch) {
     const persona = Array.isArray(personaPlugins)
       ? personaPlugins.find((p) => p && p.id === 'persona')
       : undefined
-    if (!persona || persona.config?.complete !== true) {
-      problems.push('Router 预设 persona 未设 complete:true')
+    if (!persona || persona.config?.complete === true) {
+      problems.push('Router 预设 persona 不得 complete:true（唯一 complete 段是 router-rules）')
+    }
+    const contextRow = Array.isArray(personaPlugins)
+      ? personaPlugins.find((p) => p && p.id === 'router-context' && p.name === '@goodjin2/dsh-router/context')
+      : undefined
+    if (contextRow === undefined) {
+      problems.push('Router 预设缺少规则快照行（id=router-context, name=@goodjin2/dsh-router/context）')
+    }
+    // 任何行都不得声明 complete:true（与 router-rules 形成两个 complete 段会被宿主拒绝）。
+    const completeRows = rows.filter((r) => r.config !== null && typeof r.config === 'object' && r.config.complete === true)
+    if (completeRows.length > 0) {
+      problems.push(`不得有声明 complete:true 的行：${completeRows.map((r) => String(r.id)).join('、')}`)
     }
     if (selectable.length !== 1) {
       problems.push(`应只有一条用户可选预设，实际 ${selectable.length} 条`)
@@ -190,7 +202,7 @@ async function main() {
   // 组合继承断言（与宿主无关，先跑）。
   const compositionProblems = assertCompositionInheritance(candidate, patch)
   if (compositionProblems.length === 0) {
-    console.log('  ✓ 组合继承：单预设 dsh-router/Router(complete:true) + delegation 仅 control（派发走 router_dispatch）+ 无旧别名/服务行')
+    console.log('  ✓ 组合继承：单预设 dsh-router/Router（persona 非 complete + router-rules 唯一 complete 段）+ delegation 仅 control（派发走 router_dispatch）+ 无旧别名/服务行')
   } else {
     console.log('  ✗ 组合继承：')
     for (const p of compositionProblems) console.log(`       ✗ ${p}`)

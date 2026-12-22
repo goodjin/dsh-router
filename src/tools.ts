@@ -32,7 +32,7 @@ export const inject = ['tools', 'routerCollaboration', 'subagents'] as const
  * 行配置：无。保留 Config（空对象）以与宿主行校验一致（check-host-rows 对无 config 行
  * 按「跳过校验」处理，但导出 Config 让形状显式、可测）。
  */
-export const Config = Schema.object({})
+export const Config: ReturnType<typeof Schema.object> = Schema.object({})
 
 /** 本入口需要的宿主面（窄接口）。 */
 interface ToolsContext {
@@ -42,8 +42,8 @@ interface ToolsContext {
   routerCollaboration: {
     records: Parameters<typeof buildCollaborationTools>[0]['records']
     roles: Parameters<typeof buildCollaborationTools>[0]['roles']
-    /** 活跃任务视图缓存（共享单实例）；缺席时写后不刷新，上下文段靠后台刷新自愈。 */
-    activeTasks?: { refresh(rootSessionId: string): Promise<unknown> }
+    /** 会话级规则快照服务（共享单实例）；缺席时派发/分流不写快照（留给懒生成）。 */
+    sessionRules?: Parameters<typeof buildCollaborationTools>[0]['sessionRules']
     /** 本次入口 apply 的子会话候选游标；缺席时派发不登记自动切换。 */
     childModelRuns?: Map<string, ChildModelRun>
     /** 派发起点随机源（共享单实例）：混入单调计数 + 时间戳 + Math.random。 */
@@ -98,7 +98,7 @@ export function apply(ctx: ToolsContext): () => void {
   if (typeof dataDir !== 'string' || dataDir === '') {
     if (!warnedMissingDataDir) {
       warnedMissingDataDir = true
-      console.warn('[dsh-router] collaboration dataDir 未配置：子会话 ID 不预分配，职责绑定退回「启动后绑定」时序（子会话首轮不保证拿到职责段）。')
+      console.warn('[dsh-router] collaboration dataDir 未配置：子会话 ID 与规则快照无法在启动前落盘，派发会被拒绝。')
     }
   }
   // router_open_session 的三个宿主服务：机会式注入。每个服务一个 inject fiber，回调里把 live
@@ -123,16 +123,25 @@ export function apply(ctx: ToolsContext): () => void {
     if (typeof fiber === 'object' && fiber !== null) openSessionFibers.push(fiber as { dispose?: () => void | Promise<void> })
   }
 
+  // tokenMeter 是可选宿主服务（router_compact 的缩减估算优先用它；缺席用本地 cjk-4 估算）。
+  let tokenMeterFace: { estimateMessage?: (message: unknown) => number } | undefined
+  const meterFiber = inject?.(['tokenMeter'], (child) => {
+    const value = (child as { tokenMeter?: { estimateMessage?: (message: unknown) => number } }).tokenMeter
+    if (value !== undefined && typeof value.estimateMessage === 'function') tokenMeterFace = value
+    const injected = value
+    const childCtx = child as { effect?: (factory: () => unknown) => unknown }
+    childCtx.effect?.(() => () => {
+      if (tokenMeterFace === injected) tokenMeterFace = undefined
+    })
+  })
+  if (typeof meterFiber === 'object' && meterFiber !== null) openSessionFibers.push(meterFiber as { dispose?: () => void | Promise<void> })
+
   const definitions = buildCollaborationTools({
     records: ctx.routerCollaboration.records,
     roles: ctx.routerCollaboration.roles,
     subagents: ctx.subagents,
-    // 写记录后同步刷新活跃任务视图：下一步装配上下文段时已是最新（零滞后）。
-    afterWrite: ctx.routerCollaboration.activeTasks === undefined
-      ? undefined
-      : async (rootSessionId) => {
-          await ctx.routerCollaboration.activeTasks!.refresh(rootSessionId)
-        },
+    sessionRules: ctx.routerCollaboration.sessionRules,
+    tokenMeter: () => tokenMeterFace,
     childModelRuns: ctx.routerCollaboration.childModelRuns,
     roleDuties: (() => {
       const duties = ctx.routerCollaboration.roleDuties
@@ -161,16 +170,23 @@ export function apply(ctx: ToolsContext): () => void {
     // 不同起点（默认 Math.random 只是兜底；测试注入自己的 random 钉死起点）。
     random: ctx.routerCollaboration.nextDispatchRandom,
     // 无关新任务分流工具（router_open_session）：服务在上方三个 ctx.inject 回调里捕获，
-    // 这里只给不依赖宿主服务的那些面（records / afterWrite / kindOf / faces 取值器）。
+    // 这里只给不依赖宿主服务的那些面（records / kindOf / 新建后冻结根会话规则快照 / faces 取值器）。
     openSession: {
       records: ctx.routerCollaboration.records,
-      afterWrite: ctx.routerCollaboration.activeTasks === undefined
-        ? undefined
-        : async (rootSessionId: string) => {
-            await ctx.routerCollaboration.activeTasks!.refresh(rootSessionId)
-          },
       kindOf: (sessionId: string): SessionKind =>
         ctx.routerCollaboration.roleDuties?.kind(sessionId) ?? 'unknown',
+      onSessionCreated: async (sessionId: string) => {
+        const rules = ctx.routerCollaboration.sessionRules
+        if (rules === undefined) return
+        try {
+          const result = await rules.freezeRoot(sessionId)
+          if (!result.ok) {
+            console.warn('[dsh-router] open-session root rules freeze failed (lazy generation will retry):', result.message ?? 'unknown')
+          }
+        } catch (error) {
+          console.warn('[dsh-router] open-session root rules freeze failed (lazy generation will retry):', error instanceof Error ? error.message : String(error))
+        }
+      },
       faces: faces,
     },
   })

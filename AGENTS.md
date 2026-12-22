@@ -88,9 +88,10 @@ patch 现含：裸包名根服务行（`@goodjin2/dsh-router`）+ 独立工作�
 模块级必需 inject ['webServer','connection','routerCollaboration'] 挂协作 HTTP 路由
 （/router/collaboration/{records,record,roles,models}，以及能力级别读写与角色坏文件清单
 /router/collaboration/{model-levels,role-problems}，以及左侧会话树数据源
-/router/collaboration/dispatched-sessions），与工具行共享同一 RecordStore/RoleStore 单实例，
+/router/collaboration/dispatched-sessions，以及人手动刷新会话规则的
+POST /router/collaboration/session-rules/refresh），与工具行共享同一 RecordStore/RoleStore 单实例，
 工作台行捕获宿主 sessionController（可选能力），/router/collaboration/models 取 sessionController.modelCatalog() 的可路由分组（与界面模型选择器同源），failures 不进清单；拿不到目录时 models 路由返回 unavailable:true，绝不退回全量枚举）+ 一条静态「Router」预设行（`dsh-router`/`Router`，
-persona `complete:true`，prefix 只是**一句中性兜底身份**（`personaPrompt` 单一来源）——**Router 手册不在 persona 里**，它是固定名文件 `collaboration/prompts/router.md` 的内容，由协作上下文行按会话注入）+ 十条协作工具行（含派发工具
+persona 不再 `complete:true`（唯一 complete 段是 context 行注册的 `router-rules`），prefix 只是**一句中性兜底身份**（`personaPrompt` 单一来源）——**Router 手册不在 persona 里**，它是固定名文件 `collaboration/prompts/router.md` 的内容，写进会话级固定规则快照）+ 十条协作工具行（含派发工具
 `router_open_session`：无关新任务确认后分流到独立 Router 根会话的工具——工具自己弹窗，用户同意后新建同预设、同位置的 Router 根会话，投入用户原话并留痕（仍在工具行里，不新增插件行）；
 `router_dispatch`：职责注入由代码完成（注入被派发子会话的**系统提示词**，初始指令里不再带角色名与职责正文），内部经 subagents 服务按 mode 选 spawn/continue（两种：spawn 新建、continue 追加；fork 已撤掉——背景靠任务说明、交接单与记录传递，不继承对话历史），自动登记分工记录；
 **派发按「能力级别」选模型（高/中/低，缺省中；2026-12-08 起）**：`level` 参数可选（`high|medium|low`，只对 spawn 生效，
@@ -111,13 +112,16 @@ fallback{from, reason, skipped[], note}, note}`：`source` 按实际派出模型
 xhigh/extra_high < max，未知档排末尾），取排序后中间一档（偶数档取靠下那档）作为 `reasoningEffort`；查不到目录 / 空档位就
 不带该键（按该模型/通道自己的默认），派发与运行中失败回退两处共用；判定集中在 `src/collaboration/reasoning-effort.ts` 的
 `pickMidReasoningEffort`，传出的用模型自己声明的原档名（不改大小写）；没配候选时不传 `agentOptions`、不单独补强度）；
-`taskId` 可选，省略即自动建任务；含压缩工具 `router_compact`：自交接——把此前的全部工作对话（含旧交接单）一次性原位替换成一份交接单，走 `session.append(surfaceOp:replace)` 公开 API，**不自动压**）+ 协作上下文行（协作目录 / 工具清单；**活跃任务完整描述 + 角色清单只注入 `root` 与还没查清种类的 `unknown`，`child` 子会话不渲染这两节**）+ DSH 原生
+`taskId` 可选，省略即自动建任务；含压缩工具 `router_compact`：自交接——把此前的全部工作对话（含旧交接单）一次性原位替换成一份交接单，走 `session.append(surfaceOp:replace)` 公开 API，**不自动压**；缩减估算优先宿主 `tokenMeter`、否则汉字 1 / 其余 4 字 1，不足 50% 返回 `compacted:false` 不写 surface）+ 规则快照行（唯一 `complete:true` section `router-rules`：按会话返回落盘的固定规则快照 + 已采纳安全文本；**活跃任务不再注入**；`child` 子会话快照只含职责全文与工作协议，不含手册 / 角色目录 / 任务总览）+ DSH 原生
 执行/用户提问/项目指令/默认压缩/子代理控制（仅 `tool-subagent-control`；原生 spawn 工具行已删，
 防绕过职责注入；spawn 后端由 base 全局提供）。
 **压缩不走宿主摘要器**：宿主 `compactNow` 是累积的（每次从 surface 头重选、合并 PRIOR checkpoint），摘要器
-指令写死无注入口——做不出「全量交接」「任务列表」。`router_compact` 自己选范围、从记录生成交接单、
-按压缩事务协议写 `compaction/start → user/message(replace) → compaction/end`；它 import
+指令写死无注入口——做不出「全量交接」「任务列表」。`router_compact` 自己选范围、从记录生成交接单（任务行不复制
+正文，只一行状态/标题/taskId/子会话/最近报告）、按压缩事务协议写 `compaction/start → user/message(replace) →
+compaction/end`（0.3 起 start/end 都必带同一个 `compactionId`，不写 `compaction/summary`）；它 import
 `@deepseek-ai/dsh-compaction`、`/checkpoint`、`@deepseek-ai/dsh-llm`（宿主侧，build 外置、devDeps 只为类型）。
+预设 compaction 组用宿主 `compaction-basic` 配置 `thresholdRatio: 0.92` / `retainRatio: 0.16` / `auto: true`，
+不再挂 `tool-result-pruner` 行（正常压力下不改写历史中间；回滚把该行加回即可）。
 Router 预设为静态行（id `dsh-router`），不再运行时动态注册；旧 supervisor/worker/executor
 预设与旧动态服务已退役，不恢复。角色模板是一个角色一个 md 文件（**文件名=角色 ID**（稳定，不随名称变），
 内容三段：角色围栏 `<!-- dsh-router:role -->`（存 id 与 name）+ 职责正文 + 可选候选围栏；名称可变，
@@ -130,35 +134,43 @@ Router 预设为静态行（id `dsh-router`），不再运行时动态注册；�
 迁移前把整个 roles 目录备份到 `collaboration/roles.bak-<时间戳>/` 只备一次）。预置角色种入按**名称**找已有角色
 （不论 ID），「用户是否改过」只比较职责正文（忽略围栏）。改行先跑核查再提交。
 
-## Router 提示词在固定名文件里（2026-11-30 起）
+## Router 提示词在固定名文件里 + 会话级固定规则快照（2026-11-30 / 2026-12-22 方案 B）
 
-Router 的行事规则**不在预设 persona 里**（persona 是预设级的，根会话与子会话都会收到同一句），
-而是独立成**角色库之外的固定名文件**：`<DSH_HOME>/router/collaboration/prompts/router.md`
-（`dataDir` 缺省 `DSH_HOME/router`）。内置默认文本是 `src/collaboration/prompt.ts` 的
-`routerPrompt`（唯一内置来源）；`personaPrompt` 只剩一句中性兜底身份。
+Router 的行事规则**不在预设 persona 里**，而是独立成**角色库之外的固定名文件**：
+`<DSH_HOME>/router/collaboration/prompts/router.md`（`dataDir` 缺省 `DSH_HOME/router`）。
+内置默认文本是 `src/collaboration/prompt.ts` 的 `routerPrompt`（唯一内置来源）；`personaPrompt` 只剩一句
+中性兜底身份。三条纪律不变：缺失才种、已存在永不覆盖、渲染期读失败不改盘（渲染用内置默认）。
+启动时对旧手册做一次性整段替换（`replaceLegacyFocusSection` 与 `replaceLegacyActiveTaskSection`）：
+只有整段逐字命中才替换该段、其余字节不动；段落被改过只告警不写盘；已经没有该段则不动。
 
-三条纪律（与预置角色种入同款精神）：
-
-1. **缺失才种**：插件启动时（`entry.ts`）文件不存在 → 写入内置默认；
-2. **已存在永不覆盖**：文件在（哪怕用户改过）→ 一个字都不动；
-3. **渲染期读失败不改盘**：读不到 → 用内存里的内置默认渲染。
-
-协作上下文行按会话注入，**判据是「会话绑定」而不是「职责缓存」**：盘上的会话绑定文件
-（`collaboration/sessions/<sha256(sessionId)>.json`）在＝被派发的子会话（`child`），
-确认不在＝根会话（`root`），查不到＝`unknown`。
-- `child`：职责已解析 → 渲染「## 你的角色与职责」；没解析（缓存过期 / 角色模板缺失 /
-  解析失败）→ **两段都不渲染**；**手册一个字都不进子会话**；**不渲染活跃任务段与角色清单段**
-  （子会话不看这两节对账总览，也不为它查活跃任务视图缓存）。
-- `root`：渲染「## Router 手册」（手册全文 + 文件路径）。
-- `unknown`：两段都不渲染，后台继续查。
-
-**不要用「职责缓存有没有命中」当判据**——未命中既可能是根会话、也可能是子会话缓存过期
-（默认 30 秒 TTL），用错判据会把约 8KB 的手册注进执行型子会话。判据由 `role-duty` 的
-`kind()` / `refreshKind()` 提供（渲染期同步判绑定文件是否存在，`text()` 是同步回调）。
-派发时绑定**在启动前落盘**（2026-12-16 起：预分配子会话 ID → `prime` → `bind` 确认写盘 → 才
-`startActivation`；宿主忽略预分配 ID 或发号失败时退回「启动后再绑定」），`prime`/`bind` 同时把会话
-记进进程内的「已派发子会话」集合。读取手册本身带 10 秒 TTL 缓存（过期后台刷新、渲染用上一份），
-所以用户改完 `router.md` **不用重建插件**，TTL 内或重启后即生效。
+**会话级固定规则快照（方案 B）**：`src/collaboration/session-rules.ts` 把每个会话的规则正文写盘为
+`collaboration/sessions/<sha256(sessionId)>.rules.json`（version 1 / sessionId / kind(root|child) /
+frozenAt / contentHash / sources / text）。`context.ts` 行只注册唯一一条 `complete: true`、
+`interpolate: false`、order 100 的 `router-rules` section，组装回调只按 `assembly.agent.id` 调
+`sessionRules.textFor(sessionId)`；**不再注册 `systemPrompt.context`**，不再每步读手册 / 角色 / 任务 / 绑定。
+- **根会话快照**：中性身份、协作目录与事实源、十条工具与记录种类、当前会话 ID 与「rootSessionId = 本会话 ID」、
+  Router 手册全文、角色目录（同步缓存里的名称 + 职责首行）、工具用法与规则更新说明。**不含任务、报告、额度、熔断、
+  子会话状态**。
+- **子会话快照**：同一中性身份、协作目录与工具名、本会话 / 根 / 父会话 ID、角色名与职责全文、子会话工作协议
+  （taskId、报告链、不要猜根会话）。**不含手册、角色目录、任务总览**。
+- 谁创建：派发在绑定写成功后、`startActivation` 之前冻结子会话快照（用本次职责/父会话/根会话）；`router_open_session`
+  新建根会话后冻结（失败只告警，留给懒补）；旧会话与插件自己的根会话首次组装时懒生成（只用启动时同步读的
+  手册与角色目录缓存，不 await）；损坏 / version 不对 / 正文空 / contentHash 不符都当成没有文件，进程内有内存文本
+  就继续用，再失败返回固定常量。原子写（临时文件带随机后缀 + PathGuard 校验目录链）；懒生成不覆盖已存在文件。
+- 两把锁：懒生成同会话只开一份写；刷新单独串行队列，先等该会话懒写结束，再覆盖并读回校验，失败明确返回错误。
+- 刷新入口：工作台人类管理面 `POST /router/collaboration/session-rules/refresh`（体 `{sessionId}`，PathGuard 校验
+  目录、sessionId 拒绝路径分隔符；模型无对应工具，不做跨会话程序化通道）。刷新只影响点名会话；下一次组装整段文本
+  不同，宿主追加带「完整系统提示词取代此前」通知的新系统消息，该会话前缀失效一次后重新稳定。
+- 安全层：读 `collaboration/security.json`（`revokedToolNames` / `notices`），按规范化内容哈希比较（不看 mtime），
+  已采纳集合的真超集才更新该会话 `collaboration/sessions/<hash>.safety.json` 与最终文本（只增不减；改松或改写旧通知
+  正文不采纳）。空安全文本不产生额外系统消息。本阶段只读该文件，不接新权限产品。
+- 角色目录同步缓存：`src/collaboration/roles.ts` 的 `createRoleCatalogCache` 启动时用 `readdirSync` /
+  `readFileSync` 读 `collaboration/roles/*.md`（解析同 `readAll`：坏文件跳过、目录读失败记 failed），`router_role_save`
+  与工作台 `POST /roles` 成功后同步重读；只服务「之后才生成的快照」，不改已有快照。
+- 子会话 ID 必须对上：预分配失败、绑定失败、规则快照写失败都拒绝派发（不启动、清理自动新建任务）；启动后
+  `startActivation` 返回的 `childId` 与预留不一致时撤销这次派发（解绑预留、删规则文件、不补绑定、不写
+  `childModelRuns`、清理自动新建任务、返回失败），取消旧的「改绑实际 ID」路径。
+- 不再有「每步注入活跃任务」：`active-tasks.ts` 与写后刷新链已删除；`router_record_list` 的完整查询保留。
 
 ## 工作方式
 

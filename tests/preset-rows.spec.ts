@@ -78,7 +78,6 @@ export const REQUIRED_ROW_CONFIG: Record<string, Record<string, unknown>> = {
   'tool-web': { fetch: true, searchTimeoutMs: 60000 },
   'tool-todo': { allowParallelInProgress: true },
   'tool-fs': { applyPatch: false },
-  'tool-result-pruner': { thresholdChars: 8192, headChars: 4096, tailChars: 1024 },
   /* 宿主 schema 必填（r6 实测）；spawn + toolName subagent + maxDepth 2 */
   /* 本包自己的行：Task 2B 起 tools 行无 config（角色闸退役） */
   'tools': {},
@@ -100,7 +99,7 @@ export const REQUIRED_ROW_CONFIG: Record<string, Record<string, unknown>> = {
   'delegation': {},
   'tool-subagent-control': {},
   'compaction': {},
-  'compaction-basic': {},
+  'compaction-basic': { thresholdRatio: 0.92, retainRatio: 0.16, auto: true },
   'command-compact': {},
 }
 

@@ -27,6 +27,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { CollaborationError, type RecordQuery, type RecordStore, type RoleProblem, type RoleStore } from './types.ts'
 import { emptyDispatchedSessionsSnapshot, type DispatchedSessionsSource } from './dispatched-sessions.ts'
 import type { RouterPromptService } from './router-prompt.ts'
+import type { SessionRulesRefreshResult } from './session-rules.ts'
 import { createModelWeightsStore, DEFAULT_MODEL_WEIGHT } from './model-weights.ts'
 import { createProviderConcurrencyStore, createProviderConcurrencyGate } from './provider-concurrency.ts'
 import { createModelLevelsStore, effectiveLevelOf, presetPairs, type ModelLevel, type ModelLevelEntry, type ModelLevelsRead, MODEL_WIDE_PROVIDER, explicitLevelFor } from './model-levels.ts'
@@ -69,6 +70,8 @@ export const COLLABORATION_ROLE_PROBLEMS_PATH = '/router/collaboration/role-prob
  * GET → { rows, generatedAt }，带 ETag；If-None-Match 命中返回 304。只读。
  */
 export const COLLABORATION_DISPATCHED_SESSIONS_PATH = '/router/collaboration/dispatched-sessions'
+/** 工作台显式刷新某个会话的规则快照（人管理面；模型没有对应工具）。 */
+export const COLLABORATION_SESSION_RULES_REFRESH_PATH = '/router/collaboration/session-rules/refresh'
 
 /** 模型切换（派发时自动选模型）用的 llm 最小面。不要放进 webServer 那组必需 inject。 */
 export interface CollaborationLlm {
@@ -163,6 +166,11 @@ export interface CollaborationRouteDeps {
   roleProblems?: () => Promise<RoleProblem[]>
   /** 派发子会话汇总来源（GET dispatched-sessions 用）。缺省 = 空清单（带空清单 ETag）。 */
   dispatchedSessions?: DispatchedSessionsSource
+  /** 会话级规则快照服务（刷新路由用；可选——缺席时刷新路由明确返回不可用）。 */
+  sessionRules?: {
+    refresh(sessionId: string): Promise<SessionRulesRefreshResult>
+    refreshRoleCatalog?: () => unknown
+  }
 }
 
 /** CollaborationError.code → HTTP 状态。 */
@@ -372,6 +380,10 @@ export function registerCollaborationRoutes(
     if (typeof body.id === 'string' && body.id.trim() !== '') input.id = body.id.trim()
     // name 非空、名称唯一与 id 合法性由 RoleStore.save 校验（INVALID_INPUT）。
     const saved = await deps.roles.save(input)
+    // 角色保存成功后同步重读角色目录缓存（只影响之后才生成的快照，不改已有快照）。
+    try {
+      deps.sessionRules?.refreshRoleCatalog?.()
+    } catch { /* 缓存刷新失败不影响保存结果；下次保存或重启会重读。 */ }
     return { status: 200, body: JSON.stringify(saved) }
   })
 
@@ -661,6 +673,35 @@ export function registerCollaborationRoutes(
     const limit = body['limit'] === null ? null : (typeof body['limit'] === 'number' ? body['limit'] : undefined)
     const saved = await concurrency.store.set({ ...(def === undefined ? {} : { default: def }), ...(provider === undefined ? {} : { provider, limit: limit ?? null }) }, concurrency.gate)
     return { status: 200, body: JSON.stringify({ default: saved.default, limits: saved.limits }) }
+  })
+
+  /**
+   * 工作台显式刷新某个会话的规则快照（人管理面；模型没有对应工具，不做跨会话程序化通道）。
+   * 只刷新操作者点名的一个会话；服务端校验 sessionId 合法（非空、无路径分隔符），
+   * 目标文件由服务端用 PathGuard 守在 collaboration/sessions 里；安全文件不动。
+   * 成功 → { ok:true, contentHash, previousHash }（contentHash 为落盘后再读回校验的哈希）；
+   * 失败 → 非 200 + { ok:false, code, message }，不装成功。
+   */
+  handle(COLLABORATION_SESSION_RULES_REFRESH_PATH, ['POST'], async (request) => {
+    const body = await parseJsonObject(request)
+    const sessionId = body.sessionId
+    if (typeof sessionId !== 'string' || sessionId.trim() === '' || /[/\\\0]/.test(sessionId)) {
+      return { status: 400, body: JSON.stringify({ ok: false, code: 'INVALID_INPUT', message: 'sessionId 必须是非空字符串，且不含路径分隔符或空字节' }) }
+    }
+    const service = deps.sessionRules
+    if (service === undefined) {
+      return { status: 500, body: JSON.stringify({ ok: false, code: 'IO_ERROR', message: '会话规则快照服务不可用' }) }
+    }
+    const result = await service.refresh(sessionId)
+    if (!result.ok) {
+      const code = result.code ?? 'IO_ERROR'
+      const status = code === 'INVALID_INPUT' ? 400 : code === 'NOT_FOUND' ? 404 : 500
+      return { status, body: JSON.stringify({ ok: false, code, message: result.message ?? '刷新规则失败' }) }
+    }
+    return {
+      status: 200,
+      body: JSON.stringify({ ok: true, contentHash: result.contentHash, previousHash: result.previousHash ?? null }),
+    }
   })
 
   // 主路径：Router 工作台自己用。

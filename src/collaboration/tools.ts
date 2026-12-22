@@ -23,6 +23,7 @@ import type { BreakerTable } from './circuit-breaker.ts'
 import { buildCompactTool } from './compact.ts'
 import { buildOpenSessionTool, type OpenSessionDeps } from './open-session.ts'
 import type { ModelCatalogLookup } from './reasoning-effort.ts'
+import type { SessionRulesService } from './session-rules.ts'
 
 import type { QuotaService } from './quota.ts'
 
@@ -196,16 +197,16 @@ export const COLLABORATION_TOOL_NAMES = [
  * （base 全局提供，缺席时派发工具明确报错、其余九条工具照常注册）。rootSessionId
  * 始终显式传入；存储为字段校验的最终权威，本层只拦包装层坏值。
  */
-/** 写记录成功后的回调（刷新活跃任务视图缓存，让上下文段零滞后）；缺席时不调。 */
-export type AfterRecordWrite = (rootSessionId: string) => Promise<void>
-
 export function buildCollaborationTools(deps: {
   records: RecordStore
   roles: RoleStore
   subagents?: SubagentsFace
   /** 新建子会话后设置固定标题（可选）；失败只说明原因，不拦派发。 */
   renameChildTitle?: DispatchDeps['renameChildTitle']
-  afterWrite?: AfterRecordWrite
+  /** 会话级规则快照服务（可选；派发/分流写快照、角色保存后同步重读角色目录）。 */
+  sessionRules?: Pick<SessionRulesService, 'freezeChild' | 'freezeRoot' | 'remove' | 'refreshRoleCatalog'>
+  /** 宿主 tokenMeter 取用器（可选；router_compact 缩减估算优先用它）。 */
+  tokenMeter?: () => { estimateMessage?: (message: unknown) => number } | undefined
   childModelRuns?: Map<string, ChildModelRun>
   /** 角色职责服务：派发后预热缓存与落盘会话绑定（缺席则不做）。 */
   roleDuties?: RoleDutyBinder
@@ -233,13 +234,12 @@ export function buildCollaborationTools(deps: {
   openSession?: OpenSessionDeps
 }): ToolDefinition[] {
   const { records, roles } = deps
-  // 写后刷新：失败只告警，绝不把一次成功的写入变成失败（缓存下一拍会自愈）。
-  const afterWrite = async (rootSessionId: string): Promise<void> => {
-    if (deps.afterWrite === undefined) return
+  /** 角色保存成功后同步重读角色目录缓存（只影响之后才生成的快照）。 */
+  const onRolesChanged = (): void => {
     try {
-      await deps.afterWrite(rootSessionId)
+      deps.sessionRules?.refreshRoleCatalog()
     } catch (error) {
-      console.warn('[dsh-router] active-task view refresh failed:', error instanceof Error ? error.message : String(error))
+      console.warn('[dsh-router] role catalog refresh failed:', error instanceof Error ? error.message : String(error))
     }
   }
   return [
@@ -248,7 +248,7 @@ export function buildCollaborationTools(deps: {
       roles,
       subagents: deps.subagents,
       renameChildTitle: deps.renameChildTitle,
-      afterWrite,
+      sessionRules: deps.sessionRules,
       childModelRuns: deps.childModelRuns,
       roleDuties: deps.roleDuties,
       childIds: deps.childIds,
@@ -301,7 +301,6 @@ export function buildCollaborationTools(deps: {
         const rootSessionId = asNonEmptyString(a.rootSessionId, 'rootSessionId')
         const input = asObject(a.input, 'input')
         const saved = await records.create(rootSessionId, input as unknown as RecordDraft)
-        await afterWrite(rootSessionId)
         return saved
       },
     },
@@ -392,7 +391,6 @@ export function buildCollaborationTools(deps: {
         const recordId = asNonEmptyString(a.recordId, 'recordId')
         const patch = asObject(a.patch, 'patch')
         const saved = await records.update(rootSessionId, taskId, recordId, patch as unknown as RecordPatch)
-        await afterWrite(rootSessionId)
         return saved
       },
     },
@@ -454,14 +452,17 @@ export function buildCollaborationTools(deps: {
         const description = typeof input.description === 'string' ? input.description : ''
         const id = typeof input.id === 'string' && input.id.trim() !== '' ? input.id.trim() : undefined
         if (id !== undefined) {
-          return roles.save({ id, name, description })
+          const saved = await roles.save({ id, name, description })
+          onRolesChanged()
+          return saved
         }
         // 按名 upsert：找到同名角色就原地更新（ID 与文件路径不变），找不到才新建。
         const existing = (await roles.list()).find((role) => role.name === name)
-        if (existing !== undefined) {
-          return roles.save({ id: existing.id, name, description })
-        }
-        return roles.save({ name, description })
+        const saved = existing !== undefined
+          ? await roles.save({ id: existing.id, name, description })
+          : await roles.save({ name, description })
+        onRolesChanged()
+        return saved
       },
     },
     // 无关新任务分流工具（router_open_session）：排在压缩工具之前，注册顺序与 COLLABORATION_TOOL_NAMES 一致。
@@ -472,6 +473,6 @@ export function buildCollaborationTools(deps: {
       faces: { userQuestions: undefined, sessionController: undefined, workspaceRegistry: undefined },
     }),
     // 压缩工具放最后：与 COLLABORATION_TOOL_NAMES 的顺序一致。
-    buildCompactTool({ records }),
+    buildCompactTool({ records, tokenMeter: deps.tokenMeter?.() }),
   ]
 }

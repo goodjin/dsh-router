@@ -108,6 +108,7 @@ async function buildTool(overrides: {
   workspaceRegistry?: ReturnType<typeof fakeWorkspaceRegistry>
   records?: RecordStore
   kindOf?: (sessionId: string) => 'child' | 'root' | 'unknown'
+  onSessionCreated?: (sessionId: string) => Promise<void> | void
 }): Promise<ToolDefinition> {
   return buildOpenSessionTool({
     records: overrides.records ?? (await makeOneRecordStore()).store,
@@ -117,6 +118,7 @@ async function buildTool(overrides: {
       workspaceRegistry: overrides.workspaceRegistry,
     },
     ...(overrides.kindOf === undefined ? {} : { kindOf: overrides.kindOf }),
+    ...(overrides.onSessionCreated === undefined ? {} : { onSessionCreated: overrides.onSessionCreated }),
   })
 }
 
@@ -332,6 +334,36 @@ describe('open_session_opens — 选「新开会话」的全链路', () => {
     })
     expect(typeof (result as { value: { recordId?: string } }).value.recordId).toBe('string')
     expect(sc.create).toHaveBeenCalledWith({ agentPreset: 'dsh-router', workspaceId: 'w1' })
+  })
+
+  it('新建根会话后调用 onSessionCreated 冻结规则快照；失败只告警、工具照常返回 opened:true', async () => {
+    const created: string[] = []
+    const tool = await buildTool({
+      userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }),
+      sessionController: fakeSessionController(),
+      workspaceRegistry: fakeWorkspaceRegistry([{ id: 'w1', sessionIds: [CALLER] }]),
+      kindOf: () => 'root',
+      onSessionCreated: (sessionId) => { created.push(sessionId) },
+    })
+    const result = await runTool(tool, BASE_ARGS, BASE_EXEC)
+    expect(result).toMatchObject({ ok: true, value: { opened: true, sessionId: 's-new' } })
+    expect(created).toEqual(['s-new'])
+
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const failing = await buildTool({
+        userQuestions: fakeUserQuestions({ respond: () => OPEN_ANSWER }),
+        sessionController: fakeSessionController(),
+        workspaceRegistry: fakeWorkspaceRegistry([{ id: 'w1', sessionIds: [CALLER] }]),
+        kindOf: () => 'root',
+        onSessionCreated: async () => { throw new Error('磁盘满了') },
+      })
+      const failedResult = await runTool(failing, BASE_ARGS, BASE_EXEC)
+      expect(failedResult).toMatchObject({ ok: true, value: { opened: true, sessionId: 's-new', promptAccepted: true } })
+      expect(warn.mock.calls.some(([message]) => String(message).includes('root rules freeze failed'))).toBe(true)
+    } finally {
+      warn.mockRestore()
+    }
   })
 
   it('不在工作区 → 只传 cwd', async () => {

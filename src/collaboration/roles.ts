@@ -16,6 +16,7 @@
  * 一次性迁为 md（json 保留不删、坏文件跳过）。
  */
 
+import { lstatSync, readFileSync, readdirSync } from 'node:fs'
 import { readFile, readdir, rename, rm, mkdir, writeFile, lstat } from 'node:fs/promises'
 import { join } from 'node:path'
 
@@ -459,6 +460,95 @@ export function createRoleStore(dataDir: string, deps: RoleStoreDeps = {}): Role
         }
         return backupPath === undefined ? { migrated, removed } : { migrated, removed, backupPath }
       })
+    },
+  }
+}
+
+/* ───────────────────────── 同步角色目录缓存（快照懒生成用） ───────────────────────── */
+
+/** 角色目录里的一条（同步读）：名称、职责正文、职责首行摘要。 */
+export interface RoleCatalogEntry {
+  name: string
+  description: string
+  summary: string
+}
+
+/** 同步角色目录快照：ok = 读到的全量清单（空数组＝目录里确实没有角色）；failed = 目录本身读失败。 */
+export type RoleCatalogSnapshot =
+  | { status: 'ok'; entries: ReadonlyArray<RoleCatalogEntry> }
+  | { status: 'failed'; message: string }
+
+/** 同步角色目录缓存：启动时读一遍，角色保存后再读一遍；只服务「还没写快照」的懒生成。 */
+export interface RoleCatalogCache {
+  get(): RoleCatalogSnapshot
+  refresh(): RoleCatalogSnapshot
+}
+
+function firstNonEmptyLine(description: string): string {
+  for (const line of description.split('\n')) {
+    const trimmed = line.trim()
+    if (trimmed !== '') return trimmed
+  }
+  return ''
+}
+
+/**
+ * 同步读角色目录（readdirSync / readFileSync）：解析规则与异步 readAll 相同——
+ * 单个坏文件跳过，目录不存在＝空清单，目录本身读失败（含符号链接目录）＝failed。
+ */
+export function readRoleCatalogSync(dataDir: string): RoleCatalogSnapshot {
+  const base = join(dataDir, NAMESPACE)
+  const rolesDir = join(base, 'roles')
+  try {
+    for (const dir of [base, rolesDir]) {
+      let stat
+      try {
+        stat = lstatSync(dir)
+      } catch (error) {
+        if (isEnoent(error)) break
+        throw error
+      }
+      if (stat.isSymbolicLink()) return { status: 'failed', message: `角色目录不接受符号链接目录: ${dir}` }
+    }
+    let names: string[]
+    try {
+      names = readdirSync(rolesDir)
+    } catch (error) {
+      if (isEnoent(error)) return { status: 'ok', entries: [] }
+      throw error
+    }
+    const entries: RoleCatalogEntry[] = []
+    for (const filename of names) {
+      if (!filename.endsWith(ROLE_EXT)) continue
+      const stem = filename.slice(0, -ROLE_EXT.length)
+      if (stem === '') continue
+      try {
+        const path = join(rolesDir, filename)
+        const stat = lstatSync(path)
+        if (stat.isSymbolicLink() || !stat.isFile()) continue
+        const text = readFileSync(path, 'utf8')
+        const parsed = parseRoleDocument(stem, text)
+        const name = parsed.id !== undefined && parsed.name !== undefined ? parsed.name : stem
+        entries.push({ name, description: parsed.description, summary: firstNonEmptyLine(parsed.description) })
+      } catch {
+        // 单个坏文件跳过，不拖垮整份清单（与异步 readAll 同款）。
+      }
+    }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    return { status: 'ok', entries }
+  } catch (error) {
+    return { status: 'failed', message: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/** 创建同步角色目录缓存（构造时同步读一次）。 */
+export function createRoleCatalogCache(dataDir: string): RoleCatalogCache {
+  let current = readRoleCatalogSync(dataDir)
+  return {
+    get: () => current,
+    refresh: () => {
+      current = readRoleCatalogSync(dataDir)
+      return current
     },
   }
 }

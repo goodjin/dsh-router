@@ -103,7 +103,6 @@ async function harness(options?: {
   const switcher = createModelSwitch({
     runs,
     records,
-    activeTasks: { refresh: async () => undefined },
     signal: controller.signal,
     getAgents: () => agents,
     getSubagents: () => ({ sendMessage }),

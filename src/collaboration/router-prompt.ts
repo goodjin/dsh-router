@@ -206,6 +206,71 @@ export async function replaceLegacyFocusSection(
   return { replaced: false }
 }
 
+/**
+ * 旧「活跃任务每步注入」整段的原文（方案 B 之前的内置默认）。
+ * 启动时对盘上文件做一次性替换：整段逐字命中才换成新段，其余字节一个不动。
+ */
+const LEGACY_ACTIVE_TASK_TITLE_LINE = '## 上下文与自交接（自己交给自己，用 router_compact）'
+const LEGACY_ACTIVE_TASK_START_MARK = '协作上下文段每一步都会把当前活跃任务'
+const LEGACY_ACTIVE_TASK_SECTION = [
+  LEGACY_ACTIVE_TASK_TITLE_LINE,
+  '协作上下文段每一步都会把当前活跃任务（待处理/进行中/受阻）的完整描述注入给你，它不占你的历史、每步重渲染、原地替换；',
+  '已报告的任务不再注入，要用 router_record_list 查。任务描述写清楚就是给未来的自己留状态。',
+].join('\n')
+
+/**
+ * 新段：直接取自内置默认 prompt.ts 的对应块（标题行 + 紧随的非空行，到空行或下一个 `## ` 为止）。
+ * 单一来源，避免抄两份漂移；只切这一块（不是整节全文），替换旧块时不会把后续段落重复一遍。
+ */
+function extractActiveTaskBlock(text: string): string | undefined {
+  const start = text.indexOf(LEGACY_ACTIVE_TASK_TITLE_LINE)
+  if (start < 0) return undefined
+  const block: string[] = []
+  for (const line of text.slice(start).split('\n')) {
+    if (line.trim() === '') break
+    if (block.length > 0 && line.startsWith('## ')) break
+    block.push(line)
+  }
+  return block.join('\n')
+}
+
+const ACTIVE_TASK_SECTION_NEW = extractActiveTaskBlock(builtInRouterPrompt)
+
+/**
+ * 启动时一次性替换旧「活跃任务每步注入」段（方案 B，设计 §9）：
+ * - 整段逐字命中 → 只替换这一整节（用内置默认的新节），其余字节不动；
+ * - 能认出旧段开头（或旧标题仍在且含旧句）但整段没逐字命中 → 不改文件，warning 请人对照新默认手工改；
+ * - 文件里已经没有这段（已是新节 / 用户删了）→ 不动、不报警。
+ */
+export async function replaceLegacyActiveTaskSection(
+  dataDir: string,
+  defaultText: string = builtInRouterPrompt,
+): Promise<RouterPromptReplaceResult> {
+  let raw: string
+  try {
+    raw = await readFile(routerPromptPath(dataDir), 'utf8')
+  } catch (error) {
+    if (isErrno(error, 'ENOENT')) return { replaced: false }
+    console.warn(`[dsh-router] 读取 Router 手册失败，本次未做「活跃任务」段替换（不改盘）：${errorText(error)}`)
+    return { replaced: false }
+  }
+  const newSection = extractActiveTaskBlock(defaultText)
+  if (newSection !== undefined && raw.includes(newSection)) return { replaced: false }
+  const hit = raw.includes(LEGACY_ACTIVE_TASK_SECTION)
+  if (hit && newSection !== undefined) {
+    const next = raw.replace(LEGACY_ACTIVE_TASK_SECTION, newSection)
+    await saveRouterPrompt(dataDir, next)
+    return { replaced: true }
+  }
+  if (raw.includes(LEGACY_ACTIVE_TASK_START_MARK)) {
+    return {
+      replaced: false,
+      warning: 'Router 手册「活跃任务每步注入」一段被改过，本次未替换，请对照内置默认手动更新',
+    }
+  }
+  return { replaced: false }
+}
+
 /** Router 手册服务面：同步读缓存 + 后台刷新 + 启动种文件。 */
 export interface RouterPromptService {
   /** 文件路径（诊断与注入时告知用户可改）。 */

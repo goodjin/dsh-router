@@ -46,7 +46,7 @@ Router 接到任务的第一动作不是建任务、派发，而是**拷问式�
 
 `fork` 派发已撤掉（2026-12-17）：背景应由任务说明、交接单与记录承载，继承父对话历史会每轮重发、多烧 token、放大视角噪声；历史与原因见设计文档 §9.8。
 
-**prompt cache 与省 token 的关键**：子会话的系统提示词前缀由宿主统一装配，插件（包括 startActivation）只能追加、改不了宿主段；但在 spawn 架构下各子会话前缀天然逐字节一致——根/子会话都只收到同一句中性身份，角色职责落在用户消息正文里（不是前缀段），Router 手册（约 8KB）只注入根会话、子会话一个字都收不到。所以不同子会话的前缀一致、缓存天然命中，差异只在正文。派发时还做了「公共段（任务/根会话/报告链）在前、个体段（角色/职责）在后」的两段式装配，让同一批派发的子会话前缀尽量逐字节相同。结论：要省 token，靠的是 spawn + 共享前缀 + 及时清理无关子会话，而不是靠复制父级对话历史。
+**prompt cache 与省 token 的关键（方案 B，2026-12-22 起）**：每个会话的规则在创建时固定进系统提示词（唯一一条 `complete: true` 的 `router-rules` 段，落盘为 `collaboration/sessions/<sha256(sessionId)>.rules.json`）：根会话拿中性身份 + Router 手册全文 + 角色目录 + 工具用法，子会话拿中性身份 + 角色职责全文 + 子会话工作协议（不含手册与角色目录）。历史只追加，规则不再每步重渲染；工作记录也不自动注入，由工具按需查询。改手册 / 角色只影响之后新开的会话，已有会话要人在工作台显式刷新（`POST /router/collaboration/session-rules/refresh`），安全收紧（`collaboration/security.json`）按内容哈希只增采纳、拼进同一段。相邻请求只有尾部新增内容变化，前缀缓存才能持续命中。
 
 **共享任务背景（2026-12-17 起）**：子会话不继承 Router 的对话历史，但同一任务树的成员仍要共享同一段背景。派发时插件从工作记录沿 `parentRecordId` 上溯到任务树的顶层任务（没有父任务的那条），取它的标题与完整说明，生成一段「## 任务背景（所有团队成员共享）」放在初始指令**最前面**：
 
@@ -54,7 +54,7 @@ Router 接到任务的第一动作不是建任务、派发，而是**拷问式�
 - 读不到顶层任务记录时整段省略，派发照常，不挡路；
 - Router 不用在派发内容里重复抄背景，背景以任务记录为准，改任务描述即改背景。
 
-协作上下文段（系统提示词里的那段）也按「共享在前、个体在后」排：协作目录、工具清单在同一任务树的各个会话里逐字相同，放在前面；活跃任务与角色清单**只给根会话（`root`）与还没查清种类的（`unknown`）**，放在前面；按会话/角色不同的（当前会话 ID、根会话信息、你的角色与职责 / Router 手册）放在后面。被派发的子会话（`child`）**不渲染活跃任务段与角色清单段**（这两节是 Router 对账与挑人用的总览，子会话的活由派发时的任务说明与初始指令承载），且不为 child 查活跃任务视图缓存。
+**会话级固定规则快照（方案 B）**：根会话与子会话各一份固定正文，写入 `collaboration/sessions/<sha256(sessionId)>.rules.json`（version 1 / contentHash / sources / text）。根会话快照含中性身份、协作目录与「文件是唯一事实源」、十条工具与记录种类、当前会话 ID 与「rootSessionId = 本会话 ID」、Router 手册全文、角色目录（名称 + 职责首行）和工具用法；子会话快照含同一身份、目录与工具名、本会话 / 根 / 父会话 ID、角色名与职责全文、子会话工作协议（taskId、报告链、不要猜根会话），**不含手册、角色目录与任务总览**。**活跃任务不再注入上下文**（原活跃任务段 / 刷新链 / 缓存已删）；工作记录只在工具调用时按需查询。装配行只注册这一条 `router-rules` section（`complete:true`、`interpolate:false`、order 100），不再注册 `systemPrompt.context`；缺 `agent.id` 或快照不可用时返回固定常量。
 
 ### 模型选择：能力级别、权重、并发、自动熔断
 
@@ -69,7 +69,7 @@ Router 接到任务的第一动作不是建任务、派发，而是**拷问式�
 
 ### 任务管理：相信模型，不设机械规则
 
-工作用四类记录承载——task（任务说明）、assignment（分工）、report（报告）、summary（汇总），各存一份独立 JSON，文件是唯一事实源。任务描述是「现在要做什么」的权威来源，每步注入系统上下文段、原地替换、不进历史——历史交接会丢细节，任务描述不丢。
+工作用四类记录承载——task（任务说明）、assignment（分工）、report（报告）、summary（汇总），各存一份独立 JSON，文件是唯一事实源。任务描述是「现在要做什么」的权威来源；工作记录不自动注入上下文，要用 `router_record_list` / `router_record_read` 按需查询——任务描述写清楚就是给未来的自己留状态。
 
 这里有意**不设机械规则**：不从会话结束或退出码推断「业务完成」，工作标签（待处理/进行中/受阻/已报告）由模型和用户填；异常（卡住、反复失败、方向跑偏）也由 Router 判断、上报，不靠死阈值自动触发。模型能自我纠偏、协作自适应的地方，就交给模型，规则只兜住真正需要兜底的地方。唯一的例外是上下文自交接（`router_compact`），也由 Router 自己判断时机，不自动触发。
 
@@ -101,20 +101,21 @@ Router 接到任务的第一动作不是建任务、派发，而是**拷问式�
   按档名排序后取中间一档（偶数档取靠下那档）作为 `reasoningEffort`，查不到 / 空档位就不带；判定集中在
   `src/collaboration/reasoning-effort.ts` 的 `pickMidReasoningEffort`。
 - **上下文自交接由模型决定**：`router_compact` 做「自己交给自己」的全量交接——把此前的全部工作对话
-  （含更早的交接单）一次性替换成一份**交接单**（记录生成的任务列表 + 可选的需求背景四点（用户的原始需求 /
-  为什么要做 / 形成过程 / 规范化说明，能写就写、不掌握可留空）+ 模型附的关键决策/未决事项，不花
-  一次模型调用），可反复调、不会越积越多；交接后同一会话继续（会话 ID、子会话树、工作记录不变，
-  不需要重新组队）。当前轮不动、工具调用/结果不切开；行为规则引导何时调、调之前先把决策写进任务描述。
-  不自动触发。
-- **任务描述驱动上下文**：活跃任务的完整描述每步注入系统上下文段（重渲染、原地替换、不进历史），
-  写后零滞后刷新；历史交接丢了细节，任务描述不丢。
+  （含更早的交接单）一次性替换成一份**交接单**（从工作记录生成任务行：状态 / 标题 / taskId / 子会话 /
+  最近报告，不复制任务正文；可选的需求背景四点映射到「原始目标 / 后续仍然有效的要求」；模型附的
+  notes 进「关键结论 / 已确认的决定 / 未决问题」；另列必要引用与下一步），不花一次模型调用。
+  落地前先估算缩减比例（优先宿主 `tokenMeter`，否则汉字 1 / 其余 4 字 1），不足 50% 返回 `compacted:false`
+  且不写 surface；不自动触发，阶段结束 / 进入新阶段 / 上下文明显变长时再调。交接后同一会话继续
+  （会话 ID、子会话树、工作记录不变）。当前轮不动、工具调用/结果不切开。
+- **规则固定、记录按需**：规则快照会话级固定，历史只追加；工作记录靠工具查，不再每步重渲染任务。
 - **角色是提示规则**：Router 的行事规则在**固定名文件**里
-  （`<DSH_HOME>/router/collaboration/prompts/router.md`，用户可改，改完不用重建插件）；
-  预设 persona 只剩一句中性兜底身份（`complete:true`，压制宿主默认人设）。子会话的职责由
-  代码注入各自的系统提示词。两边都是提示规则，不是安全边界，不修改系统提示词。
-- **手册只进根会话**：注入判据是「这个会话有没有绑定文件」（有没有被派发过），
-  不是「职责缓存有没有命中」——所以子会话在任何时机都拿不到 Router 手册，
-  职责没解析出来时宁可两段都不渲染。
+  （`<DSH_HOME>/router/collaboration/prompts/router.md`，用户可改）；预设 persona 只剩一句中性兜底身份
+  （不再 `complete:true`）。唯一 `complete:true` 的段是 context 行注册的 `router-rules`（会话级固定
+  快照）；根会话快照含手册全文与角色目录，子会话快照只含自己的职责全文与工作协议。改规则后已有
+  会话不变，新会话生效；要旧会话生效需在工作台刷新该会话规则。安全收紧（`security.json` 里的撤销
+  工具名 / 通知）按内容哈希只增采纳，拼进同一段文本，立即生效。两边都是提示规则，不是安全边界。
+- **手册只进根会话快照**：判据仍是盘上的会话绑定文件（有没有被派发过）。子会话快照不含 Router 手册、
+  角色目录或任务总览；职责没解析出来时返回固定常量，绝不泄漏手册。
 - **工作记录是共享资料**：任务说明、分工记录、工作报告、汇总记录各存一份独立 JSON，落在插件
   数据根的 `collaboration/` 下。模型/用户填写工作标签（待处理/进行中/受阻/已报告），插件**不
   从会话结束或退出码推断业务完成**。
@@ -129,14 +130,14 @@ Router 接到任务的第一动作不是建任务、派发，而是**拷问式�
 
 | 模块 | 职责 |
 | --- | --- |
-| 入口与规则 | `src/entry.ts` 装配一个 preset、十条协作工具、原生子会话工具、活跃任务视图缓存，并种下 Router 手册固定名文件 |
+| 入口与规则 | `src/entry.ts` 装配一个 preset、十条协作工具、原生子会话工具与会话级规则快照服务（`session-rules.ts` + 同步角色目录缓存），并种下 / 迁移 Router 手册固定名文件 |
 | 工作记录 | `src/collaboration/{records,roles}.ts` 任务/分工/报告/角色模板的读写与会话关联 |
 | 工作台 | `src/client/collaboration-{api,store}.ts`、`collaboration-panel.tsx`：列表/详情/报告/成果链接/会话跳转/模板编辑（只读任务资料）；`model-levels-panel.tsx`：跨提供方能力级别面板（settings.models.footer） |
 | 模型级别 | `src/collaboration/model-levels.ts`：能力级别标签存储（`<dataDir>/collaboration/model-levels.json`，旧落点一次性幂等迁移、旧文件保留）+ 预填 + 生效级别纯函数（`Object.create(null)` 防原型键污染）；`routes.ts` 的 `/router/collaboration/model-levels` 读写（GET 按 `(provider, model)` 合并「可路由目录 ∪ 显式标签 ∪ 已安装 provider 的预填对」，已安装名单取自宿主 `llm` 面的 `listProviders`，目录不可用时 200 降级 `catalogUnavailable`）与 `/router/collaboration/role-problems` 角色坏文件清单（每次扫描重建） |
 | DSH 接入 | `src/collaboration/{tools,context,routes,runtime}.ts` 用现有子会话工具、只读运行事实；`entry.ts` 用 `ctx.inject(['sessionController'])` 取用器（调用时读 live 值、卸载置 undefined）捕获模型目录；`dispatch.ts` 按级别选模型 + 目录求交/熔断/额度/均匀洗牌 + 退让；`reasoning-effort.ts` 取推理强度中间档 |
 | 共享 UI 包 | `@goodjin2/dsh-model-settings-ui`（本仓 devDep `file:../dsh-model-settings-ui`，当前 0.2.1）：行组件加「能力级别」下拉、`levelPicker`、controller/hook；12 个消费仓各自内联 0.2.1 |
 | Router 手册 | `src/collaboration/{prompt,router-prompt}.ts`：内置默认文本（唯一来源）+ 固定名文件的种入/读取/TTL 缓存/失败兜底 |
-| 两级模型新增 | `src/collaboration/dispatch.ts` 可选 taskId 自动建任务 + continue 泛化；`src/collaboration/active-tasks.ts` 活跃任务视图缓存；`src/collaboration/compact.ts` 模型主动调的 `router_compact` 自交接工具（交接单原位取代此前对话，住 tools 行） |
+| 两级模型新增 | `src/collaboration/dispatch.ts` 可选 taskId 自动建任务 + continue 泛化 + 启动前写会话规则快照 / 比对 childId；`src/collaboration/session-rules.ts` 会话级固定规则快照与安全收紧；`src/collaboration/compact.ts` 模型主动调的 `router_compact` 自交接工具（compactionId 事件、50% 缩减门槛、交接单原位取代此前对话，住 tools 行） |
 | 会话树数据源 | `src/collaboration/dispatched-sessions.ts` + `routes.ts` 的 `GET /router/collaboration/dispatched-sessions`（全部根会话的派发子会话汇总，ETag/304，按文件 mtime/size 缓存）；`src/client/sidebar-tree-source.ts` 往 `threadharbor.sessionTree.sources` 槽位注册数据源条目（契约见下节） |
 
 第一版不新增：执行代理、SQLite 业务库、消息箱、预算熔断、任务图调度、自动修复服务、旧会话迁移、
@@ -162,11 +163,12 @@ Router 接到任务的第一动作不是建任务、派发，而是**拷问式�
 
 - 预设选择器出现「Router」一条可选预设；「主管」不再是可派发角色（已种入且未改过的 `主管.md` 会
   被自动删除，改过的保留）。
-- Router 会话里提供十条协作工具（记录 CRUD + 角色模板 + 派发 + 无关新任务分流 `router_open_session`）与原生子会话工具；上下文行说明当前
-  会话 ID、协作目录与工具用法，并在**根会话**注入 Router 手册（子会话只注入自己的角色职责）。
+- Router 会话里提供十条协作工具（记录 CRUD + 角色模板 + 派发 + 无关新任务分流 `router_open_session`）与原生子会话工具；规则快照段
+  按会话返回固定规则文本：**根会话**含 Router 手册全文与角色目录，子会话只含自己的角色职责与工作协议。规则在会话创建时固定，
+  改手册/角色只影响新会话，旧会话要人在工作台刷新（`POST /router/collaboration/session-rules/refresh`）。
 - 首次启动会在 `<DSH_HOME>/router/collaboration/prompts/router.md` 种一份 Router 手册；
   已存在（哪怕你改过）永不覆盖。
-- 启动时自动比对手册「聚焦」一节：若仍是旧版原文就换成新规则，用户改过的内容不动。
+- 启动时自动比对手册「聚焦」与「活跃任务每步注入」两节：若仍是旧版原文就换成新规则，用户改过的内容不动。
 - 侧栏出现「协作工作台」入口：浏览任务资料、查看报告、跳转宿主会话、编辑角色模板；显示具体
   错误与重试，不把失败伪装成空列表。
 - 浏览器控制台自报一行 `Router client loaded …`，让「装没装上」可查。
@@ -212,11 +214,11 @@ import/export）；`.` 入口指向宿主侧入口 `dist/entry.js`，浏览器�
 ## 布局
 
 ```
-src/entry.ts              宿主侧入口（装配单 preset + 协作记录服务 + 活跃任务缓存 + 路由 + 上下文/工具行）→ dist/entry.js
+src/entry.ts              宿主侧入口（装配单 preset + 协作记录服务 + 会话规则快照 + 路由 + 上下文/工具行）→ dist/entry.js
 src/tools.ts              十条协作工具行（@goodjin2/dsh-router/tools）→ dist/tools.js
-src/context.ts            协作上下文行（@goodjin2/dsh-router/context）→ dist/context.js
+src/context.ts            规则快照段行（@goodjin2/dsh-router/context；唯一 complete 段 router-rules）→ dist/context.js
 src/client/               浏览器半边（协作工作台面板 + 资料 API + 状态 store + ui-kit 基线）→ lib/client.js
-src/collaboration/        两级协作核心：records/roles 存储、dispatch（可选 taskId / spawn / continue）、active-tasks、tools/prompt/router-prompt/context/runtime、routes
+src/collaboration/        两级协作核心：records/roles 存储与同步角色目录缓存、dispatch（可选 taskId / spawn / continue / 启动前写规则快照）、session-rules、compact、tools/prompt/router-prompt/context/runtime、routes
 cordis.patch.yml          装载行（裸包名根服务行 + 一条静态 Router 预设行 + 原生执行/提问/指令/压缩/子会话工具行）
 tests/                    collaboration/* 单元测试 + bundle/entry/tracked-install/preset-rows/validate-row 装载接线
 scripts/                  check-subrows / check-collaboration-host / check-collaboration-client 候选核查

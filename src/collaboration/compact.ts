@@ -168,7 +168,6 @@ export function findCompactRange(session: SessionFace, balancedBefore: PairingCh
 export interface TaskLineInput {
   taskId: string
   title: string
-  body: string
   workLabel: string
   parentTaskId?: string | undefined
   createdAt: number
@@ -188,50 +187,43 @@ export interface HandoffBrief {
   spec?: string
 }
 
-/** 四点的固定小节标题（渲染顺序）。 */
-const BRIEF_SECTIONS: ReadonlyArray<{ key: keyof HandoffBrief; heading: string }> = [
-  { key: 'originalRequirement', heading: '### 用户的原始需求' },
-  { key: 'motivation', heading: '### 为什么要做这个任务' },
-  { key: 'process', heading: '### 任务形成过程' },
-  { key: 'spec', heading: '### 任务的规范化说明' },
-]
+/** brief 四点对应的小节标题（设计 §6 口径：原始目标 / 后续仍然有效的要求；缺的分点省略）。 */
+const BRIEF_ORIGINAL_HEADING = '## 原始目标'
+const BRIEF_REQUIREMENTS_HEADING = '## 后续仍然有效的要求'
 
 /**
- * 渲染「需求背景 / 形成过程」一节。优雅降级：没提供的分点直接省略；
- * 四点都没有（含整段没传）就整节省略，不报错、不留空壳。
+ * 渲染 brief：originalRequirement + motivation/process 进「原始目标」，spec 进
+ * 「后续仍然有效的要求」。没提供的分点直接省略，整段没东西就整节省略。
  */
-function renderBriefSection(brief: HandoffBrief | undefined): string[] {
-  const parts: string[] = []
-  for (const { key, heading } of BRIEF_SECTIONS) {
-    const value = brief?.[key]
-    if (typeof value !== 'string') continue
-    const trimmed = value.trim()
-    if (trimmed === '') continue
-    parts.push(heading, trimmed)
+function renderBriefSections(brief: HandoffBrief | undefined): string[] {
+  const lines: string[] = []
+  const original = typeof brief?.originalRequirement === 'string' ? brief.originalRequirement.trim() : ''
+  const motivation = typeof brief?.motivation === 'string' ? brief.motivation.trim() : ''
+  const process = typeof brief?.process === 'string' ? brief.process.trim() : ''
+  if (original !== '' || motivation !== '' || process !== '') {
+    lines.push(BRIEF_ORIGINAL_HEADING)
+    if (original !== '') lines.push(original)
+    if (motivation !== '') lines.push(`- 为什么要做：${motivation}`)
+    if (process !== '') lines.push(`- 形成过程：${process}`)
+    lines.push('')
   }
-  if (parts.length === 0) return []
-  return ['## 需求背景 / 形成过程', ...parts]
-}
-
-/** 一句话目标：正文第一个非空行，过长截断。 */
-function gist(body: string, max = 120): string {
-  for (const line of body.split('\n')) {
-    const trimmed = line.trim()
-    if (trimmed === '') continue
-    return trimmed.length > max ? `${trimmed.slice(0, max - 1)}…` : trimmed
+  const spec = typeof brief?.spec === 'string' ? brief.spec.trim() : ''
+  if (spec !== '') {
+    lines.push(BRIEF_REQUIREMENTS_HEADING, spec, '')
   }
-  return '（无描述）'
+  return lines
 }
 
 /**
  * 渲染交接单正文。确定性纯函数：相同记录 → 逐字相同。
- * 子任务挂在父任务下缩进；根任务按创建序。取代旧对话的说明是统一措辞，不区分首次/再次交接。
- * brief（需求背景四点）可选：能写就写，不掌握可留空/不写。
+ * 任务每个一行（状态、标题、taskId、子会话、最近报告），**不复制任务正文**。
+ * notes 进「关键结论 / 已确认的决定 / 未决问题」，空则省略该节。
  */
 export function renderTaskListCheckpoint(input: {
   tasks: ReadonlyArray<TaskLineInput>
   notes: ReadonlyArray<string>
   brief?: HandoffBrief | undefined
+  rootSessionId?: string | undefined
 }): string {
   const tasks = [...input.tasks].sort((left, right) => left.createdAt - right.createdAt)
   const byParent = new Map<string | undefined, TaskLineInput[]>()
@@ -244,38 +236,100 @@ export function renderTaskListCheckpoint(input: {
   const roots = byParent.get(undefined) ?? []
   const renderTask = (task: TaskLineInput, depth: number): string[] => {
     const indent = '  '.repeat(depth)
-    const lines = [`${indent}- [${task.workLabel}] ${task.title}（taskId：${task.taskId}）—— ${gist(task.body)}`]
-    if (task.sessions.length > 0) {
-      lines.push(`${indent}  - 子会话：${task.sessions.map((s) => `${s.label}=${s.sessionId}`).join('、')}`)
-    }
-    if (task.latestReportTitle !== undefined && task.latestReportTitle !== '') {
-      lines.push(`${indent}  - 最近报告：${task.latestReportTitle}`)
-    }
+    // 每个任务一行（状态 / 标题 / taskId / 子会话 / 最近报告），不复制任务正文。
+    const parts = [`taskId：${task.taskId}`]
+    if (task.sessions.length > 0) parts.push(`子会话：${task.sessions.map((s) => `${s.label}=${s.sessionId}`).join('、')}`)
+    if (task.latestReportTitle !== undefined && task.latestReportTitle !== '') parts.push(`最近报告：${task.latestReportTitle}`)
+    const lines = [`${indent}- [${task.workLabel}] ${task.title}（${parts.join('；')}）`]
     for (const child of byParent.get(task.taskId) ?? []) lines.push(...renderTask(child, depth + 1))
     return lines
   }
   const taskLines = roots.flatMap((task) => renderTask(task, 0))
   const notes = input.notes.map((note) => note.trim()).filter((note) => note !== '')
-  const briefLines = renderBriefSection(input.brief)
-  return [
+  const lines: string[] = [
     SUMMARY_OPEN_TAG,
     '# 交接单',
     '这是前一段对话的交接单，取代了之前全部对话（含更早的交接单）。',
     '把它当作已确立的背景，不要复述、不要确认；直接从后面的消息继续。',
     '',
-    ...(briefLines.length > 0 ? [...briefLines, ''] : []),
+    ...renderBriefSections(input.brief),
     `## 任务（共 ${String(tasks.length)} 条）`,
     ...(taskLines.length === 0 ? ['（没有任务记录）'] : taskLines),
     '',
-    '## 关键决策 / 发现 / 未决事项',
-    ...(notes.length === 0 ? ['（模型未附注）'] : notes.map((note) => `- ${note}`)),
-    '',
-    '## 继续工作要知道的',
-    '- 活跃任务（未「已报告」）的完整描述每步都在协作上下文里，这里不重复；已报告的任务用 router_record_list 查。',
+  ]
+  if (notes.length > 0) {
+    lines.push('## 关键结论 / 已确认的决定 / 未决问题', ...notes.map((note) => `- ${note}`), '')
+  }
+  if (typeof input.rootSessionId === 'string' && input.rootSessionId !== '') {
+    lines.push('## 必要引用', `- rootSessionId：${input.rootSessionId}`, '')
+  }
+  lines.push(
+    '## 下一步',
+    '- 查记录用 router_record_list / router_record_read（工作记录不自动注入上下文）。',
     '- 追加需求：router_record_list(taskId, kind=assignment) 查子会话 → router_dispatch(mode=continue, expectedChildId=…)。',
     '- 同一会话继续：会话 ID、rootSessionId、子会话树、工作记录都没变，不需要重新组队；要完整记录正文用 router_record_read。',
     SUMMARY_CLOSE_TAG,
-  ].join('\n')
+  )
+  return lines.join('\n')
+}
+
+/* ───────────────────────── 缩减估算（50% 门槛） ───────────────────────── */
+
+/** 估算算法标识：meter = 宿主 tokenMeter.estimateMessage；cjk-4 = 汉字 1、其余 4 字 1。 */
+export type CompactEstimateKind = 'meter' | 'cjk-4'
+
+function isCjkIdeograph(codePoint: number): boolean {
+  return (codePoint >= 0x3400 && codePoint <= 0x4dbf)
+    || (codePoint >= 0x4e00 && codePoint <= 0x9fff)
+    || (codePoint >= 0xf900 && codePoint <= 0xfaff)
+    || (codePoint >= 0x20000 && codePoint <= 0x2ebef)
+    || (codePoint >= 0x30000 && codePoint <= 0x323af)
+}
+
+/** 本地估算：CJK 统一表意字符按 1 token，其余字符每 4 个计 1（不足 4 进 1）。 */
+export function estimateCjk4(text: string): number {
+  let cjk = 0
+  let other = 0
+  for (const ch of text) {
+    const cp = ch.codePointAt(0)!
+    if (isCjkIdeograph(cp)) cjk += 1
+    else other += 1
+  }
+  return cjk + Math.ceil(other / 4)
+}
+
+interface Estimator {
+  kind: CompactEstimateKind
+  estimate(text: string): number
+}
+
+/** 优先用宿主 tokenMeter；拿不到或调用失败退回 cjk-4（两种算法不混用）。 */
+function pickEstimator(tokenMeter: { estimateMessage?: (message: unknown) => number } | undefined): Estimator {
+  if (typeof tokenMeter?.estimateMessage === 'function') {
+    try {
+      const fn = (text: string): number => Number(tokenMeter.estimateMessage!({ role: 'user', content: [{ type: 'text', text }] }))
+      const probe = fn('a')
+      if (Number.isFinite(probe) && probe > 0) return { kind: 'meter', estimate: fn }
+    } catch {
+      // 宿主 meter 调用失败：退回本地估算（同一次调用只用一种算法）。
+    }
+  }
+  return { kind: 'cjk-4', estimate: estimateCjk4 }
+}
+
+/** 被遮蔽节点的近似文本（JSON 序列化；只用于估算，不写进上下文）。 */
+function shadowedText(session: SessionFace, seqs: readonly number[]): string {
+  const parts: string[] = []
+  for (const seq of seqs) {
+    const event = eventAt(session, seq)
+    if (event === undefined) continue
+    try {
+      parts.push(JSON.stringify(event.data ?? ''))
+    } catch {
+      parts.push(String(event.data ?? ''))
+    }
+  }
+  return parts.join('\n')
 }
 
 /** 工具执行上下文的最小面（宿主 execute(args, exec) 的 exec）。 */
@@ -302,6 +356,8 @@ export function buildCompactTool(deps: {
   records: Pick<RecordStore, 'list'>
   uuid?: () => string
   balancedBefore?: PairingCheck
+  /** 宿主 tokenMeter（可选）：缩减估算优先用它；拿不到用 cjk-4。 */
+  tokenMeter?: { estimateMessage?: (message: unknown) => number }
 }): ToolDefinition {
   const uuid = deps.uuid ?? randomUUID
   const balancedBefore = deps.balancedBefore ?? ((session, seq) => toolPairingBalancedBefore(session as never, seq as never))
@@ -313,7 +369,7 @@ export function buildCompactTool(deps: {
       '内容：从工作记录生成的任务列表（每条任务的状态、一句目标、子会话、最近报告；子任务挂在父任务下）+ 需求背景四点（brief：用户的原始需求 / 为什么要做 / 任务形成过程 / 任务的规范化说明——能写就写、不掌握可留空，不强求四点全有）+ 你用 notes 附上的关键决策 / 未决事项。' +
       '它不花一次模型调用、不调宿主摘要器；被换掉的对话被这份交接单原位取代，之后每步都能看到。' +
       '调完同一会话继续：会话 ID、rootSessionId、子会话树、工作记录都不变，不需要重新组队。' +
-      '什么时候调：历史很长、要开新阶段、上下文快满时；连续几轮拷问/讨论尘埃落定之后也可以——可反复调，每次都是把此前全部历史加旧交接单换成新的一份。' +
+      '什么时候调：阶段结束、进入新阶段、或上下文明显变长时；连续几轮拷问/讨论尘埃落定之后也可以——可反复调，每次都是把此前全部历史加旧交接单换成新的一份。缩减比例不足 50%（估算）时返回 compacted:false，不写 surface。' +
       '调之前先把关键决策写进任务描述（router_record_update）——记录是交接单的来源，对话里没进记录的东西只有 notes 能带走。' +
       '返回 compacted:false 表示没有可压的新内容（刚交接完且没有新内容 / 当前是第一轮），不是错误。',
     parameters: {
@@ -354,6 +410,8 @@ export function buildCompactTool(deps: {
           startSeq: { type: 'number' },
           endSeq: { type: 'number' },
           shadowedCount: { type: 'number', description: '被遮蔽的 surface 节点数' },
+          estimatedReduction: { type: 'number', description: '估算缩减比例（1 - 交接单估算 / 被遮段估算；不足 0.5 不落地）' },
+          estimate: { type: 'string', enum: ['meter', 'cjk-4'], description: '缩减估算算法' },
           sinceCheckpointSeq: { type: 'number', description: '被取代范围里最近一份旧交接单的 seq；缺席 = 范围里没有旧交接单' },
           taskCount: { type: 'number' },
           checkpoint: { type: 'string', description: '写进去的交接单正文（原样；下一步在被替换的 user/message 里也能看到它）' },
@@ -366,7 +424,7 @@ export function buildCompactTool(deps: {
         return [
           {
             type: 'text',
-            text: `已交接 ${String(v.shadowedCount)} 个节点、任务 ${String(v.taskCount)} 条（交接单已原位取代此前对话）。`,
+            text: `已交接 ${String(v.shadowedCount)} 个节点、任务 ${String(v.taskCount)} 条（交接单已原位取代此前对话；估算算法 ${String((value as { estimate?: string }).estimate ?? 'unknown')}）。`,
           },
         ]
       },
@@ -424,7 +482,6 @@ export function buildCompactTool(deps: {
         lines.push({
           taskId: task.taskId,
           title: task.title,
-          body: task.body,
           workLabel: task.workLabel ?? '未标注',
           parentTaskId: task.parentRecordId,
           createdAt: task.createdAt,
@@ -432,18 +489,34 @@ export function buildCompactTool(deps: {
           latestReportTitle: latest?.title,
         })
       }
-      const text = renderTaskListCheckpoint({ tasks: lines, notes: notes as string[], brief })
+      const text = renderTaskListCheckpoint({ tasks: lines, notes: notes as string[], brief, rootSessionId })
 
-      // 按宿主压缩事务协议落地：start 锁 → 交接单（原位取代）→ end 释放。
+      // 缩减估算：交接单估算 / 被遮段估算；不足 50% 不落地（不写任何事件/surface）。
+      const estimator = pickEstimator(deps.tokenMeter)
+      const beforeTokens = estimator.estimate(shadowedText(session, range.shadowedSeqs))
+      const afterTokens = estimator.estimate(text)
+      const reduction = beforeTokens > 0 ? 1 - afterTokens / beforeTokens : 0
+      if (reduction < 0.5) {
+        const percent = Math.round(reduction * 10000) / 100
+        return {
+          compacted: false,
+          reason: `缩减比例不足 50%（估算 ${String(percent)}%，算法 ${estimator.kind}）：不落地交接单`,
+          estimatedReduction: Math.round(reduction * 10000) / 10000,
+          estimate: estimator.kind,
+        }
+      }
+
+      // 按宿主压缩事务协议落地：start/end 事件都带同一个 compactionId（0.3 事件校验必带）；
+      // 不写 compaction/summary（避免把系统段投影标成 needsRebuild）。
       const compactionId = CompactionId(uuid())
-      session.append('compaction/start', { turn: null }, { surfaceOp: 'append' })
+      session.append('compaction/start', { turn: null, compactionId }, { surfaceOp: 'append' })
       try {
         const message = createUserMessage({ content: [{ type: 'text', text }], source: compactCheckpointSource(compactionId) })
         const landed = session.append('user/message', message, {
           surfaceOp: { op: 'replace', startSeq: range.startSeq, endSeq: range.endSeq },
           sourceEventSeqs: range.shadowedSeqs,
         })
-        session.append('compaction/end', { turn: null }, { surfaceOp: 'append' })
+        session.append('compaction/end', { turn: null, compactionId }, { surfaceOp: 'append' })
         return {
           compacted: true,
           compactionId,
@@ -453,12 +526,14 @@ export function buildCompactTool(deps: {
           shadowedCount: range.shadowedSeqs.length,
           sinceCheckpointSeq: range.sinceCheckpointSeq ?? undefined,
           taskCount: lines.length,
+          estimatedReduction: Math.round(reduction * 10000) / 10000,
+          estimate: estimator.kind,
           checkpoint: text,
         }
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error)
         try {
-          session.append('compaction/end', { turn: null, error: detail }, { surfaceOp: 'append' })
+          session.append('compaction/end', { turn: null, compactionId, error: detail }, { surfaceOp: 'append' })
         } catch {
           // 释放锁失败也不覆盖原始错误。
         }

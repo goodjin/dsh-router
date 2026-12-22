@@ -55,6 +55,7 @@ import type { QuotaService } from './quota.ts'
 import type { ProviderConcurrencyGate } from './provider-concurrency.ts'
 import { shuffleCandidates, weightedOrder } from './role-models.ts'
 import { isTripped, type BreakerTable } from './circuit-breaker.ts'
+import type { SessionRulesService } from './session-rules.ts'
 
 /** 宿主 subagents 服务的最小面（真实服务由 dsh-subagent 提供，base 全局挂载）。 */
 export interface SubagentsFace {
@@ -96,16 +97,16 @@ export interface DispatchDeps {
   subagents?: SubagentsFace
   /** 新建子会话后设置固定标题（可选）。失败返回原因，不拦派发。 */
   renameChildTitle?: (childId: string, title: string) => Promise<ChildTitleRenameResult> | ChildTitleRenameResult
-  /** 写记录成功后的回调（刷新活跃任务视图缓存）；缺席时不调。失败只告警，不影响派发结果。 */
-  afterWrite?: (rootSessionId: string) => Promise<void>
+  /** 会话级规则快照服务（可选；真实装配必给）：启动前冻结子会话快照，撤销时删除。 */
+  sessionRules?: Pick<SessionRulesService, 'freezeChild' | 'remove'>
   /** 本次 apply 的子会话候选游标。缺席时仍按序列传 agentOptions，只是不登记切换。 */
   childModelRuns?: Map<string, ChildModelRun>
   /** 角色职责服务：预热子会话的职责缓存 + 落盘会话绑定（缺席则不做，系统提示词不注入职责段）。 */
   roleDuties?: RoleDutyBinder
   /**
-   * 子会话 ID 发号器（可选）：给了就在启动前预分配 ID，把「职责预热 + 会话绑定」写在启动
-   * 之前——子会话第一轮组装系统提示词时绑定与职责都必须已经在。发号失败不拦派发：退回
-   * 「启动后再绑定」的旧时序并告警。缺席时同样走旧时序。
+   * 子会话 ID 发号器：启动前预分配 ID，把「职责预热 + 会话绑定 + 规则快照」写在启动之前。
+   * 预分配失败拒绝派发（不调用 startActivation）；宿主返回的 childId 与预留不一致同样撤销
+   * 本次派发。仅在真实装配缺失（未提供 sessionRules 的单测旧装配）时才走无预分配旧时序。
    */
   childIds?: ChildIdReserver
   /**
@@ -243,23 +244,16 @@ export async function resolveTaskBackground(
   }
 }
 
-/** 拼装给子会话的初始指令：共享任务背景（可选，最前）+ 公共段 + 个体段（纯函数）。
+/**
+ * 拼装给子会话的初始指令：共享任务背景（可选，最前）+ 公共段（纯函数）。
  *
- *  三段式（B1 双轨装配 + 共享背景，缓存友好）：
- *  - 共享任务背景（可选）：任务树顶层任务的标题与完整说明——**同一任务树的成员逐字节一致**，
- *    放在**最前面**（先知道整件事在做什么，再看自己这摊）；读不到任务记录时整段省略，不阻断派发；
- *  - 公共段：任务 + 任务/根会话 + 报告链要点——结构与顺序不变，同一任务派出的子会话逐字节一致；
- *  - 个体段：角色名 + 职责正文，放在**末尾**——每个角色不同，放末尾才不会打断前缀共享。
- *
- *  职责正文与系统层的「你的角色与职责」同源（role-duty 的 duty.description）；双轨期系统层
- *  照旧渲染（有意冗余，安全迁移）。不给 duty 时输出就是公共段本身（分工记录正文用它，
- *  内容与 B1 之前逐字节一致）。
+ * 方案 B 起职责只进子会话的规则快照（系统提示词唯一 complete 段），初始指令不再附职责正文
+ * 尾巴；公共段仍包含任务、任务/根会话与报告链要点，同一任务派出的子会话逐字节一致。
  */
 export function composeDispatchInstruction(input: {
   task: string
   taskId: string
   rootSessionId: string
-  duty?: { roleName: string; description: string }
   /**
    * 共享任务背景块（任务树顶层任务的标题 + 完整说明）。给了就放在最前面；不给就没有这一段。
    * 纯函数：这段文本由调用方从工作记录读好后传入（读记录不在这里做）。
@@ -279,19 +273,7 @@ export function composeDispatchInstruction(input: {
   const head: string[] = []
   const background = input.sharedBackground?.trim() ?? ''
   if (background !== '') head.push(background, '')
-  const tail: string[] = []
-  if (input.duty !== undefined) {
-    // 个体段与系统层同一段式（见 collaboration/context.ts 的 renderDuty）：两轨措辞一致，模型读作同一件事。
-    const description = input.duty.description.trim()
-    tail.push(
-      '',
-      '## 你的角色与职责',
-      `你的角色：${input.duty.roleName}。`,
-      '下面是你的职责说明（你的角色设定，按它行事）：',
-      description === '' ? '（该角色模板未写职责说明）' : description,
-    )
-  }
-  return [...head, ...lines, ...tail].join('\n')
+  return [...head, ...lines].join('\n')
 }
 
 /** 职责要点：职责正文第一段压成一行，超长截断（Agent Society roleDutySummary 同款口径）。 */
@@ -337,7 +319,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
   return {
     name: 'router_dispatch',
     description:
-      '按角色派发子会话（职责由代码注入：系统提示词与初始指令末尾各一份；初始指令最前面还有一段所有成员共享的「任务背景」）。' +
+      '按角色派发子会话（职责由代码注入子会话的系统提示词；初始指令最前面还有一段所有成员共享的「任务背景」）。' +
       '传入角色名（须已存在于角色库）、任务内容与派发方式；' +
       '创建成功自动登记一条分工记录（关联子会话、待处理标签）。' +
       '归属任务两种给法：给 taskId → 在该任务下派发；省略 taskId → 自动新建一条任务（taskTitle 必填；' +
@@ -606,16 +588,6 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       const parentSessionId = agentId(parent)
       const execSignal = (exec as DispatchExec | undefined)?.signal
       const signal = execSignal instanceof AbortSignal ? execSignal : dispatchLifetime.signal
-      // 写后刷新活跃任务视图：子会话与任务关联立刻进上下文段。失败只告警。
-      const afterWrite = async (): Promise<void> => {
-        if (deps.afterWrite === undefined) return
-        try {
-          await deps.afterWrite(rootSessionId)
-        } catch (error) {
-          console.warn('[dsh-router] active-task view refresh failed after dispatch:', error instanceof Error ? error.message : String(error))
-        }
-      }
-
       // ── continue：向既有子会话追加要求 ───────────────────────────────────────
       if (mode === 'continue') {
         const childId = nonEmpty(a.expectedChildId, 'expectedChildId')
@@ -634,7 +606,6 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         const owned = await deps.records.read(rootSessionId, taskId, taskId)
         const appended = `${owned.record.body}\n\n${APPEND_MARKER}\n${task}`
         await deps.records.update(rootSessionId, taskId, taskId, { body: appended })
-        await afterWrite()
         // 职责要点行（B1 双轨装配）：角色名从分工记录反查（不信调用方传的 role），职责正文读
         // 同一份角色模板。读不到角色（已删/改名）照常投递、只告警——追加要求本身不被这一行挡住。
         const roleLabel = (owner.sessions ?? []).find((link) => link.sessionId === childId)?.label
@@ -665,6 +636,11 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       const level = a.level === undefined ? 'medium' : a.level
       if (level !== 'high' && level !== 'medium' && level !== 'low') {
         throw new CollaborationError('INVALID_INPUT', `level 必须是 ${DISPATCH_LEVELS.join(' / ')}`)
+      }
+      // 会话规则快照装配后，子会话必须在启动前拿到预留 ID、绑定与规则文件：
+      // 预分配器或职责服务缺失就拒绝派发（不留孤儿任务）。未提供 sessionRules 的单测旧装配保持原路径。
+      if (deps.sessionRules !== undefined && (deps.childIds === undefined || deps.roleDuties === undefined)) {
+        throw new CollaborationError('IO_ERROR', '派发已拒绝：会话规则快照依赖缺失（childIds / roleDuties / sessionRules 未装配）')
       }
       // 读角色（无副作用）：角色不存在就什么都不写，不会留下自动建的孤儿任务。
       // S5 的顺序要求：**不传模型时先读角色再读目录**（避免角色不存在时先白等目录读取 5s），
@@ -918,14 +894,14 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         taskId = created.record.taskId
         createdTask = true
       }
-      // 职责两轨同一源：同一份 duty 既进初始指令末尾的个体段，也进系统层的职责预热。
+      // 职责只进子会话的规则快照（系统提示词唯一 complete 段），也进启动前的职责预热。
       const duties = deps.roleDuties
       const duty = { roleName: role.name, description: role.description.trim() }
       // 共享任务背景：从任务树顶层任务读（同树逐字节一致）。读不到就整段省略，不阻断派发。
       const sharedBackground = await resolveTaskBackground(deps.records, rootSessionId, taskId)
-      // 分工记录正文 = 公共段（与 B1 之前逐字节一致）；给子会话的初始指令 = 共享背景 + 公共段 + 个体段。
+      // 分工记录正文与子会话初始指令都是公共段（共享背景在前），不再附职责正文尾巴。
       const briefing = composeDispatchInstruction({ task, taskId, rootSessionId })
-      const instruction = composeDispatchInstruction({ task, taskId, rootSessionId, duty, sharedBackground })
+      const instruction = composeDispatchInstruction({ task, taskId, rootSessionId, sharedBackground })
       // 创建子会话；失败原样上抛（不落记录，也不替剩下的候选再循环创建）。
       // signal 必传：宿主 startActivation 会 spec.signal.throwIfAborted()，缺席即 TypeError。
       // 序列为空时 request 不出现 agentOptions 键（D6，保持今天的调用形状）。
@@ -954,17 +930,20 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       // 并发名额：在这家 provider 上占一个；子会话结束（activation.result 落定）即释放。
       // 拿不到 result 的老宿主按「启动即释放」——宁可少限流，也不让名额漏不回来。
       const release = first === undefined ? undefined : gate?.acquire(first.provider)
-      // 预分配子会话 ID：职责预热 + 会话绑定写在启动之前（子会话首轮组装系统提示词就要拿到职责段）。
-      // 发号失败不拦派发：退回「启动后再绑定」的旧时序——告警 + 返回值说明，两处都要看得见。
+      // 预分配子会话 ID：职责预热 + 会话绑定 + 规则快照都写在启动之前——子会话第一轮组装
+      // 系统提示词时，绑定、职责与规则文件必须已经在。预分配失败直接拒绝派发（不留孤儿任务）。
       let reservedChildId: string | undefined
-      let dutyBindingFallbackReason: string | undefined
       if (deps.childIds !== undefined && duties !== undefined) {
         try {
           reservedChildId = await deps.childIds.reserve({ taskId, roleName: role.name })
         } catch (error) {
-          const message = error instanceof Error ? error.message : String(error)
-          console.warn('[dsh-router] child id reservation failed, binding after start instead:', message)
-          dutyBindingFallbackReason = `子会话 ID 预分配失败（${message}）`
+          release?.()
+          const cleanup = createdTask ? await discardCreatedTask(deps, rootSessionId, taskId) : ''
+          throw new CollaborationError(
+            'IO_ERROR',
+            `子会话 ID 预分配失败，已拒绝派发（未创建子会话${cleanup}）：${error instanceof Error ? error.message : String(error)}`,
+            { cause: error },
+          )
         }
       }
       if (reservedChildId !== undefined && duties !== undefined) {
@@ -973,8 +952,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           await duties.bind({ sessionId: reservedChildId, rootSessionId, taskId })
         } catch (error) {
           // 绑定没落盘就不启动：启动了子会话也认不出自己是子会话（会被当成根会话）。
-          // 撤销本次预留后拒绝派发——预分配带来的有意行为变化（未创建子会话、不落记录）。
-          // 本次自动新建的任务记录也一并清理：派发被拒绝就什么都不留（不留下没人做的任务）。
+          // 撤销本次预留后拒绝派发——未创建子会话、不落记录；本次自动新建的任务记录也一并清理。
           release?.()
           await revokeReservedChild(deps, reservedChildId)
           const cleanup = createdTask ? await discardCreatedTask(deps, rootSessionId, taskId) : ''
@@ -983,6 +961,25 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
             `会话绑定写入失败，已拒绝派发（未创建子会话${cleanup}）：${error instanceof Error ? error.message : String(error)}`,
             { cause: error },
           )
+        }
+        if (deps.sessionRules !== undefined) {
+          const frozen = await deps.sessionRules.freezeChild({
+            sessionId: reservedChildId,
+            rootSessionId,
+            ...(parentSessionId === '' ? {} : { parentSessionId }),
+            taskId,
+            roleName: role.name,
+            description: duty.description,
+          })
+          if (!frozen.ok) {
+            release?.()
+            await revokeReservedChild(deps, reservedChildId)
+            const cleanup = createdTask ? await discardCreatedTask(deps, rootSessionId, taskId) : ''
+            throw new CollaborationError(
+              'IO_ERROR',
+              `会话规则快照写入失败，已拒绝派发（未创建子会话${cleanup}）：${frozen.message ?? '未知原因'}`,
+            )
+          }
         }
       }
       let startedActivation: { childId: string; result?: Promise<unknown> }
@@ -1012,6 +1009,21 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         throw error
       }
       const childId = startedActivation.childId
+      // 预分配 ID 必须与实际返回的 childId 一致；不一致就撤销这次派发（不补绑定、不写规则、
+      // 不登记 childModelRuns、不改标题），并返回失败——子会话已启动但本次派发作废。
+      if (reservedChildId !== undefined && childId !== reservedChildId) {
+        release?.()
+        // 实际会话已启动但本次派发作废：吞掉它的 result（若宿主给了 Promise），避免悬空 rejection。
+        if (startedActivation.result !== undefined && typeof startedActivation.result.catch === 'function') {
+          void startedActivation.result.catch(() => {})
+        }
+        await revokeReservedChild(deps, reservedChildId)
+        const cleanup = createdTask ? await discardCreatedTask(deps, rootSessionId, taskId) : ''
+        throw new CollaborationError(
+          'IO_ERROR',
+          `子会话 ID 不一致，本次派发已作废：预留 ${reservedChildId}，宿主返回 ${childId}。该会话已启动但本次派发作废，不要把它当成员使用${cleanup}。`,
+        )
+      }
       // 固定标题是派发后的可选增强：任何失败都只随结果说明，绝不丢掉已创建的子会话。
       let titleStatus: DispatchTitleStatus | undefined
       if (requestedTitle !== undefined) {
@@ -1060,31 +1072,14 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           failures: [],
         })
       }
-      // 职责进系统提示词：预分配命中（宿主采纳了预分配 ID）时，职责预热与会话绑定已在启动前
-      // 落定，这里什么都不用做。宿主没采纳预分配 ID（旧宿主忽略 childId）或没预分配 → 对实际 ID
-      // 补做：先同步预热共享缓存，再落盘「子会话 → 根会话/任务」映射（跨重启仍能反查角色）。
-      if (reservedChildId === undefined || childId !== reservedChildId) {
-        if (reservedChildId !== undefined) {
-          // 宿主没采纳预分配 ID（早于 0.2.2-rc.1 的宿主忽略 childId）：与发号失败同款告警，
-          // 免得运维侧只看到「派发成功」却不知道已退回老时序。
-          console.warn('[dsh-router] host did not adopt the reserved child id, binding after start instead:', `${reservedChildId} -> ${childId}`)
-          dutyBindingFallbackReason = '宿主没有采纳预分配的子会话 ID（宿主早于 0.2.2-rc.1）'
-          await revokeReservedChild(deps, reservedChildId)
-        }
+      // 预分配命中时职责预热、会话绑定与规则快照都已在启动前落定，这里什么都不用做。
+      // 仅在未提供预分配器的旧装配（单测）里，才对实际返回的 ID 补做预热与绑定。
+      if (reservedChildId === undefined) {
         duties?.prime(childId, duty)
         // 绑定（会话 → 根会话/任务）同时是「这个会话是子会话」的判据（见 role-duty.ts 的 kind()）。
         await bindRoleDuty(deps, childId, rootSessionId, taskId)
       }
       const sentModel = first === undefined ? {} : { model: { provider: first.provider, model: first.model } }
-      // 退回「启动后绑定」时序必须看得见：除了控制台告警，返回值也带说明（模型与界面都看得到），
-      // 否则首轮缺职责的回归会沿这条路悄悄回来。预分配命中时不带这个字段。
-      const dutyBindingInfo = dutyBindingFallbackReason === undefined ? {} : {
-        dutyBinding: {
-          timing: 'after-start',
-          reason: dutyBindingFallbackReason,
-          note: `本次派发退回「启动后绑定」时序（原因：${dutyBindingFallbackReason}）：职责预热与会话绑定在子会话启动之后才写，子会话首轮不保证拿到「你的角色与职责」段。`,
-        },
-      }
       // 熔断情况随返回值带出去：跳过了哪些、是不是全部熔断（全部熔断也照常派，别让人以为没派）。
       const breakerInfo = breakerView.skipped.length === 0 ? {} : {
         breaker: {
@@ -1151,8 +1146,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
             ...(parentSessionId === '' ? {} : { parentSessionId }),
           }],
         })
-        await afterWrite()
-        return { childId, taskId, createdTask, record: { taskId: saved.record.taskId, recordId: saved.record.id, path: saved.path }, ...sentModel, ...explicitModelInfo, ...explicitModelsInfo, level: levelInfo, ...breakerInfo, ...catalogInfo, ...quotaInfo, ...dutyBindingInfo, ...titleInfo }
+        return { childId, taskId, createdTask, record: { taskId: saved.record.taskId, recordId: saved.record.id, path: saved.path }, ...sentModel, ...explicitModelInfo, ...explicitModelsInfo, level: levelInfo, ...breakerInfo, ...catalogInfo, ...quotaInfo, ...titleInfo }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         return {
@@ -1167,7 +1161,6 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           ...breakerInfo,
           ...catalogInfo,
           ...quotaInfo,
-          ...dutyBindingInfo,
           ...titleInfo,
         }
       }
@@ -1658,15 +1651,22 @@ async function discardCreatedTask(deps: DispatchDeps, rootSessionId: string, tas
  */
 async function revokeReservedChild(deps: DispatchDeps, sessionId: string): Promise<void> {
   const duties = deps.roleDuties
-  if (duties === undefined) return
-  if (duties.unbind === undefined) {
-    console.warn('[dsh-router] role duty service cannot revoke a reserved session:', sessionId)
-    return
+  if (duties?.unbind === undefined) {
+    if (duties !== undefined) console.warn('[dsh-router] role duty service cannot revoke a reserved session:', sessionId)
+  } else {
+    try {
+      await duties.unbind(sessionId)
+    } catch (error) {
+      console.warn('[dsh-router] revoking reserved child failed:', error instanceof Error ? error.message : String(error))
+    }
   }
-  try {
-    await duties.unbind(sessionId)
-  } catch (error) {
-    console.warn('[dsh-router] revoking reserved child failed:', error instanceof Error ? error.message : String(error))
+  // 同步删掉为预留 ID 写下的规则快照（撤销后该 ID 不再对应任何子会话）。
+  if (deps.sessionRules !== undefined) {
+    try {
+      await deps.sessionRules.remove(sessionId)
+    } catch (error) {
+      console.warn('[dsh-router] removing reserved child rules failed:', error instanceof Error ? error.message : String(error))
+    }
   }
 }
 

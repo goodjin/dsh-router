@@ -39,13 +39,13 @@ function recordingTools() {
   return { tools, registered, disposers }
 }
 
-/** 记录型假 systemPrompt 面：capture context 条目与其注销器。 */
+/** 记录型假 systemPrompt 面：capture section 条目与其注销器。 */
 function recordingSystemPrompt() {
-  interface CapturedEntry { name: string; order: number; text: (assembly?: unknown) => string }
+  interface CapturedEntry { name: string; order: number; complete?: boolean; interpolate?: boolean; text: (assembly?: unknown) => string }
   const entries: CapturedEntry[] = []
   const disposers: Array<() => void> = []
   const systemPrompt = {
-    context(entry: CapturedEntry): () => void {
+    section(entry: CapturedEntry): () => void {
       entries.push(entry)
       let disposed = false
       const dispose = () => { disposed = true }
@@ -107,29 +107,31 @@ describe('context_actual_session — context row reads the real current Agent se
     expect(() => contextConfig({})).not.toThrow()
   })
 
-  it('text callback uses assembly.agent.id (the real current session), not an inferred root', () => {
-    const runtime = createCollaborationRuntime({ dataDir: '/tmp/router-context-test' })
+  it('注册唯一 complete 段 router-rules，text 用 assembly.agent.id 取该会话固定规则文本', () => {
     const { systemPrompt, entries } = recordingSystemPrompt()
-    const dispose = contextApply({ systemPrompt, routerCollaboration: runtime }, {})
+    const face = {
+      dataDir: '/tmp/router-context-test',
+      sessionRules: { textFor: (id: string) => `协作记录目录：/tmp/router-context-test/collaboration\n当前会话 ID：${id}` },
+    }
+    const dispose = contextApply({ systemPrompt, routerCollaboration: face as never }, {})
     expect(entries).toHaveLength(1)
     const entry = entries[0]!
-    // 官方 systemPrompt.context 的 text 回调收 AssembleContext（含 dsh-agent 注入的 agent）
+    expect(entry).toMatchObject({ name: 'router-rules', complete: true, interpolate: false })
     const text = entry.text({ agent: { id: 'session-real-123' } })
     expect(text).toContain('session-real-123')
-    // 协作目录来自共享 dataDir
     expect(text).toContain('collaboration')
     expect(typeof dispose).toBe('function')
   })
 
-  it('missing agent (unsupported host service) is diagnosed, not fabricated', () => {
-    const runtime = createCollaborationRuntime({ dataDir: '/tmp/router-context-test' })
+  it('missing agent returns the fixed unavailable constant, not a fabricated session', () => {
     const { systemPrompt, entries } = recordingSystemPrompt()
-    contextApply({ systemPrompt, routerCollaboration: runtime }, {})
+    const face = { dataDir: '/tmp/router-context-test', sessionRules: { textFor: () => 'SHOULD_NOT_BE_USED' } }
+    contextApply({ systemPrompt, routerCollaboration: face as never }, {})
     const entry = entries[0]!
-    // 无 agent：不得臆造一个会话 ID；文本应说明当前会话 ID 不可用
     const text = entry.text({})
+    expect(text).not.toContain('SHOULD_NOT_BE_USED')
+    expect(text).toContain('规则快照不可用')
     expect(text).not.toMatch(/当前会话 ID：session-/)
-    expect(text).toMatch(/会话|session|不可用|unknown|未知/i)
   })
 })
 

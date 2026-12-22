@@ -24,10 +24,10 @@ import { Context } from '@deepseek-ai/cordis'
 import { createCollaborationRuntime } from './collaboration/runtime.ts'
 import type { CollaborationLlm } from './collaboration/routes.ts'
 import { shuffleCandidates } from './collaboration/role-models.ts'
-import { seedPresetRoles } from './collaboration/roles.ts'
-import { createActiveTaskCache, type ActiveTaskCache } from './collaboration/active-tasks.ts'
+import { createRoleCatalogCache, seedPresetRoles } from './collaboration/roles.ts'
 import { createRoleDutyService, type RoleDutyService } from './collaboration/role-duty.ts'
-import { createRouterPromptService, replaceLegacyFocusSection, type RouterPromptService } from './collaboration/router-prompt.ts'
+import { createRouterPromptService, replaceLegacyFocusSection, replaceLegacyActiveTaskSection, type RouterPromptService } from './collaboration/router-prompt.ts'
+import { createSessionRulesService, type SessionRulesService } from './collaboration/session-rules.ts'
 import {
   createModelSwitch,
   type ChildModelRun,
@@ -59,7 +59,7 @@ export const name = '@goodjin2/dsh-router'
 export const inject = [] as const
 
 /** 根配置：只有 dataDir，全部可缺省（缺省 DSH_HOME/router，运行时解析一次）。 */
-export const Config = Schema.object({
+export const Config: ReturnType<typeof Schema.object> = Schema.object({
   dataDir: Schema.string().default(''),
 })
 
@@ -100,18 +100,21 @@ export interface RouterCollaborationFace {
   records: ReturnType<typeof createCollaborationRuntime>['records']
   roles: ReturnType<typeof createCollaborationRuntime>['roles']
   dataDir: string
-  /** 活跃任务视图缓存：tools/dispatch 行写后刷新，context 行同步读（见 active-tasks.ts）。 */
-  activeTasks: ActiveTaskCache
   /**
-   * 角色职责服务（共享单实例）：tools/dispatch 行预热缓存与落盘会话绑定，context 行同步读
-   * 并按会话注入「你的角色与职责」段（见 role-duty.ts）。
+   * 角色职责服务（共享单实例）：tools/dispatch 行预热缓存与落盘会话绑定；session-rules
+   * 懒生成旧子会话快照与刷新时使用（见 role-duty.ts）。
    */
   roleDuties: RoleDutyService
   /**
    * Router 手册服务（共享单实例）：固定名文件 collaboration/prompts/router.md 的内容
-   * 与 TTL 缓存，协作上下文行按会话注入（见 router-prompt.ts）。
+   * 与 TTL 缓存；只作快照生成 / 刷新路由的来源（组装期不再每步读，见 router-prompt.ts）。
    */
   routerPrompt: RouterPromptService
+  /**
+   * 会话级固定规则快照服务（共享单实例）：系统提示词唯一 complete 段 router-rules 从它取
+   * 最终文本；派发 / 分流 / 刷新路由经它写快照（见 session-rules.ts）。
+   */
+  sessionRules: SessionRulesService
   /** 本次 apply 的子会话候选游标。不落盘，卸载后不重建。 */
   childModelRuns: Map<string, ChildModelRun>
   /** 派发随机源（共享单实例）：均匀洗牌不需要多熵混合（洗牌本身就分散起点），
@@ -196,17 +199,57 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
   })
   const slotSweepTimer = setInterval(() => { try { slotKeeper.sweep() } catch (error) { console.warn('[dsh-router] 名额扫描失败（不影响派发）:', error instanceof Error ? error.message : String(error)) } }, SLOT_SWEEP_INTERVAL_MS)
   if (typeof slotSweepTimer.unref === 'function') slotSweepTimer.unref()
+  const roleDuties = createRoleDutyService({
+    dataDir: runtime.dataDir,
+    records: runtime.records,
+    roles: runtime.roles,
+  })
+  // 同步角色目录缓存：启动时同步读一遍 collaboration/roles/*.md（懒生成快照用），角色保存后再读。
+  const roleCatalog = createRoleCatalogCache(runtime.dataDir)
+  // 会话级固定规则快照服务：组装回调同步取最终文本；派发/分流/刷新路由写快照。
+  const sessionRules = createSessionRulesService({
+    dataDir: runtime.dataDir,
+    handbook: () => routerPrompt.get(),
+    refreshHandbook: async () => { await routerPrompt.refresh() },
+    roleCatalog,
+    kindOf: (sessionId) => roleDuties.kind(sessionId),
+    childDutyOf: (sessionId) => roleDuties.get(sessionId),
+    bindingOf: (sessionId) => roleDuties.binding?.(sessionId),
+    kickChildDuty: (sessionId) => { void roleDuties.refresh(sessionId).catch(() => {}) },
+    // 刷新子会话时异步解析绑定 + 职责 + 父会话（从分工记录的 sessions[].parentSessionId 取）。
+    resolveChildForRefresh: async (sessionId) => {
+      const binding = roleDuties.binding?.(sessionId)
+      if (binding === undefined) return undefined
+      const duty = await roleDuties.refresh(sessionId)
+      if (duty === undefined) return undefined
+      let parentSessionId: string | undefined
+      try {
+        const rows = await runtime.records.list(binding.rootSessionId, { taskId: binding.taskId, kind: 'assignment' })
+        for (const row of rows) {
+          const link = (row.sessions ?? []).find((item) => item.sessionId === sessionId) as { parentSessionId?: string } | undefined
+          if (link?.parentSessionId !== undefined && link.parentSessionId !== '') {
+            parentSessionId = link.parentSessionId
+            break
+          }
+        }
+      } catch { /* 父会话只是快照里的可选信息，读不到就不写。 */ }
+      return {
+        sessionId,
+        rootSessionId: binding.rootSessionId,
+        ...(parentSessionId === undefined ? {} : { parentSessionId }),
+        taskId: binding.taskId,
+        roleName: duty.roleName,
+        description: duty.description,
+      }
+    },
+  })
   const face: RouterCollaborationFace = {
     records: runtime.records,
     roles: runtime.roles,
     dataDir: runtime.dataDir,
-    activeTasks: createActiveTaskCache(runtime.records),
-    roleDuties: createRoleDutyService({
-      dataDir: runtime.dataDir,
-      records: runtime.records,
-      roles: runtime.roles,
-    }),
+    roleDuties,
     routerPrompt,
+    sessionRules,
     childModelRuns,
     nextDispatchRandom,
     modelBreakers,
@@ -326,6 +369,8 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
       }
     })
     .then(() => seedPresetRoles(runtime.roles))
+    // 预置种入 / 迁移完成后同步重读角色目录缓存，避免首份根会话快照冻进空目录。
+    .then(() => { sessionRules.refreshRoleCatalog() })
     .catch((error: unknown) => {
       console.warn('[dsh-router] migrate/seed roles failed:', error instanceof Error ? error.message : String(error))
     })
@@ -341,7 +386,8 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
       } else if (result.error !== undefined) {
         console.warn('[dsh-router] router prompt file seed failed:', result.error)
       }
-      // 缺失才种之后再跑旧「聚焦」整节替换（替换成功立刻刷新缓存，不等 TTL）。
+      // 缺失才种之后再跑旧「聚焦」整节替换（替换成功立刻刷新缓存，不等 TTL）；
+      // 随后做一次旧「活跃任务每步注入」整段替换（同样只在整段逐字命中时才动文件）。
       return replaceLegacyFocusSection(runtime.dataDir).then(
         (replaced) => {
           if (replaced.replaced) {
@@ -350,6 +396,19 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
           } else if (replaced.warning !== undefined) {
             console.warn(`[dsh-router] router prompt ${replaced.warning}`)
           }
+          return replaceLegacyActiveTaskSection(runtime.dataDir).then(
+            (migrated) => {
+              if (migrated.replaced) {
+                console.log('[dsh-router] router prompt legacy active-task section replaced')
+                void routerPrompt.refresh()
+              } else if (migrated.warning !== undefined) {
+                console.warn(`[dsh-router] router prompt ${migrated.warning}`)
+              }
+            },
+            (error: unknown) => {
+              console.warn('[dsh-router] router prompt legacy active-task section replace failed:', error instanceof Error ? error.message : String(error))
+            },
+          )
         },
         (error: unknown) => {
           console.warn('[dsh-router] router prompt legacy focus section replace failed:', error instanceof Error ? error.message : String(error))
@@ -370,7 +429,6 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
   const switcher = createModelSwitch({
     runs: childModelRuns,
     records: runtime.records,
-    activeTasks: face.activeTasks,
     signal: watcher.signal,
     getAgents: () => agentsFace,
     getSubagents: () => subagentsFace,

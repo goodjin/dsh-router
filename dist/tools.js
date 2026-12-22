@@ -564,17 +564,11 @@ async function resolveTaskBackground(records, rootSessionId, taskId) {
 		current = parent;
 	}
 }
-/** 拼装给子会话的初始指令：共享任务背景（可选，最前）+ 公共段 + 个体段（纯函数）。
+/**
+* 拼装给子会话的初始指令：共享任务背景（可选，最前）+ 公共段（纯函数）。
 *
-*  三段式（B1 双轨装配 + 共享背景，缓存友好）：
-*  - 共享任务背景（可选）：任务树顶层任务的标题与完整说明——**同一任务树的成员逐字节一致**，
-*    放在**最前面**（先知道整件事在做什么，再看自己这摊）；读不到任务记录时整段省略，不阻断派发；
-*  - 公共段：任务 + 任务/根会话 + 报告链要点——结构与顺序不变，同一任务派出的子会话逐字节一致；
-*  - 个体段：角色名 + 职责正文，放在**末尾**——每个角色不同，放末尾才不会打断前缀共享。
-*
-*  职责正文与系统层的「你的角色与职责」同源（role-duty 的 duty.description）；双轨期系统层
-*  照旧渲染（有意冗余，安全迁移）。不给 duty 时输出就是公共段本身（分工记录正文用它，
-*  内容与 B1 之前逐字节一致）。
+* 方案 B 起职责只进子会话的规则快照（系统提示词唯一 complete 段），初始指令不再附职责正文
+* 尾巴；公共段仍包含任务、任务/根会话与报告链要点，同一任务派出的子会话逐字节一致。
 */
 function composeDispatchInstruction(input) {
 	const lines = [
@@ -590,16 +584,7 @@ function composeDispatchInstruction(input) {
 	const head = [];
 	const background = input.sharedBackground?.trim() ?? "";
 	if (background !== "") head.push(background, "");
-	const tail = [];
-	if (input.duty !== void 0) {
-		const description = input.duty.description.trim();
-		tail.push("", "## 你的角色与职责", `你的角色：${input.duty.roleName}。`, "下面是你的职责说明（你的角色设定，按它行事）：", description === "" ? "（该角色模板未写职责说明）" : description);
-	}
-	return [
-		...head,
-		...lines,
-		...tail
-	].join("\n");
+	return [...head, ...lines].join("\n");
 }
 /** 职责要点：职责正文第一段压成一行，超长截断（Agent Society roleDutySummary 同款口径）。 */
 function roleDutyGist(description, max = 160) {
@@ -622,8 +607,8 @@ function composeContinueMessage(input) {
 	];
 	if (input.duty !== void 0) {
 		const oneLine = (text) => text.replace(/\s+/g, " ").trim();
-		const gist$1 = roleDutyGist(input.duty.description);
-		lines.push(`[上下文] 任务：${oneLine(input.taskTitle)}（${input.taskId}）；你的职责：${oneLine(input.duty.roleName)}${gist$1 === "" ? "" : `——${gist$1}`}`);
+		const gist = roleDutyGist(input.duty.description);
+		lines.push(`[上下文] 任务：${oneLine(input.taskTitle)}（${input.taskId}）；你的职责：${oneLine(input.duty.roleName)}${gist === "" ? "" : `——${gist}`}`);
 	}
 	return lines.join("\n\n");
 }
@@ -631,7 +616,7 @@ function composeContinueMessage(input) {
 function buildDispatchTool(deps) {
 	return {
 		name: "router_dispatch",
-		description: "按角色派发子会话（职责由代码注入：系统提示词与初始指令末尾各一份；初始指令最前面还有一段所有成员共享的「任务背景」）。传入角色名（须已存在于角色库）、任务内容与派发方式；创建成功自动登记一条分工记录（关联子会话、待处理标签）。归属任务两种给法：给 taskId → 在该任务下派发；省略 taskId → 自动新建一条任务（taskTitle 必填；parentTaskId 可选，新任务作为它的子任务，通常传主任务）。spawn=轻装新建（默认，材料自足，子会话不继承你的对话历史；子会话的背景由任务说明、交接单与工作记录传递，子会话自己读记录）；continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述，消息末尾附一行职责要点）。子会话模型可按能力级别自动选（level 参数，高/中/低，不传默认中），或显式指定 provider + model（必须成对提供），或用 models 传入显式模型列表（provider+model 对象数组）；自动选：从宿主可路由目录里该级别的模型（显式标签 > 内置预填 > 默认中）均匀随机选一个，排成回退链；熔断中的模型会被跳过（按提供方+模型逐个记，出错后一段时间内不参与回退），全部熔断时仍照常派；目录里已不存在的模型与额度不足的模型自动跳过（都不作为起点、不进回退链，目录/额度说明块写明）；所选级别没有可路由模型时退到「中」再派（level.fallback 写明原因）；「中」也没有可路由模型时拒绝派发并说明（建任务前拒绝，不留孤儿任务）。显式指定：传 provider + model（提供方 id + 模型 id，取值来自宿主模型目录），校验目录可路由后作为派发首项；失败后回退链去重续接既有按 level 得到的候选；不传则完全按 level 自动选。显式模型列表（models）：provider+model 对象数组，至少 1 项、无上限；与 provider/model 互斥，只在 spawn 生效；列表内按配置权重选首项，其余按同一顺序作为回退链；失败只在列表内回退，不从全局按 level 选候选。推理强度按换过去那个模型自己的中间档给：目录能查到它声明的档位时取中间一档，查不到就不带这一项（按模型/通道自己的默认）。rootSessionId 必须显式传入。",
+		description: "按角色派发子会话（职责由代码注入子会话的系统提示词；初始指令最前面还有一段所有成员共享的「任务背景」）。传入角色名（须已存在于角色库）、任务内容与派发方式；创建成功自动登记一条分工记录（关联子会话、待处理标签）。归属任务两种给法：给 taskId → 在该任务下派发；省略 taskId → 自动新建一条任务（taskTitle 必填；parentTaskId 可选，新任务作为它的子任务，通常传主任务）。spawn=轻装新建（默认，材料自足，子会话不继承你的对话历史；子会话的背景由任务说明、交接单与工作记录传递，子会话自己读记录）；continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述，消息末尾附一行职责要点）。子会话模型可按能力级别自动选（level 参数，高/中/低，不传默认中），或显式指定 provider + model（必须成对提供），或用 models 传入显式模型列表（provider+model 对象数组）；自动选：从宿主可路由目录里该级别的模型（显式标签 > 内置预填 > 默认中）均匀随机选一个，排成回退链；熔断中的模型会被跳过（按提供方+模型逐个记，出错后一段时间内不参与回退），全部熔断时仍照常派；目录里已不存在的模型与额度不足的模型自动跳过（都不作为起点、不进回退链，目录/额度说明块写明）；所选级别没有可路由模型时退到「中」再派（level.fallback 写明原因）；「中」也没有可路由模型时拒绝派发并说明（建任务前拒绝，不留孤儿任务）。显式指定：传 provider + model（提供方 id + 模型 id，取值来自宿主模型目录），校验目录可路由后作为派发首项；失败后回退链去重续接既有按 level 得到的候选；不传则完全按 level 自动选。显式模型列表（models）：provider+model 对象数组，至少 1 项、无上限；与 provider/model 互斥，只在 spawn 生效；列表内按配置权重选首项，其余按同一顺序作为回退链；失败只在列表内回退，不从全局按 level 选候选。推理强度按换过去那个模型自己的中间档给：目录能查到它声明的档位时取中间一档，查不到就不带这一项（按模型/通道自己的默认）。rootSessionId 必须显式传入。",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
@@ -1035,14 +1020,6 @@ function buildDispatchTool(deps) {
 			const parentSessionId = agentId(parent);
 			const execSignal = exec?.signal;
 			const signal = execSignal instanceof AbortSignal ? execSignal : dispatchLifetime.signal;
-			const afterWrite = async () => {
-				if (deps.afterWrite === void 0) return;
-				try {
-					await deps.afterWrite(rootSessionId);
-				} catch (error) {
-					console.warn("[dsh-router] active-task view refresh failed after dispatch:", error instanceof Error ? error.message : String(error));
-				}
-			};
 			if (mode === "continue") {
 				const childId$1 = nonEmpty(a.expectedChildId, "expectedChildId");
 				const owners = (await deps.records.list(rootSessionId, { kind: "assignment" })).filter((row) => (row.sessions ?? []).some((link) => link.sessionId === childId$1));
@@ -1053,7 +1030,6 @@ function buildDispatchTool(deps) {
 				const owned = await deps.records.read(rootSessionId, taskId$1, taskId$1);
 				const appended = `${owned.record.body}\n\n${APPEND_MARKER}\n${task}`;
 				await deps.records.update(rootSessionId, taskId$1, taskId$1, { body: appended });
-				await afterWrite();
 				const roleLabel = (owner.sessions ?? []).find((link) => link.sessionId === childId$1)?.label;
 				let duty$1;
 				if (roleLabel !== void 0) try {
@@ -1089,6 +1065,7 @@ function buildDispatchTool(deps) {
 			}
 			const level = a.level === void 0 ? "medium" : a.level;
 			if (level !== "high" && level !== "medium" && level !== "low") throw new CollaborationError("INVALID_INPUT", `level 必须是 ${DISPATCH_LEVELS.join(" / ")}`);
+			if (deps.sessionRules !== void 0 && (deps.childIds === void 0 || deps.roleDuties === void 0)) throw new CollaborationError("IO_ERROR", "派发已拒绝：会话规则快照依赖缺失（childIds / roleDuties / sessionRules 未装配）");
 			let catalog;
 			let role;
 			let explicitFirst;
@@ -1341,7 +1318,6 @@ function buildDispatchTool(deps) {
 						task,
 						taskId,
 						rootSessionId,
-						duty,
 						sharedBackground
 					})
 				}],
@@ -1360,16 +1336,14 @@ function buildDispatchTool(deps) {
 			}
 			const release = first === void 0 ? void 0 : gate?.acquire(first.provider);
 			let reservedChildId;
-			let dutyBindingFallbackReason;
 			if (deps.childIds !== void 0 && duties !== void 0) try {
 				reservedChildId = await deps.childIds.reserve({
 					taskId,
 					roleName: role.name
 				});
 			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
-				console.warn("[dsh-router] child id reservation failed, binding after start instead:", message);
-				dutyBindingFallbackReason = `子会话 ID 预分配失败（${message}）`;
+				release?.();
+				throw new CollaborationError("IO_ERROR", `子会话 ID 预分配失败，已拒绝派发（未创建子会话${createdTask ? await discardCreatedTask(deps, rootSessionId, taskId) : ""}）：${error instanceof Error ? error.message : String(error)}`, { cause: error });
 			}
 			if (reservedChildId !== void 0 && duties !== void 0) {
 				duties.prime(reservedChildId, duty);
@@ -1383,6 +1357,21 @@ function buildDispatchTool(deps) {
 					release?.();
 					await revokeReservedChild(deps, reservedChildId);
 					throw new CollaborationError("IO_ERROR", `会话绑定写入失败，已拒绝派发（未创建子会话${createdTask ? await discardCreatedTask(deps, rootSessionId, taskId) : ""}）：${error instanceof Error ? error.message : String(error)}`, { cause: error });
+				}
+				if (deps.sessionRules !== void 0) {
+					const frozen = await deps.sessionRules.freezeChild({
+						sessionId: reservedChildId,
+						rootSessionId,
+						...parentSessionId === "" ? {} : { parentSessionId },
+						taskId,
+						roleName: role.name,
+						description: duty.description
+					});
+					if (!frozen.ok) {
+						release?.();
+						await revokeReservedChild(deps, reservedChildId);
+						throw new CollaborationError("IO_ERROR", `会话规则快照写入失败，已拒绝派发（未创建子会话${createdTask ? await discardCreatedTask(deps, rootSessionId, taskId) : ""}）：${frozen.message ?? "未知原因"}`);
+					}
 				}
 			}
 			let startedActivation;
@@ -1406,6 +1395,13 @@ function buildDispatchTool(deps) {
 				throw error;
 			}
 			const childId = startedActivation.childId;
+			if (reservedChildId !== void 0 && childId !== reservedChildId) {
+				release?.();
+				if (startedActivation.result !== void 0 && typeof startedActivation.result.catch === "function") startedActivation.result.catch(() => {});
+				await revokeReservedChild(deps, reservedChildId);
+				const cleanup = createdTask ? await discardCreatedTask(deps, rootSessionId, taskId) : "";
+				throw new CollaborationError("IO_ERROR", `子会话 ID 不一致，本次派发已作废：预留 ${reservedChildId}，宿主返回 ${childId}。该会话已启动但本次派发作废，不要把它当成员使用${cleanup}。`);
+			}
 			let titleStatus;
 			if (requestedTitle !== void 0) try {
 				if (deps.renameChildTitle === void 0) titleStatus = {
@@ -1462,23 +1458,13 @@ function buildDispatchTool(deps) {
 				parentSessionId,
 				failures: []
 			});
-			if (reservedChildId === void 0 || childId !== reservedChildId) {
-				if (reservedChildId !== void 0) {
-					console.warn("[dsh-router] host did not adopt the reserved child id, binding after start instead:", `${reservedChildId} -> ${childId}`);
-					dutyBindingFallbackReason = "宿主没有采纳预分配的子会话 ID（宿主早于 0.2.2-rc.1）";
-					await revokeReservedChild(deps, reservedChildId);
-				}
+			if (reservedChildId === void 0) {
 				duties?.prime(childId, duty);
 				await bindRoleDuty(deps, childId, rootSessionId, taskId);
 			}
 			const sentModel = first === void 0 ? {} : { model: {
 				provider: first.provider,
 				model: first.model
-			} };
-			const dutyBindingInfo = dutyBindingFallbackReason === void 0 ? {} : { dutyBinding: {
-				timing: "after-start",
-				reason: dutyBindingFallbackReason,
-				note: `本次派发退回「启动后绑定」时序（原因：${dutyBindingFallbackReason}）：职责预热与会话绑定在子会话启动之后才写，子会话首轮不保证拿到「你的角色与职责」段。`
 			} };
 			const breakerInfo = breakerView.skipped.length === 0 ? {} : { breaker: {
 				skipped: breakerView.skipped.map((row) => ({
@@ -1523,7 +1509,6 @@ function buildDispatchTool(deps) {
 						...parentSessionId === "" ? {} : { parentSessionId }
 					}]
 				});
-				await afterWrite();
 				return {
 					childId,
 					taskId,
@@ -1540,7 +1525,6 @@ function buildDispatchTool(deps) {
 					...breakerInfo,
 					...catalogInfo,
 					...quotaInfo,
-					...dutyBindingInfo,
 					...titleInfo
 				};
 			} catch (error) {
@@ -1557,7 +1541,6 @@ function buildDispatchTool(deps) {
 					...breakerInfo,
 					...catalogInfo,
 					...quotaInfo,
-					...dutyBindingInfo,
 					...titleInfo
 				};
 			}
@@ -1948,15 +1931,17 @@ async function discardCreatedTask(deps, rootSessionId, taskId) {
 */
 async function revokeReservedChild(deps, sessionId) {
 	const duties = deps.roleDuties;
-	if (duties === void 0) return;
-	if (duties.unbind === void 0) {
-		console.warn("[dsh-router] role duty service cannot revoke a reserved session:", sessionId);
-		return;
-	}
-	try {
+	if (duties?.unbind === void 0) {
+		if (duties !== void 0) console.warn("[dsh-router] role duty service cannot revoke a reserved session:", sessionId);
+	} else try {
 		await duties.unbind(sessionId);
 	} catch (error) {
 		console.warn("[dsh-router] revoking reserved child failed:", error instanceof Error ? error.message : String(error));
+	}
+	if (deps.sessionRules !== void 0) try {
+		await deps.sessionRules.remove(sessionId);
+	} catch (error) {
+		console.warn("[dsh-router] removing reserved child rules failed:", error instanceof Error ? error.message : String(error));
 	}
 }
 /** 校验 models 数组的一项：只允许 provider/model 两个非空字符串字段。 */
@@ -2085,54 +2070,33 @@ function findCompactRange(session, balancedBefore) {
 		sinceCheckpointSeq
 	};
 }
-/** 四点的固定小节标题（渲染顺序）。 */
-const BRIEF_SECTIONS = [
-	{
-		key: "originalRequirement",
-		heading: "### 用户的原始需求"
-	},
-	{
-		key: "motivation",
-		heading: "### 为什么要做这个任务"
-	},
-	{
-		key: "process",
-		heading: "### 任务形成过程"
-	},
-	{
-		key: "spec",
-		heading: "### 任务的规范化说明"
-	}
-];
+/** brief 四点对应的小节标题（设计 §6 口径：原始目标 / 后续仍然有效的要求；缺的分点省略）。 */
+const BRIEF_ORIGINAL_HEADING = "## 原始目标";
+const BRIEF_REQUIREMENTS_HEADING = "## 后续仍然有效的要求";
 /**
-* 渲染「需求背景 / 形成过程」一节。优雅降级：没提供的分点直接省略；
-* 四点都没有（含整段没传）就整节省略，不报错、不留空壳。
+* 渲染 brief：originalRequirement + motivation/process 进「原始目标」，spec 进
+* 「后续仍然有效的要求」。没提供的分点直接省略，整段没东西就整节省略。
 */
-function renderBriefSection(brief) {
-	const parts = [];
-	for (const { key, heading } of BRIEF_SECTIONS) {
-		const value = brief?.[key];
-		if (typeof value !== "string") continue;
-		const trimmed = value.trim();
-		if (trimmed === "") continue;
-		parts.push(heading, trimmed);
+function renderBriefSections(brief) {
+	const lines = [];
+	const original = typeof brief?.originalRequirement === "string" ? brief.originalRequirement.trim() : "";
+	const motivation = typeof brief?.motivation === "string" ? brief.motivation.trim() : "";
+	const process$1 = typeof brief?.process === "string" ? brief.process.trim() : "";
+	if (original !== "" || motivation !== "" || process$1 !== "") {
+		lines.push(BRIEF_ORIGINAL_HEADING);
+		if (original !== "") lines.push(original);
+		if (motivation !== "") lines.push(`- 为什么要做：${motivation}`);
+		if (process$1 !== "") lines.push(`- 形成过程：${process$1}`);
+		lines.push("");
 	}
-	if (parts.length === 0) return [];
-	return ["## 需求背景 / 形成过程", ...parts];
-}
-/** 一句话目标：正文第一个非空行，过长截断。 */
-function gist(body, max = 120) {
-	for (const line of body.split("\n")) {
-		const trimmed = line.trim();
-		if (trimmed === "") continue;
-		return trimmed.length > max ? `${trimmed.slice(0, max - 1)}…` : trimmed;
-	}
-	return "（无描述）";
+	const spec = typeof brief?.spec === "string" ? brief.spec.trim() : "";
+	if (spec !== "") lines.push(BRIEF_REQUIREMENTS_HEADING, spec, "");
+	return lines;
 }
 /**
 * 渲染交接单正文。确定性纯函数：相同记录 → 逐字相同。
-* 子任务挂在父任务下缩进；根任务按创建序。取代旧对话的说明是统一措辞，不区分首次/再次交接。
-* brief（需求背景四点）可选：能写就写，不掌握可留空/不写。
+* 任务每个一行（状态、标题、taskId、子会话、最近报告），**不复制任务正文**。
+* notes 进「关键结论 / 已确认的决定 / 未决问题」，空则省略该节。
 */
 function renderTaskListCheckpoint(input) {
 	const tasks = [...input.tasks].sort((left, right) => left.createdAt - right.createdAt);
@@ -2146,34 +2110,76 @@ function renderTaskListCheckpoint(input) {
 	const roots = byParent.get(void 0) ?? [];
 	const renderTask = (task, depth) => {
 		const indent = "  ".repeat(depth);
-		const lines = [`${indent}- [${task.workLabel}] ${task.title}（taskId：${task.taskId}）—— ${gist(task.body)}`];
-		if (task.sessions.length > 0) lines.push(`${indent}  - 子会话：${task.sessions.map((s) => `${s.label}=${s.sessionId}`).join("、")}`);
-		if (task.latestReportTitle !== void 0 && task.latestReportTitle !== "") lines.push(`${indent}  - 最近报告：${task.latestReportTitle}`);
-		for (const child of byParent.get(task.taskId) ?? []) lines.push(...renderTask(child, depth + 1));
-		return lines;
+		const parts = [`taskId：${task.taskId}`];
+		if (task.sessions.length > 0) parts.push(`子会话：${task.sessions.map((s) => `${s.label}=${s.sessionId}`).join("、")}`);
+		if (task.latestReportTitle !== void 0 && task.latestReportTitle !== "") parts.push(`最近报告：${task.latestReportTitle}`);
+		const lines$1 = [`${indent}- [${task.workLabel}] ${task.title}（${parts.join("；")}）`];
+		for (const child of byParent.get(task.taskId) ?? []) lines$1.push(...renderTask(child, depth + 1));
+		return lines$1;
 	};
 	const taskLines = roots.flatMap((task) => renderTask(task, 0));
 	const notes = input.notes.map((note) => note.trim()).filter((note) => note !== "");
-	const briefLines = renderBriefSection(input.brief);
-	return [
+	const lines = [
 		SUMMARY_OPEN_TAG,
 		"# 交接单",
 		"这是前一段对话的交接单，取代了之前全部对话（含更早的交接单）。",
 		"把它当作已确立的背景，不要复述、不要确认；直接从后面的消息继续。",
 		"",
-		...briefLines.length > 0 ? [...briefLines, ""] : [],
+		...renderBriefSections(input.brief),
 		`## 任务（共 ${String(tasks.length)} 条）`,
 		...taskLines.length === 0 ? ["（没有任务记录）"] : taskLines,
-		"",
-		"## 关键决策 / 发现 / 未决事项",
-		...notes.length === 0 ? ["（模型未附注）"] : notes.map((note) => `- ${note}`),
-		"",
-		"## 继续工作要知道的",
-		"- 活跃任务（未「已报告」）的完整描述每步都在协作上下文里，这里不重复；已报告的任务用 router_record_list 查。",
-		"- 追加需求：router_record_list(taskId, kind=assignment) 查子会话 → router_dispatch(mode=continue, expectedChildId=…)。",
-		"- 同一会话继续：会话 ID、rootSessionId、子会话树、工作记录都没变，不需要重新组队；要完整记录正文用 router_record_read。",
-		SUMMARY_CLOSE_TAG
-	].join("\n");
+		""
+	];
+	if (notes.length > 0) lines.push("## 关键结论 / 已确认的决定 / 未决问题", ...notes.map((note) => `- ${note}`), "");
+	if (typeof input.rootSessionId === "string" && input.rootSessionId !== "") lines.push("## 必要引用", `- rootSessionId：${input.rootSessionId}`, "");
+	lines.push("## 下一步", "- 查记录用 router_record_list / router_record_read（工作记录不自动注入上下文）。", "- 追加需求：router_record_list(taskId, kind=assignment) 查子会话 → router_dispatch(mode=continue, expectedChildId=…)。", "- 同一会话继续：会话 ID、rootSessionId、子会话树、工作记录都没变，不需要重新组队；要完整记录正文用 router_record_read。", SUMMARY_CLOSE_TAG);
+	return lines.join("\n");
+}
+function isCjkIdeograph(codePoint) {
+	return codePoint >= 13312 && codePoint <= 19903 || codePoint >= 19968 && codePoint <= 40959 || codePoint >= 63744 && codePoint <= 64255 || codePoint >= 131072 && codePoint <= 191471 || codePoint >= 196608 && codePoint <= 205743;
+}
+/** 本地估算：CJK 统一表意字符按 1 token，其余字符每 4 个计 1（不足 4 进 1）。 */
+function estimateCjk4(text) {
+	let cjk = 0;
+	let other = 0;
+	for (const ch of text) if (isCjkIdeograph(ch.codePointAt(0))) cjk += 1;
+	else other += 1;
+	return cjk + Math.ceil(other / 4);
+}
+/** 优先用宿主 tokenMeter；拿不到或调用失败退回 cjk-4（两种算法不混用）。 */
+function pickEstimator(tokenMeter) {
+	if (typeof tokenMeter?.estimateMessage === "function") try {
+		const fn = (text) => Number(tokenMeter.estimateMessage({
+			role: "user",
+			content: [{
+				type: "text",
+				text
+			}]
+		}));
+		const probe = fn("a");
+		if (Number.isFinite(probe) && probe > 0) return {
+			kind: "meter",
+			estimate: fn
+		};
+	} catch {}
+	return {
+		kind: "cjk-4",
+		estimate: estimateCjk4
+	};
+}
+/** 被遮蔽节点的近似文本（JSON 序列化；只用于估算，不写进上下文）。 */
+function shadowedText(session, seqs) {
+	const parts = [];
+	for (const seq of seqs) {
+		const event = eventAt(session, seq);
+		if (event === void 0) continue;
+		try {
+			parts.push(JSON.stringify(event.data ?? ""));
+		} catch {
+			parts.push(String(event.data ?? ""));
+		}
+	}
+	return parts.join("\n");
 }
 function sessionOf(exec) {
 	const agent = exec?.agent;
@@ -2189,7 +2195,7 @@ function buildCompactTool(deps) {
 	const balancedBefore = deps.balancedBefore ?? ((session, seq) => toolPairingBalancedBefore(session, seq));
 	return {
 		name: "router_compact",
-		description: "自交接（自己交给自己）：把本会话此前的全部工作对话（含更早的交接单）一次性替换成一份**交接单**（主会话用；由你决定何时调）。范围：旧交接单一并被取代，当前这轮（含本次调用）一个字不动；工具调用/结果不会被切开。内容：从工作记录生成的任务列表（每条任务的状态、一句目标、子会话、最近报告；子任务挂在父任务下）+ 需求背景四点（brief：用户的原始需求 / 为什么要做 / 任务形成过程 / 任务的规范化说明——能写就写、不掌握可留空，不强求四点全有）+ 你用 notes 附上的关键决策 / 未决事项。它不花一次模型调用、不调宿主摘要器；被换掉的对话被这份交接单原位取代，之后每步都能看到。调完同一会话继续：会话 ID、rootSessionId、子会话树、工作记录都不变，不需要重新组队。什么时候调：历史很长、要开新阶段、上下文快满时；连续几轮拷问/讨论尘埃落定之后也可以——可反复调，每次都是把此前全部历史加旧交接单换成新的一份。调之前先把关键决策写进任务描述（router_record_update）——记录是交接单的来源，对话里没进记录的东西只有 notes 能带走。返回 compacted:false 表示没有可压的新内容（刚交接完且没有新内容 / 当前是第一轮），不是错误。",
+		description: "自交接（自己交给自己）：把本会话此前的全部工作对话（含更早的交接单）一次性替换成一份**交接单**（主会话用；由你决定何时调）。范围：旧交接单一并被取代，当前这轮（含本次调用）一个字不动；工具调用/结果不会被切开。内容：从工作记录生成的任务列表（每条任务的状态、一句目标、子会话、最近报告；子任务挂在父任务下）+ 需求背景四点（brief：用户的原始需求 / 为什么要做 / 任务形成过程 / 任务的规范化说明——能写就写、不掌握可留空，不强求四点全有）+ 你用 notes 附上的关键决策 / 未决事项。它不花一次模型调用、不调宿主摘要器；被换掉的对话被这份交接单原位取代，之后每步都能看到。调完同一会话继续：会话 ID、rootSessionId、子会话树、工作记录都不变，不需要重新组队。什么时候调：阶段结束、进入新阶段、或上下文明显变长时；连续几轮拷问/讨论尘埃落定之后也可以——可反复调，每次都是把此前全部历史加旧交接单换成新的一份。缩减比例不足 50%（估算）时返回 compacted:false，不写 surface。调之前先把关键决策写进任务描述（router_record_update）——记录是交接单的来源，对话里没进记录的东西只有 notes 能带走。返回 compacted:false 表示没有可压的新内容（刚交接完且没有新内容 / 当前是第一轮），不是错误。",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
@@ -2250,6 +2256,15 @@ function buildCompactTool(deps) {
 						type: "number",
 						description: "被遮蔽的 surface 节点数"
 					},
+					estimatedReduction: {
+						type: "number",
+						description: "估算缩减比例（1 - 交接单估算 / 被遮段估算；不足 0.5 不落地）"
+					},
+					estimate: {
+						type: "string",
+						enum: ["meter", "cjk-4"],
+						description: "缩减估算算法"
+					},
 					sinceCheckpointSeq: {
 						type: "number",
 						description: "被取代范围里最近一份旧交接单的 seq；缺席 = 范围里没有旧交接单"
@@ -2270,7 +2285,7 @@ function buildCompactTool(deps) {
 				}];
 				return [{
 					type: "text",
-					text: `已交接 ${String(v.shadowedCount)} 个节点、任务 ${String(v.taskCount)} 条（交接单已原位取代此前对话）。`
+					text: `已交接 ${String(v.shadowedCount)} 个节点、任务 ${String(v.taskCount)} 条（交接单已原位取代此前对话；估算算法 ${String(value.estimate ?? "unknown")}）。`
 				}];
 			}
 		},
@@ -2324,7 +2339,6 @@ function buildCompactTool(deps) {
 				lines.push({
 					taskId: task.taskId,
 					title: task.title,
-					body: task.body,
 					workLabel: task.workLabel ?? "未标注",
 					parentTaskId: task.parentRecordId,
 					createdAt: task.createdAt,
@@ -2335,10 +2349,27 @@ function buildCompactTool(deps) {
 			const text = renderTaskListCheckpoint({
 				tasks: lines,
 				notes,
-				brief
+				brief,
+				rootSessionId
 			});
+			const estimator = pickEstimator(deps.tokenMeter);
+			const beforeTokens = estimator.estimate(shadowedText(session, range.shadowedSeqs));
+			const afterTokens = estimator.estimate(text);
+			const reduction = beforeTokens > 0 ? 1 - afterTokens / beforeTokens : 0;
+			if (reduction < .5) {
+				const percent = Math.round(reduction * 1e4) / 100;
+				return {
+					compacted: false,
+					reason: `缩减比例不足 50%（估算 ${String(percent)}%，算法 ${estimator.kind}）：不落地交接单`,
+					estimatedReduction: Math.round(reduction * 1e4) / 1e4,
+					estimate: estimator.kind
+				};
+			}
 			const compactionId = CompactionId(uuid());
-			session.append("compaction/start", { turn: null }, { surfaceOp: "append" });
+			session.append("compaction/start", {
+				turn: null,
+				compactionId
+			}, { surfaceOp: "append" });
 			try {
 				const message = createUserMessage({
 					content: [{
@@ -2355,7 +2386,10 @@ function buildCompactTool(deps) {
 					},
 					sourceEventSeqs: range.shadowedSeqs
 				});
-				session.append("compaction/end", { turn: null }, { surfaceOp: "append" });
+				session.append("compaction/end", {
+					turn: null,
+					compactionId
+				}, { surfaceOp: "append" });
 				return {
 					compacted: true,
 					compactionId,
@@ -2365,6 +2399,8 @@ function buildCompactTool(deps) {
 					shadowedCount: range.shadowedSeqs.length,
 					sinceCheckpointSeq: range.sinceCheckpointSeq ?? void 0,
 					taskCount: lines.length,
+					estimatedReduction: Math.round(reduction * 1e4) / 1e4,
+					estimate: estimator.kind,
 					checkpoint: text
 				};
 			} catch (error) {
@@ -2372,6 +2408,7 @@ function buildCompactTool(deps) {
 				try {
 					session.append("compaction/end", {
 						turn: null,
+						compactionId,
 						error: detail
 					}, { surfaceOp: "append" });
 				} catch {}
@@ -2496,42 +2533,31 @@ async function writeTrace(deps, currentSessionId, newSessionId, utterance, reaso
 		recordError: "当前没有任何任务可挂靠，分流留痕未写入"
 	};
 	try {
-		const saved = await deps.records.create(currentSessionId, {
-			kind: "report",
-			taskId: targetTaskId,
-			title: TRACE_TITLE,
-			body: formatTraceBody({
-				newSessionId,
-				utterance,
-				reason,
-				sourceSessionId: currentSessionId,
-				promptAccepted
-			}),
-			workLabel: "已报告",
-			sessions: [{
-				sessionId: newSessionId,
-				label: "分流到的新会话"
-			}]
-		});
-		await afterWriteSafe(deps.afterWrite, currentSessionId);
 		return {
 			recorded: true,
-			recordId: saved.record.id
+			recordId: (await deps.records.create(currentSessionId, {
+				kind: "report",
+				taskId: targetTaskId,
+				title: TRACE_TITLE,
+				body: formatTraceBody({
+					newSessionId,
+					utterance,
+					reason,
+					sourceSessionId: currentSessionId,
+					promptAccepted
+				}),
+				workLabel: "已报告",
+				sessions: [{
+					sessionId: newSessionId,
+					label: "分流到的新会话"
+				}]
+			})).record.id
 		};
 	} catch (error) {
 		return {
 			recorded: false,
 			recordError: error instanceof Error ? error.message : String(error)
 		};
-	}
-}
-/** 写记录失败只告警，绝不让一次成功的分流变成失败（与 dispatch/compact 同款 afterWrite）。 */
-async function afterWriteSafe(afterWrite, rootSessionId) {
-	if (afterWrite === void 0) return;
-	try {
-		await afterWrite(rootSessionId);
-	} catch (error) {
-		console.warn("[dsh-router] active-task view refresh failed after open-session trace:", error instanceof Error ? error.message : String(error));
 	}
 }
 /**
@@ -2694,6 +2720,11 @@ function buildOpenSessionTool(deps) {
 				throw new CollaborationError("CREATE_FAILED", `新建会话失败：${error instanceof Error ? error.message : String(error)}`, { cause: error });
 			}
 			const newSessionId = created.sessionId;
+			if (deps.onSessionCreated !== void 0) try {
+				await deps.onSessionCreated(newSessionId);
+			} catch (error) {
+				console.warn("[dsh-router] open-session root rules freeze failed (lazy generation will retry):", error instanceof Error ? error.message : String(error));
+			}
 			if (signal?.aborted ?? false) return {
 				opened: true,
 				sessionId: newSessionId,
@@ -2949,14 +2980,19 @@ function withDispatchErrorLog(tool) {
 		}
 	};
 }
+/**
+* 构建团队协作工具集。records/roles 为存储单实例，subagents 为宿主子代理服务
+* （base 全局提供，缺席时派发工具明确报错、其余九条工具照常注册）。rootSessionId
+* 始终显式传入；存储为字段校验的最终权威，本层只拦包装层坏值。
+*/
 function buildCollaborationTools(deps) {
 	const { records, roles } = deps;
-	const afterWrite = async (rootSessionId) => {
-		if (deps.afterWrite === void 0) return;
+	/** 角色保存成功后同步重读角色目录缓存（只影响之后才生成的快照）。 */
+	const onRolesChanged = () => {
 		try {
-			await deps.afterWrite(rootSessionId);
+			deps.sessionRules?.refreshRoleCatalog();
 		} catch (error) {
-			console.warn("[dsh-router] active-task view refresh failed:", error instanceof Error ? error.message : String(error));
+			console.warn("[dsh-router] role catalog refresh failed:", error instanceof Error ? error.message : String(error));
 		}
 	};
 	return [
@@ -2965,7 +3001,7 @@ function buildCollaborationTools(deps) {
 			roles,
 			subagents: deps.subagents,
 			renameChildTitle: deps.renameChildTitle,
-			afterWrite,
+			sessionRules: deps.sessionRules,
 			childModelRuns: deps.childModelRuns,
 			roleDuties: deps.roleDuties,
 			childIds: deps.childIds,
@@ -3049,9 +3085,7 @@ function buildCollaborationTools(deps) {
 				const a = asObject(args, "参数");
 				const rootSessionId = asNonEmptyString(a.rootSessionId, "rootSessionId");
 				const input = asObject(a.input, "input");
-				const saved = await records.create(rootSessionId, input);
-				await afterWrite(rootSessionId);
-				return saved;
+				return await records.create(rootSessionId, input);
 			}
 		},
 		{
@@ -3203,9 +3237,7 @@ function buildCollaborationTools(deps) {
 				const taskId = asNonEmptyString(a.taskId, "taskId");
 				const recordId = asNonEmptyString(a.recordId, "recordId");
 				const patch = asObject(a.patch, "patch");
-				const saved = await records.update(rootSessionId, taskId, recordId, patch);
-				await afterWrite(rootSessionId);
-				return saved;
+				return await records.update(rootSessionId, taskId, recordId, patch);
 			}
 		},
 		{
@@ -3286,21 +3318,26 @@ function buildCollaborationTools(deps) {
 				const name$1 = asNonEmptyString(input.name, "name");
 				const description = typeof input.description === "string" ? input.description : "";
 				const id = typeof input.id === "string" && input.id.trim() !== "" ? input.id.trim() : void 0;
-				if (id !== void 0) return roles.save({
-					id,
-					name: name$1,
-					description
-				});
+				if (id !== void 0) {
+					const saved$1 = await roles.save({
+						id,
+						name: name$1,
+						description
+					});
+					onRolesChanged();
+					return saved$1;
+				}
 				const existing = (await roles.list()).find((role) => role.name === name$1);
-				if (existing !== void 0) return roles.save({
+				const saved = existing !== void 0 ? await roles.save({
 					id: existing.id,
 					name: name$1,
 					description
-				});
-				return roles.save({
+				}) : await roles.save({
 					name: name$1,
 					description
 				});
+				onRolesChanged();
+				return saved;
 			}
 		},
 		buildOpenSessionTool(deps.openSession ?? {
@@ -3311,7 +3348,10 @@ function buildCollaborationTools(deps) {
 				workspaceRegistry: void 0
 			}
 		}),
-		buildCompactTool({ records })
+		buildCompactTool({
+			records,
+			tokenMeter: deps.tokenMeter?.()
+		})
 	];
 }
 
@@ -3446,7 +3486,7 @@ function apply(ctx) {
 	if (typeof dataDir !== "string" || dataDir === "") {
 		if (!warnedMissingDataDir) {
 			warnedMissingDataDir = true;
-			console.warn("[dsh-router] collaboration dataDir 未配置：子会话 ID 不预分配，职责绑定退回「启动后绑定」时序（子会话首轮不保证拿到职责段）。");
+			console.warn("[dsh-router] collaboration dataDir 未配置：子会话 ID 与规则快照无法在启动前落盘，派发会被拒绝。");
 		}
 	}
 	const faces = {
@@ -3471,13 +3511,22 @@ function apply(ctx) {
 		});
 		if (typeof fiber === "object" && fiber !== null) openSessionFibers.push(fiber);
 	}
+	let tokenMeterFace;
+	const meterFiber = inject$1?.(["tokenMeter"], (child) => {
+		const value = child.tokenMeter;
+		if (value !== void 0 && typeof value.estimateMessage === "function") tokenMeterFace = value;
+		const injected = value;
+		child.effect?.(() => () => {
+			if (tokenMeterFace === injected) tokenMeterFace = void 0;
+		});
+	});
+	if (typeof meterFiber === "object" && meterFiber !== null) openSessionFibers.push(meterFiber);
 	const disposers = buildCollaborationTools({
 		records: ctx.routerCollaboration.records,
 		roles: ctx.routerCollaboration.roles,
 		subagents: ctx.subagents,
-		afterWrite: ctx.routerCollaboration.activeTasks === void 0 ? void 0 : async (rootSessionId) => {
-			await ctx.routerCollaboration.activeTasks.refresh(rootSessionId);
-		},
+		sessionRules: ctx.routerCollaboration.sessionRules,
+		tokenMeter: () => tokenMeterFace,
 		childModelRuns: ctx.routerCollaboration.childModelRuns,
 		roleDuties: (() => {
 			const duties = ctx.routerCollaboration.roleDuties;
@@ -3501,10 +3550,17 @@ function apply(ctx) {
 		random: ctx.routerCollaboration.nextDispatchRandom,
 		openSession: {
 			records: ctx.routerCollaboration.records,
-			afterWrite: ctx.routerCollaboration.activeTasks === void 0 ? void 0 : async (rootSessionId) => {
-				await ctx.routerCollaboration.activeTasks.refresh(rootSessionId);
-			},
 			kindOf: (sessionId) => ctx.routerCollaboration.roleDuties?.kind(sessionId) ?? "unknown",
+			onSessionCreated: async (sessionId) => {
+				const rules = ctx.routerCollaboration.sessionRules;
+				if (rules === void 0) return;
+				try {
+					const result = await rules.freezeRoot(sessionId);
+					if (!result.ok) console.warn("[dsh-router] open-session root rules freeze failed (lazy generation will retry):", result.message ?? "unknown");
+				} catch (error) {
+					console.warn("[dsh-router] open-session root rules freeze failed (lazy generation will retry):", error instanceof Error ? error.message : String(error));
+				}
+			},
 			faces
 		}
 	}).map((definition) => ctx.tools.register(definition));

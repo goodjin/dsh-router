@@ -138,9 +138,14 @@ describe('routerPrompt — Router 视角的手册文本', () => {
     expect(routerPrompt).toContain('应返回哪个环节')
   })
 
-  it('上下文与自交接：活跃任务完整描述 + router_compact 全量交接', () => {
+  it('上下文与自交接：规则固定、记录按需查询、阶段结束再交接', () => {
     expect(routerPrompt).toContain('## 上下文与自交接')
-    expect(routerPrompt).toMatch(/活跃任务[\s\S]*完整描述/)
+    // 方案 B：不再教模型「每步注入活跃任务」。
+    expect(routerPrompt).not.toMatch(/活跃任务[\s\S]*完整描述/)
+    expect(routerPrompt).toContain('不再每步重渲染')
+    expect(routerPrompt).toContain('不自动注入上下文')
+    expect(routerPrompt).toContain('router_record_list')
+    expect(routerPrompt).toContain('阶段结束')
     expect(routerPrompt).not.toContain('自动压缩')
     expect(routerPrompt).toContain('router_compact')
     expect(routerPrompt).toContain('交接单')
@@ -226,9 +231,9 @@ describe('personaPrompt — 预设级中性兜底身份', () => {
     expect(typeof personaPrompt).toBe('string')
     expect(personaPrompt.trim().length).toBeGreaterThan(0)
     expect(personaPrompt.split('\n').filter((line) => line.trim() !== '')).toHaveLength(1)
-    // 只说身份与「规则由上下文注入」，不含具体纪律
+    // 只说身份与「规则固定注入系统提示词」，不含具体纪律
     expect(personaPrompt).toContain('Router')
-    expect(personaPrompt).toContain('协作上下文')
+    expect(personaPrompt).toContain('系统提示词')
     expect(personaPrompt).not.toContain('拷问式对齐')
     expect(personaPrompt).not.toContain('router_dispatch')
     expect(personaPrompt).not.toContain('fork')

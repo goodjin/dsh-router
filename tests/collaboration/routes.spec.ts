@@ -24,6 +24,8 @@ import type { RoleProblem } from '../../src/collaboration/types.ts'
 import { CollaborationError, type RecordStore, type RoleStore } from '../../src/collaboration/types.ts'
 import { createRouterPromptService, type RouterPromptService } from '../../src/collaboration/router-prompt.ts'
 import { registerCollaborationRoutes, type CollaborationRouteContext } from '../../src/collaboration/routes.ts'
+import { createSessionRulesService } from '../../src/collaboration/session-rules.ts'
+import { createRoleCatalogCache } from '../../src/collaboration/roles.ts'
 import { COLLABORATION_RECORDS_PATH, COLLABORATION_RECORD_PATH, COLLABORATION_ROLES_PATH, COLLABORATION_MODELS_PATH, COLLABORATION_PROMPT_PATH, COLLABORATION_MODEL_LEVELS_PATH, COLLABORATION_ROLE_PROBLEMS_PATH, COLLABORATION_DISPATCHED_SESSIONS_PATH, type CollaborationSessionController, type CollaborationLlm } from '../../src/collaboration/routes.ts'
 import { createDispatchedSessionsSource, type DispatchedSessionsSource } from '../../src/collaboration/dispatched-sessions.ts'
 
@@ -99,6 +101,7 @@ function harness(opts: {
   modelLevels?: ReturnType<typeof createModelLevelsStore>
   roleProblems?: () => Promise<RoleProblem[]>
   dispatchedSessions?: DispatchedSessionsSource
+  sessionRules?: { refresh(sessionId: string): Promise<{ ok: boolean; contentHash?: string; previousHash?: string; code?: string; message?: string }>; refreshRoleCatalog?: () => unknown }
   /** 已先被别的插件占用的 exact 路径：让假 webServer 按宿主的规则抛重复路由错误。 */
   takenPaths?: string[]
 }): {
@@ -123,7 +126,7 @@ function harness(opts: {
       admit: (request) => opts.admit?.(request) ?? { peer: {} },
     },
   }
-  registerCollaborationRoutes(ctx, { records: opts.records, roles: opts.roles, routerPrompt: opts.routerPrompt, sessionController: opts.sessionController, llm: opts.llm, modelLevels: opts.modelLevels, roleProblems: opts.roleProblems, dispatchedSessions: opts.dispatchedSessions })
+  registerCollaborationRoutes(ctx, { records: opts.records, roles: opts.roles, routerPrompt: opts.routerPrompt, sessionController: opts.sessionController, llm: opts.llm, modelLevels: opts.modelLevels, roleProblems: opts.roleProblems, dispatchedSessions: opts.dispatchedSessions, sessionRules: opts.sessionRules })
   const invoke = async (method: string, pathAndQuery: string, body?: string | Buffer[], headers?: Record<string, string>) => {
     const [path, query] = pathAndQuery.split('?')
     const route = routes.find((r) => r.path === path)
@@ -144,7 +147,7 @@ describe('routes_reuse_store — UI 模板保存与模型工具共享同一 Role
     const dataDir = await freshDir()
     const { routes } = harness({ records: createRecordStore(dataDir), roles: createRoleStore(dataDir) })
     const paths = routes.map((r) => r.path).sort()
-    expect(paths).toEqual([COLLABORATION_RECORDS_PATH, COLLABORATION_RECORD_PATH, COLLABORATION_ROLES_PATH, COLLABORATION_MODELS_PATH, COLLABORATION_PROMPT_PATH, COLLABORATION_MODEL_LEVELS_PATH, COLLABORATION_ROLE_PROBLEMS_PATH, COLLABORATION_DISPATCHED_SESSIONS_PATH, '/model-levels/levels', '/router/collaboration/model-weights', '/router/collaboration/provider-concurrency'].sort())
+    expect(paths).toEqual([COLLABORATION_RECORDS_PATH, COLLABORATION_RECORD_PATH, COLLABORATION_ROLES_PATH, COLLABORATION_MODELS_PATH, COLLABORATION_PROMPT_PATH, COLLABORATION_MODEL_LEVELS_PATH, COLLABORATION_ROLE_PROBLEMS_PATH, COLLABORATION_DISPATCHED_SESSIONS_PATH, '/router/collaboration/session-rules/refresh', '/model-levels/levels', '/router/collaboration/model-weights', '/router/collaboration/provider-concurrency'].sort())
     // 旧事务协议控制路由一概不挂（首版工作台只读，记录修改由工具负责）。
     for (const legacy of ['/router/tasks/control', '/router/breaker/unfreeze', '/router/emergency-pause', '/router/state']) {
       expect(paths).not.toContain(legacy)
@@ -1111,6 +1114,101 @@ describe('GET /router/collaboration/dispatched-sessions — 派发子会话汇�
     const res = await invoke('GET', COLLABORATION_DISPATCHED_SESSIONS_PATH)
     expect(res.status).toBe(403)
     expect(called).toBe(false)
+  })
+})
+
+describe('session-rules refresh — 工作台显式刷新路由', () => {
+  const PATH = '/router/collaboration/session-rules/refresh'
+
+  it('成功：POST { sessionId } → 200 { ok:true, contentHash, previousHash }，只刷新点名会话', async () => {
+    const dataDir = await freshDir()
+    const calls: string[] = []
+    const { invoke } = harness({
+      records: createRecordStore(dataDir),
+      roles: createRoleStore(dataDir),
+      sessionRules: {
+        refresh: async (sessionId: string) => {
+          calls.push(sessionId)
+          return { ok: true, contentHash: 'hash-new', previousHash: 'hash-old' }
+        },
+      },
+    })
+    const res = await invoke('POST', PATH, JSON.stringify({ sessionId: 'session-1' }))
+    expect(res.status).toBe(200)
+    expect(JSON.parse(res.body)).toEqual({ ok: true, contentHash: 'hash-new', previousHash: 'hash-old' })
+    expect(calls).toEqual(['session-1'])
+    // 方法不对 → 405
+    const wrong = await invoke('GET', PATH)
+    expect(wrong.status).toBe(405)
+  })
+
+  it('失败：返回非 200 + { ok:false, code, message }，不装成功', async () => {
+    const dataDir = await freshDir()
+    const { invoke } = harness({
+      records: createRecordStore(dataDir),
+      roles: createRoleStore(dataDir),
+      sessionRules: { refresh: async () => ({ ok: false, code: 'IO_ERROR', message: '落盘校验失败' }) },
+    })
+    const res = await invoke('POST', PATH, JSON.stringify({ sessionId: 'session-1' }))
+    expect(res.status).toBe(500)
+    expect(JSON.parse(res.body)).toEqual({ ok: false, code: 'IO_ERROR', message: '落盘校验失败' })
+  })
+
+  it('sessionId 缺失或含路径分隔符 → 400，不调用服务', async () => {
+    const dataDir = await freshDir()
+    let called = 0
+    const { invoke } = harness({
+      records: createRecordStore(dataDir),
+      roles: createRoleStore(dataDir),
+      sessionRules: { refresh: async () => { called += 1; return { ok: true } } },
+    })
+    expect((await invoke('POST', PATH, JSON.stringify({}))).status).toBe(400)
+    expect((await invoke('POST', PATH, JSON.stringify({ sessionId: 'a/b' }))).status).toBe(400)
+    expect((await invoke('POST', PATH, JSON.stringify({ sessionId: '../x' }))).status).toBe(400)
+    expect(called).toBe(0)
+  })
+
+  it('登录准入拒绝 → 403，不调用服务', async () => {
+    const dataDir = await freshDir()
+    let called = 0
+    const { invoke } = harness({
+      records: createRecordStore(dataDir),
+      roles: createRoleStore(dataDir),
+      sessionRules: { refresh: async () => { called += 1; return { ok: true } } },
+      admit: () => ({ rejection: 403 }),
+    })
+    const res = await invoke('POST', PATH, JSON.stringify({ sessionId: 'session-1' }))
+    expect(res.status).toBe(403)
+    expect(called).toBe(0)
+  })
+
+  it('真实规则服务：刷新覆盖该会话快照并返回落盘后读回校验的哈希（previousHash 可为 null）', async () => {
+    const dataDir = await freshDir()
+    let handbook = '## Router 手册\n手册 v1'
+    const sessionRules = createSessionRulesService({
+      dataDir,
+      handbook: () => handbook,
+      roleCatalog: createRoleCatalogCache(dataDir),
+      kindOf: () => 'root',
+    })
+    const { invoke } = harness({
+      records: createRecordStore(dataDir),
+      roles: createRoleStore(dataDir),
+      sessionRules,
+    })
+    const first = await invoke('POST', PATH, JSON.stringify({ sessionId: 'root-1' }))
+    expect(first.status).toBe(200)
+    const firstBody = JSON.parse(first.body) as { ok: boolean; contentHash: string; previousHash: string | null }
+    expect(firstBody.ok).toBe(true)
+    expect(firstBody.contentHash).toMatch(/^[0-9a-f]{64}$/)
+    expect(firstBody.previousHash).toBeNull()
+    handbook = '## Router 手册\n手册 v2'
+    const second = await invoke('POST', PATH, JSON.stringify({ sessionId: 'root-1' }))
+    expect(second.status).toBe(200)
+    const secondBody = JSON.parse(second.body) as { ok: boolean; contentHash: string; previousHash: string }
+    expect(secondBody.ok).toBe(true)
+    expect(secondBody.previousHash).toBe(firstBody.contentHash)
+    expect(secondBody.contentHash).not.toBe(firstBody.contentHash)
   })
 })
 

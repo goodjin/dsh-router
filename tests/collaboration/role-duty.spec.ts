@@ -17,8 +17,9 @@ import { afterAll, describe, expect, it } from 'vitest'
 
 import { buildDispatchTool } from '../../src/collaboration/dispatch.ts'
 import { createRecordStore } from '../../src/collaboration/records.ts'
-import { createRoleStore } from '../../src/collaboration/roles.ts'
+import { createRoleCatalogCache, createRoleStore } from '../../src/collaboration/roles.ts'
 import { createRoleDutyService } from '../../src/collaboration/role-duty.ts'
+import { createSessionRulesService } from '../../src/collaboration/session-rules.ts'
 import { apply as contextApply } from '../../src/context.ts'
 
 const roots: string[] = []
@@ -33,16 +34,33 @@ interface CapturedEntry {
   interpolate?: false
 }
 
-/** 注册上下文行，返回捕获到的段（text() 是同步回调）。 */
-function registerContextRow(face: {
+/** 注册上下文行（唯一 router-rules section），返回捕获到的段（text() 是同步回调）。 */
+function registerContextRow(input: {
   dataDir: string
-  roles?: { list(): Promise<Array<{ name: string; description: string }>> }
-  roleDuties?: { get(sessionId: string): { roleName: string; description: string } | undefined; refresh(sessionId: string): Promise<unknown> }
+  roleDuties: ReturnType<typeof createRoleDutyService>
+  handbook?: string
 }): { entry: CapturedEntry; dispose: () => void } {
   let captured: CapturedEntry | undefined
+  const sessionRules = createSessionRulesService({
+    dataDir: input.dataDir,
+    handbook: () => input.handbook ?? '## Router 手册\n你是 Router 主会话。',
+    roleCatalog: createRoleCatalogCache(input.dataDir),
+    kindOf: (id) => input.roleDuties.kind(id),
+    childDutyOf: (id) => input.roleDuties.get(id),
+    bindingOf: (id) => input.roleDuties.binding?.(id),
+    kickChildDuty: (id) => { void input.roleDuties.refresh(id).catch(() => {}) },
+  })
   const dispose = contextApply(
-    { systemPrompt: { context: (e: CapturedEntry) => { captured = e } }, routerCollaboration: face as never },
-    { order: 100, rolesTtlMs: 0 } as never,
+    {
+      systemPrompt: {
+        section: (e: CapturedEntry) => {
+          captured = e
+          return () => {}
+        },
+      },
+      routerCollaboration: { dataDir: input.dataDir, sessionRules } as never,
+    },
+    { order: 100 } as never,
   )
   return { get entry() { return captured! }, dispose }
 }
@@ -89,7 +107,7 @@ describe('角色职责进系统提示词', () => {
 
     const childId = await dispatchChild({ records, roles, roleDuties: duties, childId: 'child-duty', role: '执行者' })
 
-    const row = registerContextRow({ dataDir: dir, roles: { list: async () => roles.list() }, roleDuties: duties })
+    const row = registerContextRow({ dataDir: dir, roleDuties: duties })
     const text = row.entry.text({ agent: { id: childId } })
     expect(text).toContain('你的角色与职责')
     expect(text).toContain('执行者')
@@ -152,7 +170,7 @@ describe('角色职责进系统提示词', () => {
     expect(duties.get('never-dispatched')).toBeUndefined()
   })
 
-  it('派发工具的初始指令末尾带角色名与职责正文（B1 双轨：系统层与初始指令各一份）', async () => {
+  it('派发工具的初始指令不再附职责正文（职责只进系统提示词快照）', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'router-duty-'))
     roots.push(dir)
     const records = createRecordStore(dir)
@@ -182,10 +200,9 @@ describe('角色职责进系统提示词', () => {
       { agent: { id: 'parent-1' } },
     )
     expect(promptText).toContain('设计派发流程')
-    expect(promptText).toContain('你的角色：架构设计工程师。')
-    expect(promptText).toContain('把需求翻译成可实施方案。')
-    expect(promptText.indexOf('把需求翻译成可实施方案。')).toBeGreaterThan(promptText.indexOf('设计派发流程'))
-    expect(promptText).toContain('你的角色与职责')
+    expect(promptText).not.toContain('你的角色：架构设计工程师。')
+    expect(promptText).not.toContain('把需求翻译成可实施方案。')
+    expect(promptText).not.toContain('## 你的角色与职责')
   })
 })
 

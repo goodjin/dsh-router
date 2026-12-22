@@ -144,8 +144,8 @@ export interface OpenSessionDeps {
   records: RecordStore
   /** 会话种类判据（role-duty 的 kind() 同款）：child → NOT_ROOT，unknown → KIND_UNKNOWN。 */
   kindOf?: (sessionId: string) => SessionKind
-  /** 分流留痕写记录后刷新活跃任务视图（可选，与 dispatch 同款）。 */
-  afterWrite?: (rootSessionId: string) => Promise<void>
+  /** 新建根会话后冻结该会话的规则快照（可选）；失败只告警，留给首次组装懒补。 */
+  onSessionCreated?: (sessionId: string) => Promise<void> | void
   /**
    * 机会式宿主服务的实时取值（src/tools.ts 在 apply 里用 ctx.inject 捕获 live 引用）。
    * 调用时才读：服务缺席为 undefined → 工具执行时按错误码处理。
@@ -264,7 +264,6 @@ async function writeTrace(
       workLabel: '已报告',
       sessions: [{ sessionId: newSessionId, label: '分流到的新会话' }],
     })
-    await afterWriteSafe(deps.afterWrite, currentSessionId)
     return { recorded: true, recordId: saved.record.id }
   } catch (error) {
     return { recorded: false, recordError: error instanceof Error ? error.message : String(error) }
@@ -272,16 +271,6 @@ async function writeTrace(
 }
 
 /* ───────────────────────── 工具定义构建 ───────────────────────── */
-
-/** 写记录失败只告警，绝不让一次成功的分流变成失败（与 dispatch/compact 同款 afterWrite）。 */
-async function afterWriteSafe(afterWrite: OpenSessionDeps['afterWrite'], rootSessionId: string): Promise<void> {
-  if (afterWrite === undefined) return
-  try {
-    await afterWrite(rootSessionId)
-  } catch (error) {
-    console.warn('[dsh-router] active-task view refresh failed after open-session trace:', error instanceof Error ? error.message : String(error))
-  }
-}
 
 /**
  * 构造 router_open_session 工具定义。
@@ -436,6 +425,15 @@ export function buildOpenSessionTool(deps: OpenSessionDeps): ToolDefinition {
         throw new CollaborationError('CREATE_FAILED', `新建会话失败：${message}`, { cause: error })
       }
       const newSessionId = created.sessionId
+      // 新建根会话后立刻冻结它的规则快照（成功则首轮组装就直接用这份固定文本）；
+      // 失败只告警——会话已建好，不影响后续流程，首次组装会懒补。
+      if (deps.onSessionCreated !== undefined) {
+        try {
+          await deps.onSessionCreated(newSessionId)
+        } catch (error) {
+          console.warn('[dsh-router] open-session root rules freeze failed (lazy generation will retry):', error instanceof Error ? error.message : String(error))
+        }
+      }
 
       // 8. create 后再查 signal：已建会话、原话没投。不 return——留痕照写（设计修订版 §5：
       //    「留痕在改名之后写，不管投消息成不成功都写」），promptAccepted 为 false 即可。

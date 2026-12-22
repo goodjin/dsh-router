@@ -9,12 +9,16 @@
 #     （/router/collaboration/{records,record,roles,models}），与工具行共享同一
 #     RecordStore/RoleStore 单实例。必需依赖缺失即 PENDING/失败，可见而非静默。
 #   - 一条静态预设行 dsh-router/Router（@deepseek-ai/dsh-agent-preset）：
-#     · persona complete:true，prefix 只是中性兜底身份（personaPrompt 单一来源，生成脚本实际导入）；
-#       Router 手册在固定名文件 collaboration/prompts/router.md，由协作上下文行按会话注入；
+#     · persona 只保留中性兜底身份（personaPrompt 单一来源；不再 complete:true——唯一 complete 段
+#       是 context 行注册的 router-rules）；
+#     · context 行 @goodjin2/dsh-router/context 注册唯一 complete 段 router-rules（会话级固定规则快照：
+#       Router 手册在固定名文件 collaboration/prompts/router.md，角色目录来自 collaboration/roles/*.md，
+#       子会话拿角色职责；快照落盘后不随每步重渲染）；
 #     · tools 行 @goodjin2/dsh-router/tools 注册十条协作工具（含 router_dispatch 与 router_open_session；无 role 配置/角色闸）；
 #     · agent-instructions 项目指令、time-context 报时上下文、tool-schedule 定时任务四件套、
 #       tool-bash/fs/fs-search/web/todo/jobs 原生执行、
-#       tool-ask-user 用户提问、compaction 组默认压缩、delegation 组子代理控制
+#       tool-ask-user 用户提问、compaction 组默认压缩（compaction-basic 阈值 0.92 / retain 0.16 / auto true，
+#       不再挂 tool-result-pruner——正常压力下不改写历史中间）、delegation 组子代理控制
 #       （tool-subagent-control 裸行；派发走 router_dispatch，不挂原生 spawn 工具）；
 #     · 无旧 executor/supervisor/worker 别名、无 perrole 插件、无动态预设引擎。
 #
@@ -39,13 +43,13 @@
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: |-
-                你是 DSH Router 协作环境中的一个会话：协作规则由协作上下文按会话注入（根会话得到 Router 手册，子会话得到自己的角色与职责），按注入的规则行事。
-              complete: true
+                你是 DSH Router 协作环境中的一个会话：协作规则在本会话开始时已固定注入系统提示词（根会话得到 Router 手册与角色目录，子会话得到自己的角色与职责），按注入的规则行事。
+              # 不再 complete:true：唯一 complete 段是 context 行注册的 router-rules（两条 complete 段会被宿主拒绝）。
 
           # 十条协作工具（派发 router_dispatch + 记录 CRUD + 角色模板 + 无关新任务分流 router_open_session）；无 role 配置，角色闸已退役。
           - id: tools
             name: '@goodjin2/dsh-router/tools'
-          # 协作上下文行（官方 systemPrompt.context：当前会话 ID + 协作目录 + 工具清单）。
+          # 协作规则行（官方 systemPrompt.section：唯一 complete 段 router-rules；会话级固定快照）。
           - id: router-context
             name: '@goodjin2/dsh-router/context'
             config:
@@ -107,20 +111,21 @@
               - id: tool-subagent-control
                 name: '@deepseek-ai/dsh-tool-subagent-control'
           # 默认压缩（宿主原生，非旧 @goodjin2/dsh-router/compaction）。
+          # 阈值 0.92 / retain 0.16 / auto true：降低「贴着 0.8 反复重试」的宿主摘要次数；
+          # auto 保持 true（溢出恢复注册依赖它）。去掉 tool-result-pruner：正常压力下不再改写历史中间，
+          # 回滚只需把该行加回。
           - id: compaction
             name: cordis:group
             group: true
             isolate:
               compaction: true
-              toolResultPruner: true
             config:
               - id: compaction-basic
                 name: '@deepseek-ai/dsh-compaction-basic'
+                config:
+                  thresholdRatio: 0.92
+                  retainRatio: 0.16
+                  auto: true
               - id: command-compact
                 name: '@deepseek-ai/dsh-command-compact'
-              - id: tool-result-pruner
-                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
-                config:
-                  thresholdChars: 8192
-                  headChars: 4096
-                  tailChars: 1024
+
