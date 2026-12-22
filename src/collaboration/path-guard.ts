@@ -11,6 +11,16 @@ import { dirname, sep } from 'node:path'
 
 import { CollaborationError, type CollaborationFs } from './types.ts'
 
+/** 会话 ID 合法性（规则快照 / 前缀统计 / 刷新与统计路由共用）：非空、不含路径分隔符与空字节。 */
+export function isValidSessionId(value: unknown): value is string {
+  if (typeof value !== 'string' || value.trim() === '') return false
+  for (const ch of value) {
+    const code = ch.codePointAt(0)!
+    if (code === 47 || code === 92 || code === 0) return false
+  }
+  return true
+}
+
 function isEnoent(error: unknown): boolean {
   return typeof error === 'object' && error !== null && (error as { code?: string }).code === 'ENOENT'
 }

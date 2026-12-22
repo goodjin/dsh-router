@@ -86,6 +86,20 @@ describe('observeRequest — 前缀一致率与变化点', () => {
     expect(snap.prefix.normal.exact).toBe(2)
   })
 
+  it('GenerateOptions.system 槽纳入请求字节哈希：只差 system 槽时 ratio < 1，不误报 1', () => {
+    const service = createPrefixStatsService()
+    service.observeRequest({ sessionId: 's1', messages: [user('u1')], tools: TOOLS, system: 'SYSTEM A' })
+    service.observeRequest({ sessionId: 's1', messages: [user('u1')], tools: TOOLS, system: 'SYSTEM B' })
+    const snap = service.snapshot('s1')
+    expect(snap.prefix.compared).toBe(1)
+    expect(snap.prefix.last).toBeLessThan(1)
+    expect(snap.prefix.exact).toBe(0)
+    expect(snap.changes.rules).toBe(1)
+    // 之后只追加尾部消息（system 槽不变）仍恢复 ratio 1
+    service.observeRequest({ sessionId: 's1', messages: [user('u1'), assistant('a1')], tools: TOOLS, system: 'SYSTEM B' })
+    expect(service.snapshot('s1').prefix.last).toBe(1)
+  })
+
   it('系统提示词变化：noteChange(rules/safety) 归类到对应变化点，且不计入正常一致率', () => {
     const service = createPrefixStatsService()
     service.observeRequest({ sessionId: 's1', messages: [sys('S1'), user('u1')], tools: TOOLS })
@@ -125,8 +139,8 @@ describe('observeRequest — 前缀一致率与变化点', () => {
     service.observeRequest({ sessionId: 's1', messages: [sys('S'), user('u1'), assistant('a1')], tools: TOOLS })
     service.observeRequest({ sessionId: 's1', messages: [sys('S'), user('CHANGED'), assistant('a1')], tools: TOOLS })
     expect(service.snapshot('s1').changes.unknown).toBe(1)
-    // time-context 追加（ratio 1）
-    service.observeRequest({ sessionId: 's1', messages: [sys('S'), user('CHANGED'), assistant('a1'), user('时间', { kind: 'time-context' })], tools: TOOLS })
+    // time-context 追加（ratio 1）：真实 llm/stream 的 user 消息没有 source 字段，按文本特征识别
+    service.observeRequest({ sessionId: 's1', messages: [sys('S'), user('CHANGED'), assistant('a1'), user('Time sampled while preparing turn 2, step 1: 2026-12-22T21:02:56+08:00[Asia/Shanghai]\nElapsed since the preceding step context: unavailable.')], tools: TOOLS })
     expect(service.snapshot('s1').changes['time-context']).toBe(1)
   })
 
@@ -157,6 +171,38 @@ describe('observeRequest — 前缀一致率与变化点', () => {
     expect(snap.compaction.failed).toBe(2) // 自交接拒绝不算失败
   })
 
+  it('compaction 失败率只算宿主摘要器：router_compact 登记的 self id 单独计数，不算宿主失败', () => {
+    const service = createPrefixStatsService()
+    const session = { id: 's1' }
+    service.noteSelfCompactionId('s1', 'self-1')
+    service.observeSessionEvent(session, { type: 'compaction/start', data: { compactionId: 'self-1', turn: 1 } })
+    service.observeSessionEvent(session, { type: 'compaction/end', data: { compactionId: 'self-1', turn: 1 } })
+    service.noteSelfCompactionId('s1', 'self-2')
+    service.observeSessionEvent(session, { type: 'compaction/start', data: { compactionId: 'self-2', turn: 2 } })
+    service.observeSessionEvent(session, { type: 'compaction/end', data: { compactionId: 'self-2', turn: 2, error: '交接落地失败' } })
+    // 宿主摘要器：1 次成功 + 1 次失败
+    service.observeSessionEvent(session, { type: 'compaction/start', data: { compactionId: 'host-1', turn: 3 } })
+    service.observeSessionEvent(session, { type: 'compaction/end', data: { compactionId: 'host-1', turn: 3 } })
+    service.observeSessionEvent(session, { type: 'compaction/start', data: { compactionId: 'host-2', turn: 4 } })
+    service.observeSessionEvent(session, { type: 'compaction/end', data: { compactionId: 'host-2', turn: 4, error: 'summary is not smaller than the shadowed content' } })
+    const snap = service.snapshot('s1')
+    expect(snap.compaction).toMatchObject({
+      started: 2,
+      succeeded: 1,
+      failed: 1,
+      notSmaller: 1,
+      failureRate: 0.5,
+      selfHandoffRejected: 0,
+      self: { started: 2, succeeded: 1, failed: 1, notSmaller: 0, rejectedBelowThreshold: 0 },
+    })
+    service.noteSelfHandoffRejected('s1')
+    expect(service.snapshot('s1').compaction).toMatchObject({
+      failed: 1,
+      selfHandoffRejected: 1,
+      self: { rejectedBelowThreshold: 1 },
+    })
+  })
+
   it('usage：只记助手消息 usage 的三个字段，inputTokens 不再减 cacheRead；无 usage 不记样本', () => {
     const service = createPrefixStatsService()
     const session = { id: 's1' }
@@ -174,13 +220,13 @@ describe('observeRequest — 前缀一致率与变化点', () => {
     })
   })
 
-  it('工具表每个会话只在第一次见到 tools 时测量（字节 + sha256，可选估算），不写 schema 原文', () => {
-    const service = createPrefixStatsService({ estimateTools: (tools) => tools.length * 100 })
+  it('工具表每个会话只在第一次见到 tools 时测量（字节 + sha256），不写 schema 原文', () => {
+    const service = createPrefixStatsService()
     service.observeRequest({ sessionId: 's1', messages: [sys('S')], tools: TOOLS })
     const first = service.snapshot('s1').tools!
     expect(first.bytes).toBeGreaterThan(0)
     expect(first.sha256).toMatch(/^[0-9a-f]{64}$/)
-    expect(first.estimatedTokens).toBe(200)
+    expect(first).not.toHaveProperty('estimatedTokens')
     // 第二次工具表变了：measure 字段不变（每个会话只记一次），但变化点归 tools
     service.observeRequest({ sessionId: 's1', messages: [sys('S')], tools: [{ name: 'only_one', description: 'x', parameters: {} }] })
     const snap = service.snapshot('s1')

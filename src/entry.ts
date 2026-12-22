@@ -212,10 +212,17 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
   })
   // 同步角色目录缓存：启动时同步读一遍 collaboration/roles/*.md（懒生成快照用），角色保存后再读。
   const roleCatalog = createRoleCatalogCache(runtime.dataDir)
+  // 启动就绪门槛（B-1）：角色迁移/种入 + 手册种入/旧段替换/读盘都完成前，session-rules 不懒生成、
+  // 不冻结根快照（返回固定常量）；就绪后下一次组装再生成完整快照并冻结，避免把空目录/默认手册永久冻进去。
+  let rolesSettled = false
+  let promptSettled = false
+  let startupReady = false
+  const maybeMarkReady = (): void => { if (rolesSettled && promptSettled) startupReady = true }
   // 前缀与缓存统计：进程内累计 + 可选 jsonl；监听由 context 行在预设作用域注册。
   const prefixStats = createPrefixStatsService({ dataDir: runtime.dataDir })
   // 会话级固定规则快照服务：组装回调同步取最终文本；派发/分流/刷新路由写快照。
   const sessionRules = createSessionRulesService({
+    ready: () => startupReady,
     onRulesTextChanged: (sessionId, change) => prefixStats.noteChange(sessionId, change),
     dataDir: runtime.dataDir,
     handbook: () => routerPrompt.get(),
@@ -367,6 +374,7 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
 
   // 旧 JSON 角色一次性迁成 md，再幂等种入预置角色（按名判断，不覆盖用户改动）。
   // fire-and-forget 必须就地兜底（宿主把未捕获 rejection 当致命错误）；失败只告警不挡装载。
+  // 无论成功失败，finally 都重读角色目录缓存并标记这一路就绪（失败也不让启动门槛永远卡住）。
   runtime.roles.migrateLegacyJson()
     .then(() => runtime.roles.migrateToIds())
     .then((report) => {
@@ -379,58 +387,52 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
       }
     })
     .then(() => seedPresetRoles(runtime.roles))
-    // 预置种入 / 迁移完成后同步重读角色目录缓存，避免首份根会话快照冻进空目录。
-    .then(() => { sessionRules.refreshRoleCatalog() })
     .catch((error: unknown) => {
       console.warn('[dsh-router] migrate/seed roles failed:', error instanceof Error ? error.message : String(error))
+    })
+    .finally(() => {
+      try { roleCatalog.refresh() } catch { /* 读失败时缓存自身按 failed 处理 */ }
+      rolesSettled = true
+      maybeMarkReady()
     })
 
   // Router 手册固定名文件（collaboration/prompts/router.md）：缺失才种内置默认，
   // 已存在（哪怕用户改过）永不覆盖。fire-and-forget 必须就地兜底（宿主把未捕获
   // rejection 当致命错误）；失败只告警，不挡装载。
-  // 种入失败与替换失败分开写日志（排障时能分清是哪一步）；两步都只告警，不挡装载。
-  void routerPrompt.seed().then(
-    (result) => {
+  // 种入 → 旧「聚焦」整节替换 → 旧「活跃任务每步注入」整段替换 → 最后读盘刷新缓存；
+  // 全部结束后才标记这一路就绪（失败也在 finally 读盘并标记，避免门槛永远卡住）。
+  void (async () => {
+    try {
+      const result = await routerPrompt.seed()
       if (result.created) {
         console.log(`[dsh-router] router prompt file seeded: ${result.path}`)
       } else if (result.error !== undefined) {
         console.warn('[dsh-router] router prompt file seed failed:', result.error)
       }
-      // 缺失才种之后再跑旧「聚焦」整节替换（替换成功立刻刷新缓存，不等 TTL）；
-      // 随后做一次旧「活跃任务每步注入」整段替换（同样只在整段逐字命中时才动文件）。
-      return replaceLegacyFocusSection(runtime.dataDir).then(
-        (replaced) => {
-          if (replaced.replaced) {
-            console.log('[dsh-router] router prompt legacy focus section replaced')
-            void routerPrompt.refresh()
-          } else if (replaced.warning !== undefined) {
-            console.warn(`[dsh-router] router prompt ${replaced.warning}`)
-          }
-          return replaceLegacyActiveTaskSection(runtime.dataDir).then(
-            (migrated) => {
-              if (migrated.replaced) {
-                console.log('[dsh-router] router prompt legacy active-task section replaced')
-                void routerPrompt.refresh()
-              } else if (migrated.warning !== undefined) {
-                console.warn(`[dsh-router] router prompt ${migrated.warning}`)
-              }
-            },
-            (error: unknown) => {
-              console.warn('[dsh-router] router prompt legacy active-task section replace failed:', error instanceof Error ? error.message : String(error))
-            },
-          )
-        },
-        (error: unknown) => {
-          console.warn('[dsh-router] router prompt legacy focus section replace failed:', error instanceof Error ? error.message : String(error))
-        },
-      )
-    },
-    (error: unknown) => {
-      console.warn('[dsh-router] router prompt file seed failed:', error instanceof Error ? error.message : String(error))
-    },
-  ).catch((error: unknown) => {
-    console.warn('[dsh-router] router prompt setup failed:', error instanceof Error ? error.message : String(error))
-  })
+      const focus = await replaceLegacyFocusSection(runtime.dataDir)
+      if (focus.replaced) {
+        console.log('[dsh-router] router prompt legacy focus section replaced')
+      } else if (focus.warning !== undefined) {
+        console.warn(`[dsh-router] router prompt ${focus.warning}`)
+      }
+      const active = await replaceLegacyActiveTaskSection(runtime.dataDir)
+      if (active.replaced) {
+        console.log('[dsh-router] router prompt legacy active-task section replaced')
+      } else if (active.warning !== undefined) {
+        console.warn(`[dsh-router] router prompt ${active.warning}`)
+      }
+    } catch (error) {
+      console.warn('[dsh-router] router prompt setup failed:', error instanceof Error ? error.message : String(error))
+    } finally {
+      try {
+        await routerPrompt.refresh()
+      } catch (error) {
+        console.warn('[dsh-router] router prompt refresh failed:', error instanceof Error ? error.message : String(error))
+      }
+      promptSettled = true
+      maybeMarkReady()
+    }
+  })()
 
   // 监听与 llm/agents 都是机会式的：缺了就跳过自动切换或清单，不挡派发和记录。
   // llm 不进任何必需 inject，否则缺 llm 时整行装载失败。

@@ -1279,7 +1279,11 @@ describe('review regressions: level dispatch', () => {
     expect(result).toMatchObject({ model: { model: 'm' }, level: { requested: 'high', used: 'medium' }, diagnostics: { levelFallback: {
       reason: 'no-quota-sufficient', skipped: [{ provider: 'p', model: 'h', cause: 'quota', reason: 'balance', observed: 0 }],
     } } })
-    expect((result as { diagnostics?: Record<string, unknown> }).diagnostics).not.toHaveProperty('quota')
+    const diagnostics = (result as { diagnostics?: Record<string, unknown> }).diagnostics
+    expect(diagnostics).not.toHaveProperty('quota')
+    // N-5：退让时把 levelInfo.note 的人话说明带进 diagnostics（正常成功仍不带 diagnostics）
+    expect(String(diagnostics?.levelNote)).toContain('退到「中」')
+    expect(String(diagnostics?.levelNote)).toContain('额度不足')
   })
 
   it('P1-4 中档也不足时从中档忽略额度；不回high', async () => {

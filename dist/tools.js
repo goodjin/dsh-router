@@ -768,6 +768,10 @@ function buildDispatchTool(deps) {
 						description: "只有异常才出现：分工记录没写上、级别退让、熔断/目录/额度跳过、标题没改成、绑定回退等",
 						properties: {
 							recordError: { type: "string" },
+							levelNote: {
+								type: "string",
+								description: "级别退让 / 忽略额度时的简短说明（正常成功不带）"
+							},
 							dutyBinding: {
 								type: "object",
 								additionalProperties: false,
@@ -1420,6 +1424,7 @@ function buildDispatchTool(deps) {
 				note: quotaView.allSkipped ? "全部候选额度不足，已忽略额度预判、照常派" : `额度预判跳过了 ${quotaView.skipped.length} 个额度不足的候选`
 			};
 			if (levelInfo.fallback !== void 0) diagnostics.levelFallback = levelInfo.fallback;
+			if (levelInfo.fallback !== void 0 || ignoreQuota) diagnostics.levelNote = levelInfo.note;
 			if (titleStatus !== void 0 && titleStatus.applied !== true) diagnostics.titleStatus = titleStatus;
 			if (reservedChildId === void 0 && duties !== void 0) diagnostics.dutyBinding = {
 				timing: "after-start",
@@ -1942,6 +1947,59 @@ function eventAt(session, seq) {
 		else hi = mid - 1;
 	}
 }
+/** 当前 open turn：最后一个尚未被 turn/end 配对的 turn/start 的 turn 号；没有则 null。 */
+function openTurnOf(session) {
+	let open = null;
+	for (const event of session.events) {
+		const data = typeof event.data === "object" && event.data !== null ? event.data : void 0;
+		if (event.type === "turn/start" && typeof data?.turn === "number") open = data.turn;
+		else if (event.type === "turn/end" && typeof data?.turn === "number" && data.turn === open) open = null;
+	}
+	return open;
+}
+function contentText(message) {
+	if (typeof message === "string") return message;
+	if (typeof message !== "object" || message === null) return "";
+	const content = message.content;
+	if (!Array.isArray(content)) return "";
+	const parts = [];
+	for (const block of content) {
+		if (typeof block !== "object" || block === null) continue;
+		const b = block;
+		if (typeof b.text === "string") parts.push(b.text);
+		else if (b.type === "tool-call") parts.push(`${String(b.name ?? "")}\n${String(b.arguments ?? "")}`);
+		else if (b.type === "tool-addition" || b.type === "tool-removal") parts.push(String(b.toolName ?? ""));
+		else if (b.type === "image") parts.push("[image]");
+		else if (b.type === "file") parts.push("[file]");
+	}
+	return parts.join("\n");
+}
+/**
+* 被遮 surface 节点的模型可见文本（估算分母，与交接单同一口径）：
+* 优先用宿主 `session.deriveEventMessage(event)` 的投影消息内容块文本；测试假对象或旧对象
+* 没有该方法时退回事件 data 里的 message / data 自身（同样是消息形状，不把事件 JSON 元数据算进去）。
+*/
+function renderedShadowedText(session, seqs) {
+	const parts = [];
+	for (const seq of seqs) {
+		const event = eventAt(session, seq);
+		if (event === void 0) continue;
+		let message;
+		if (typeof session.deriveEventMessage === "function") try {
+			message = session.deriveEventMessage(event);
+		} catch {
+			message = void 0;
+		}
+		if (message === void 0 || message === null) {
+			const data = event.data;
+			if (typeof data === "object" && data !== null && "message" in data) message = data.message;
+			else message = data;
+		}
+		const text = contentText(message);
+		if (text !== "") parts.push(text);
+	}
+	return parts.join("\n");
+}
 function isCheckpointEvent(event) {
 	if (event === void 0 || event.type !== "user/message") return false;
 	const data = event.data;
@@ -2089,19 +2147,9 @@ function pickEstimator(tokenMeter) {
 		estimate: estimateCjk4
 	};
 }
-/** 被遮蔽节点的近似文本（JSON 序列化；只用于估算，不写进上下文）。 */
+/** 被遮蔽节点的渲染文本（deriveEventMessage 投影后的模型可见文本；只用于估算，不写进上下文）。 */
 function shadowedText(session, seqs) {
-	const parts = [];
-	for (const seq of seqs) {
-		const event = eventAt(session, seq);
-		if (event === void 0) continue;
-		try {
-			parts.push(JSON.stringify(event.data ?? ""));
-		} catch {
-			parts.push(String(event.data ?? ""));
-		}
-	}
-	return parts.join("\n");
+	return renderedShadowedText(session, seqs);
 }
 function sessionOf(exec) {
 	const agent = exec?.agent;
@@ -2280,8 +2328,12 @@ function buildCompactTool(deps) {
 				};
 			}
 			const compactionId = CompactionId(uuid());
+			const openTurn = openTurnOf(session);
+			try {
+				deps.onSelfCompaction?.(session.id, String(compactionId));
+			} catch {}
 			session.append("compaction/start", {
-				turn: null,
+				turn: openTurn,
 				compactionId
 			}, { surfaceOp: "append" });
 			try {
@@ -2301,7 +2353,7 @@ function buildCompactTool(deps) {
 					sourceEventSeqs: range.shadowedSeqs
 				});
 				session.append("compaction/end", {
-					turn: null,
+					turn: openTurn,
 					compactionId
 				}, { surfaceOp: "append" });
 				return {
@@ -2315,7 +2367,7 @@ function buildCompactTool(deps) {
 				const detail = error instanceof Error ? error.message : String(error);
 				try {
 					session.append("compaction/end", {
-						turn: null,
+						turn: openTurn,
 						compactionId,
 						error: detail
 					}, { surfaceOp: "append" });
@@ -4356,7 +4408,8 @@ function buildCollaborationTools(deps) {
 		buildCompactTool({
 			records,
 			tokenMeter: deps.tokenMeter?.(),
-			onBelowThresholdRejected: deps.onBelowThresholdRejected
+			onBelowThresholdRejected: deps.onBelowThresholdRejected,
+			onSelfCompaction: deps.onSelfCompaction
 		})
 	];
 }
@@ -4534,6 +4587,9 @@ function apply(ctx) {
 		sessionRules: ctx.routerCollaboration.sessionRules,
 		onBelowThresholdRejected: (sessionId) => {
 			ctx.routerCollaboration.prefixStats?.noteSelfHandoffRejected(sessionId);
+		},
+		onSelfCompaction: (sessionId, compactionId) => {
+			ctx.routerCollaboration.prefixStats?.noteSelfCompactionId(sessionId, compactionId);
 		},
 		tokenMeter: () => tokenMeterFace,
 		childModelRuns: ctx.routerCollaboration.childModelRuns,

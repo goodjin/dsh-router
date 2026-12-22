@@ -1,6 +1,6 @@
 # 上下文稳定性（方案 B）最小实施方案
 
-日期：2026-12-22。状态：设计 v2，已按两块实施（第一块 8004721，第二块同分支后续提交）。v1 同日初稿，本版按代码评审 `39396dd8` 与找茬复核 `ce21cc45` 落定口径。依据仍是主任务 `9724c016`、调研 `dd50290f` 与 `1d9588c7`，并按已安装宿主 0.3.0-rc.2 源码复核（副本 `/tmp/dsh-nm/@deepseek-ai/`）。官方文档镜像仍是 0.2.2，冲突处以 0.3 源码为准。
+日期：2026-12-22。状态：设计 v2，已按两块实施（第一块 8004721，第二块 b003319，评审修复见第三提交）。v1 同日初稿，本版按代码评审 `39396dd8` 与找茬复核 `ce21cc45` 落定口径。依据仍是主任务 `9724c016`、调研 `dd50290f` 与 `1d9588c7`，并按已安装宿主 0.3.0-rc.2 源码复核（副本 `/tmp/dsh-nm/@deepseek-ai/`）。官方文档镜像仍是 0.2.2，冲突处以 0.3 源码为准。
 
 ## v2 修订
 
@@ -140,14 +140,18 @@ complete 段的文本一旦变化，宿主走的是「整段替换」而不是�
 - 分流新建的根会话：拿到新 sessionId 后写入。写失败不取消已创建的会话，留给首次组装懒补，并记告警。
 - 本功能上线前已存在的会话，以及插件自己的根会话：没有文件就在首次组装时懒补。生成只用当时同步缓存里的手册和角色目录。写盘包在 try/catch 里，失败只记日志，不把异常抛出组装。进程内记住这份字符串，后面继续返回它。升级后第一次请求会多一条系统消息，从第二次起不变。
 
+启动就绪门槛（2026-12-22 评审修复）：角色迁移/种入与手册种入/旧段替换/读盘都在启动后的异步链里；完成前（`rolesSettled && promptSettled` 之前）`session-rules` **不懒生成、不冻结、不落盘**，`textFor` 返回固定常量（与子会话缺快照同款），`freezeRoot` / `refresh` 明确返回失败。就绪后下一次组装再生成完整快照并冻结。这样不会把空角色目录或内置默认手册永久冻进 `.rules.json`。升级首轮边界：极少数在启动链完成前首次组装的旧会话，第一步系统提示词是固定常量，下一步变成完整快照（一次刷新型失效）；此后稳定。子会话冻结只含本次职责/绑定，不依赖目录与手册，启动初始化期间也可安全写入。
+
 谁读：组装只读快照的 `text` 与安全文件的 `text`，拼成最终字符串。禁止再读 `router.md`，禁止 `await roles.list()`。
 
 损坏或缺失：解析失败、`version !== 1`、正文为空、哈希对不上，都当成没有文件。进程内若已有一份用过的最终字符串，继续用它。没有则懒生成一次。再失败就返回固定常量（协作目录 + 「规则快照不可用，用工具查记录」）。同一会话后续返回同一常量，不改去读最新手册。
 
-两把锁，不能合成一把：
+同一会话的写共用一条串行队列（2026-12-22 评审修复；不是「正在写就返回」）：
 
-- 懒生成：同一 sessionId 正在写时，后来的组装只返回已经决定的那份内存文本，不再开第二份写。
-- 刷新：单独一把锁。它必须等懒生成那次写结束（如果正在写），然后覆盖文件并读回校验。刷新不会因为「有人正在写」就跳过。读回哈希与打算写入的不一致，接口返回错误，不能报成功。
+- 懒生成：同一 sessionId 只开一份在途写；后来的组装直接返回已决定的内存文本。
+- 刷新：入同一队列排在已入队的懒写之后，覆盖文件并读回校验；刷新之后才触发的懒写看到目标已存在就跳过，保证刷新最后落盘。刷新不会因为「有人正在写」就跳过；读回哈希与打算写入的不一致，接口返回错误，不能报成功。
+- 冻结 / 删除同样走这条队列。
+- 内存状态 Map 有 256 会话上限（访问移到末尾、超限淘汰最久未用）；磁盘快照仍是事实源，淘汰后从盘读回，文本不变。
 
 不删除：归档和卸载都不删这些文件。旧会话恢复时按 sessionId 还能找到。
 
@@ -241,20 +245,21 @@ v2 做法：插件启动、角色服务建好之后，用 `readdirSync` / `readF
 
 ## 5. 前缀与缓存统计
 
-`llm/stream` 的参数就是这次生成请求，里面有 `messages` 和 `tools`（`dsh-llm` 的 `GenerateOptions`）。监听挂在预设作用域的 `context.ts` `apply()` 里，这样不会把别的插件的请求算进来。不要挂在根服务 `entry.ts` 上。
+`llm/stream` 的参数就是这次生成请求，里面有 `messages` 和 `tools`（`dsh-llm` 的 `GenerateOptions`）。监听挂在预设作用域的 `context.ts` `apply()` 里（不挂根服务 `entry.ts`）。注意：宿主的事件钩子表是全局的，预设作用域注册的监听仍会收到其它会话的 `llm/stream` 请求；统计按 `sessionId` 分桶，验收一律按本会话 `sessionId` 读，不把全应用请求数当 Router 请求数。
 
 每次请求只做：
 
-- 将 messages 的文本与 tools 的名字、参数 schema 按稳定顺序拼成字节，算 sha256，并算与上一次的公共前缀字节数。
+- 将 `system` 槽（one-shot 调用方可能使用；loop-built 请求恒 undefined，系统提示词在 messages[0]）、messages 的文本与 tools 的名字、参数 schema 按稳定顺序拼成字节（system 在 header 最前、tools 其次、messages 在后），算 sha256，并算与上一次的公共前缀字节数。只差 system 槽也计为前缀变化，不误报 ratio=1。
 - `stablePrefixRatio` = 公共前缀字节 / 上一次总字节。第一次没有比值。
 - 用量直接记助手消息上的三个字段：`inputTokens`（已经是未缓存输入，不要再减 `cacheReadTokens`）、`cacheReadTokens`、`cacheWriteTokens`。三者互不重叠（`dsh-llm/src/types.ts` 第 177–183 行）。总提交量 = 这三项相加（缺的按 0）。没有 usage 就记空，不用估算冒充账单。
-- 从 `compaction/start`、`compaction/end` 记下宿主压缩的发起、成功、失败原因是否含 `not smaller`。自交接因不足 50% 拒绝的，单独计数，不算失败。
+- 从 `compaction/start`、`compaction/end` 记下宿主摘要器压缩的发起、成功、失败原因是否含 `not smaller`。`router_compact` 在 append `compaction/start` 前登记自己的 `compactionId`（self ids），这些事件单独计入 `compaction.self`，不算宿主失败率；自交接因不足 50% 拒绝的也单独计数，不算失败。
+- 变化点 `time-context` 的识别：`llm/stream` 的 `RequestUserInput` 不带 `source` 字段，因此按宿主 dsh-time-context 的注入文本特征识别（`Time sampled while preparing turn N, step M:`，通常包在 `<system-reminder>` 里）；若运行时保留了 `source.kind === 'time-context'` 也认。识别不了的追加归 `tail` / `unknown`，不影响比值与用量。
 
 不把请求正文写入统计文件或上下文。
 
 存放：进程内按 sessionId 记上一次指纹和累计次数。可选追加 `collaboration/prefix-stats/<sha256>.jsonl`，只含时间、比值、用量和变化点名字。`GET /router/collaboration/prefix-stats?sessionId=` 返回累计。变化点只允许：`rules`、`safety`、`tools`、`time-context`、`compaction`、`tail`、`unknown`。
 
-实现口径（2026-12-22 第二块）：`llm/stream` 只统计主对话请求（带 `purpose` 的压缩摘要/标题等辅助调用忽略）；tools 在前、messages 在后按稳定 JSON 字节拼接，追加消息时旧字节是新字节前缀。`GET` 返回 `{sessionId, requests, prefix:{compared, exact, stablePrefixRatio, average, last, normal:{compared, exact, stablePrefixRatio, average}}, usage:{inputTokens, cacheReadTokens, cacheWriteTokens, totalTokens, samples}, compaction:{started, succeeded, failed, notSmaller, selfHandoffRejected, failureRate}, tools:{bytes, sha256, estimatedTokens?}|null, changes:{...}, lastChange}`，不含消息正文或工具 schema 原文。验收读法：相邻请求前缀一致率 = `prefix.stablePrefixRatio`（ratio===1 次数 / 有比值次数；压缩/刷新/安全收紧不计入 `prefix.normal`）；未缓存输入 = `usage.inputTokens`；压缩失败率 = `compaction.failureRate`（宿主 `compaction/end` 带 error 次数 / `compaction/start` 次数）；主动压缩缩减比例按 `estimate`（`meter` / `cjk-4`）分开统计。
+实现口径（2026-12-22 第二块，第三提交按评审修订）：`llm/stream` 只统计主对话请求（带 `purpose` 的压缩摘要/标题等辅助调用忽略）；system 槽、tools、messages 按稳定 JSON 字节拼接（system 最前、tools 其次、messages 在后），追加消息时旧字节是新字节前缀。`GET` 返回 `{sessionId, requests, prefix:{compared, exact, stablePrefixRatio, average, last, normal:{compared, exact, stablePrefixRatio, average}}, usage:{inputTokens, cacheReadTokens, cacheWriteTokens, totalTokens, samples}, compaction:{started, succeeded, failed, notSmaller, failureRate, selfHandoffRejected, self:{started, succeeded, failed, notSmaller, rejectedBelowThreshold}}, tools:{bytes, sha256}|null, changes:{...}, lastChange}`，不含消息正文或工具 schema 原文。验收读法：相邻请求前缀一致率 = `prefix.stablePrefixRatio`（ratio===1 次数 / 有比值次数；压缩/刷新/安全收紧不计入 `prefix.normal`）；未缓存输入 = `usage.inputTokens`；宿主摘要器压缩失败率 = `compaction.failureRate`（宿主 `compaction/end` 带 error 次数 / 宿主 `compaction/start` 次数；不含 router_compact 自交接）；自交接看 `compaction.self` 与 `selfHandoffRejected`；主动压缩缩减比例按 `estimate`（`meter` / `cjk-4`）分开统计。
 
 验收读法：
 
@@ -298,7 +303,7 @@ v2 做法：插件启动、角色服务建好之后，用 `readdirSync` / `readF
 - `session.append('compaction/start', { turn: null, compactionId }, …)`
 - `session.append('compaction/end', { turn: null, compactionId }, …)` 失败分支同样带上这个 id
 
-`compactionId` 用现在已经生成的那一个（`compact.ts` 里 `CompactionId(uuid())`）。类型以 `dsh-compaction/src/types.ts` 第 24 行与第 72 行为准：start 和 end 都必带 `compactionId`。现在只写了 `{ turn: null }`，0.3 会在校验事件时拒绝。
+`compactionId` 用现在已经生成的那一个（`compact.ts` 里 `CompactionId(uuid())`）。类型以 `dsh-compaction/src/types.ts` 第 24 行与第 72 行为准：start 和 end 都必带 `compactionId`。`turn` 按宿主 v3→v4 格式校验（`relationships.ts` 的 `assertCompactionTurn`）：`compaction/start` 的 owner 必须等于当前 open turn（owner=null 需 openTurn=null）。`router_compact` 在工具调用中执行，此时会话有 open turn；因此从 `session.events` 取最后一个未配对 `turn/start` 的 turn 号，start/end（含 error 分支）写同一个 turn；确实没有 open turn 才写 null。
 
 不写 `compaction/summary`。那是唯一会把系统段投影标成 `needsRebuild` 的压缩事件（`projection.ts` 第 41–42 行）。自交接写的是 `user/message`，不会改这份投影，下一次尝试也不会因此重建系统头（`index.ts` 第 841 行：重试且不需要重建时不写系统更新）。这一点已由源码判定，不再标成「等实机才知道」。
 
@@ -312,7 +317,7 @@ v2 做法：插件启动、角色服务建好之后，用 `readdirSync` / `readF
 
 读不到时用本地估算，并在返回值里写 `estimate: "cjk-4"`：每个汉字（以及其它 CJK 统一表意字符）计 1，其余字符每 4 个计 1，不足 4 个进 1。读到 meter 时写 `estimate: "meter"`。
 
-缩减比例 = 1 - 交接单估算 / 被遮住段估算。两种算法都用同一次调用里的同一种，不混用。比例小于 0.5 就不写 surface。验收「主动压缩缩减至少一半」时，只累加 `estimate` 相同的样本，并在统计里分开报。
+缩减比例 = 1 - 交接单估算 / 被遮住段估算。两种算法都用同一次调用里的同一种，不混用。被遮住段按**被遮 surface 节点的渲染消息文本**估算（`session.deriveEventMessage(event)` 投影后消息内容块的文本；没有该方法时退回事件 data 里的 message / data 自身的消息形状），不把事件 JSON 元数据（id、时间戳、source、stream 等）算进分母——否则分母偏大、门槛偏松且验收自证失真。比例小于 0.5 就不写 surface。验收「主动压缩缩减至少一半」时，只累加 `estimate` 相同的样本，并在统计里分开报；README/AGENTS 写明该口径。
 
 ### 交接单模板
 

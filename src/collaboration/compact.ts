@@ -19,7 +19,7 @@
  *   子会话 + 最近报告，子任务挂父任务下）+ 模型 notes 附的关键决策/未决事项，确定性、
  *   不花一次模型调用。外面套 `<compacted-summary>`：宿主摘要器之后若因压力再压，会按它的规则
  *   把它当 PRIOR checkpoint 合并，而不是当普通内容重述。
- * - 落地（land）：按宿主压缩事务的协议写三条事件——`compaction/start`（turn:null，独立手动尝试）
+ * - 落地（land）：按宿主压缩事务的协议写三条事件——`compaction/start`（turn = 当前 open turn 号；无 open turn 才写 null）
  *   → 一条带 `surfaceOp: {op:'replace', startSeq, endSeq}` 与 `sourceEventSeqs`（全部被遮蔽节点）
  *   的 user/message（source 用 `compactCheckpointSource(compactionId)`，UI/日志据此认成检查点）
  *   → `compaction/end`。中途失败也写 end(error)，不留悬空锁。
@@ -59,6 +59,8 @@ export interface SessionFace {
   id?: string
   events: ReadonlyArray<SessionEventLike>
   surface: { nodes: ReadonlyArray<number> }
+  /** 宿主 Session.deriveEventMessage：把一条事件投影成模型可见消息（被遮段估算用；测试假对象可省）。 */
+  deriveEventMessage?(event: SessionEventLike): unknown
   append(
     type: string,
     data: unknown,
@@ -94,6 +96,78 @@ function eventAt(session: SessionFace, seq: number): SessionEventLike | undefine
     else hi = mid - 1
   }
   return undefined
+}
+
+/** 当前 open turn：最后一个尚未被 turn/end 配对的 turn/start 的 turn 号；没有则 null。 */
+export function openTurnOf(session: Pick<SessionFace, 'events'>): number | null {
+  let open: number | null = null
+  for (const event of session.events) {
+    const data = typeof event.data === 'object' && event.data !== null
+      ? event.data as { turn?: unknown }
+      : undefined
+    if (event.type === 'turn/start' && typeof data?.turn === 'number') {
+      open = data.turn
+    } else if (event.type === 'turn/end' && typeof data?.turn === 'number' && data.turn === open) {
+      open = null
+    }
+  }
+  return open
+}
+
+function contentText(message: unknown): string {
+  if (typeof message === 'string') return message
+  if (typeof message !== 'object' || message === null) return ''
+  const content = (message as { content?: unknown }).content
+  if (!Array.isArray(content)) return ''
+  const parts: string[] = []
+  for (const block of content) {
+    if (typeof block !== 'object' || block === null) continue
+    const b = block as Record<string, unknown>
+    if (typeof b.text === 'string') {
+      parts.push(b.text)
+    } else if (b.type === 'tool-call') {
+      parts.push(`${String(b.name ?? '')}\n${String(b.arguments ?? '')}`)
+    } else if (b.type === 'tool-addition' || b.type === 'tool-removal') {
+      parts.push(String(b.toolName ?? ''))
+    } else if (b.type === 'image') {
+      parts.push('[image]')
+    } else if (b.type === 'file') {
+      parts.push('[file]')
+    }
+  }
+  return parts.join('\n')
+}
+
+/**
+ * 被遮 surface 节点的模型可见文本（估算分母，与交接单同一口径）：
+ * 优先用宿主 `session.deriveEventMessage(event)` 的投影消息内容块文本；测试假对象或旧对象
+ * 没有该方法时退回事件 data 里的 message / data 自身（同样是消息形状，不把事件 JSON 元数据算进去）。
+ */
+function renderedShadowedText(session: SessionFace, seqs: readonly number[]): string {
+  const parts: string[] = []
+  for (const seq of seqs) {
+    const event = eventAt(session, seq)
+    if (event === undefined) continue
+    let message: unknown
+    if (typeof session.deriveEventMessage === 'function') {
+      try {
+        message = session.deriveEventMessage(event)
+      } catch {
+        message = undefined
+      }
+    }
+    if (message === undefined || message === null) {
+      const data = event.data
+      if (typeof data === 'object' && data !== null && 'message' in data) {
+        message = (data as { message?: unknown }).message
+      } else {
+        message = data
+      }
+    }
+    const text = contentText(message)
+    if (text !== '') parts.push(text)
+  }
+  return parts.join('\n')
 }
 
 function isCheckpointEvent(event: SessionEventLike | undefined): boolean {
@@ -319,19 +393,9 @@ function pickEstimator(tokenMeter: { estimateMessage?: (message: unknown) => num
   return { kind: 'cjk-4', estimate: estimateCjk4 }
 }
 
-/** 被遮蔽节点的近似文本（JSON 序列化；只用于估算，不写进上下文）。 */
+/** 被遮蔽节点的渲染文本（deriveEventMessage 投影后的模型可见文本；只用于估算，不写进上下文）。 */
 function shadowedText(session: SessionFace, seqs: readonly number[]): string {
-  const parts: string[] = []
-  for (const seq of seqs) {
-    const event = eventAt(session, seq)
-    if (event === undefined) continue
-    try {
-      parts.push(JSON.stringify(event.data ?? ''))
-    } catch {
-      parts.push(String(event.data ?? ''))
-    }
-  }
-  return parts.join('\n')
+  return renderedShadowedText(session, seqs)
 }
 
 /** 工具执行上下文的最小面（宿主 execute(args, exec) 的 exec）。 */
@@ -362,6 +426,8 @@ export function buildCompactTool(deps: {
   tokenMeter?: { estimateMessage?: (message: unknown) => number }
   /** 因缩减 <50% 被拒（前缀统计用；不算失败）。 */
   onBelowThresholdRejected?: (sessionId: string | undefined) => void
+  /** 自交接 compactionId 登记（前缀统计据此把自交接与宿主摘要器分开计数；必须在 append start 前调用）。 */
+  onSelfCompaction?: (sessionId: string | undefined, compactionId: string) => void
 }): ToolDefinition {
   const uuid = deps.uuid ?? randomUUID
   const balancedBefore = deps.balancedBefore ?? ((session, seq) => toolPairingBalancedBefore(session as never, seq as never))
@@ -509,14 +575,18 @@ export function buildCompactTool(deps: {
       // 按宿主压缩事务协议落地：start/end 事件都带同一个 compactionId（0.3 事件校验必带）；
       // 不写 compaction/summary（避免把系统段投影标成 needsRebuild）。
       const compactionId = CompactionId(uuid())
-      session.append('compaction/start', { turn: null, compactionId }, { surfaceOp: 'append' })
+      // 宿主格式校验：compaction/start 的 owner 必须等于当前 open turn（owner=null 需 openTurn=null）；
+      // 工具调用发生在 open turn 内，因此取当前未闭合的 turn 号，start/end 写同一个值。
+      const openTurn = openTurnOf(session)
+      try { deps.onSelfCompaction?.(session.id, String(compactionId)) } catch { /* 统计回调失败不影响落地 */ }
+      session.append('compaction/start', { turn: openTurn, compactionId }, { surfaceOp: 'append' })
       try {
         const message = createUserMessage({ content: [{ type: 'text', text }], source: compactCheckpointSource(compactionId) })
         const landed = session.append('user/message', message, {
           surfaceOp: { op: 'replace', startSeq: range.startSeq, endSeq: range.endSeq },
           sourceEventSeqs: range.shadowedSeqs,
         })
-        session.append('compaction/end', { turn: null, compactionId }, { surfaceOp: 'append' })
+        session.append('compaction/end', { turn: openTurn, compactionId }, { surfaceOp: 'append' })
         return {
           compacted: true,
           shadowedCount: range.shadowedSeqs.length,
@@ -527,7 +597,7 @@ export function buildCompactTool(deps: {
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error)
         try {
-          session.append('compaction/end', { turn: null, compactionId, error: detail }, { surfaceOp: 'append' })
+          session.append('compaction/end', { turn: openTurn, compactionId, error: detail }, { surfaceOp: 'append' })
         } catch {
           // 释放锁失败也不覆盖原始错误。
         }

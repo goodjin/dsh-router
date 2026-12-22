@@ -27,6 +27,8 @@ import { createHash } from 'node:crypto'
 import { appendFileSync, lstatSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 
+import { isValidSessionId } from './path-guard.ts'
+
 const NAMESPACE = 'collaboration'
 const STATS_DIR = 'prefix-stats'
 
@@ -61,14 +63,24 @@ export interface PrefixStatsSnapshot {
     samples: number
   }
   compaction: {
+    /** 宿主摘要器的 compaction/start|end（不含 router_compact 自己写的 id）。 */
     started: number
     succeeded: number
     failed: number
     notSmaller: number
-    selfHandoffRejected: number
+    /** 宿主摘要器失败率 = failed / started（无发起为 null）。 */
     failureRate: number | null
+    /** router_compact 自交接单独计数（含缩减 <50% 被拒，不算宿主失败）。 */
+    selfHandoffRejected: number
+    self: {
+      started: number
+      succeeded: number
+      failed: number
+      notSmaller: number
+      rejectedBelowThreshold: number
+    }
   }
-  tools: { bytes: number; sha256: string; estimatedTokens?: number } | null
+  tools: { bytes: number; sha256: string } | null
   changes: Record<ChangePoint, number>
   lastChange: ChangePoint | null
 }
@@ -82,6 +94,8 @@ export interface PrefixStatsService {
   noteChange(sessionId: string, change: 'rules' | 'safety'): void
   /** 自交接因缩减 <50% 被拒（不算失败）。 */
   noteSelfHandoffRejected(sessionId: string | undefined): void
+  /** 登记 router_compact 自己写的 compactionId（在 append compaction/start 前调用；用于和宿主摘要器分开计数）。 */
+  noteSelfCompactionId(sessionId: string | undefined, compactionId: string): void
   /** 取某会话累计统计（无记录返回全零，不含任何原文）。 */
   snapshot(sessionId: string): PrefixStatsSnapshot
 }
@@ -90,18 +104,6 @@ export interface PrefixStatsDeps {
   /** 插件数据根（可选）：给了就追加 jsonl；不给只留进程内。 */
   dataDir?: string
   now?: () => number
-  /** 可选：宿主 tokenMeter 的工具表估算（拿不到就不写该字段）。 */
-  estimateTools?: (tools: ReadonlyArray<unknown>) => number | undefined
-}
-
-/** sessionId 校验（与路由/快照同一口径）：非空、无路径分隔符与空字节。 */
-export function isValidPrefixSessionId(value: unknown): value is string {
-  if (typeof value !== 'string' || value.trim() === '') return false
-  for (const ch of value) {
-    const code = ch.codePointAt(0)!
-    if (code === 47 || code === 92 || code === 0) return false
-  }
-  return true
 }
 
 /** 稳定 JSON：对象键按字典序排序、数组保序、undefined 字段省略。 */
@@ -120,20 +122,24 @@ export function sha256Hex(input: string | Buffer): string {
 }
 
 /** 请求字节构造：tools 在前，messages 在后（逐条换行分隔，追加消息时旧字节保持为前缀）。 */
-export function buildRequestBytes(input: { messages?: unknown; tools?: unknown }): {
+export function buildRequestBytes(input: { messages?: unknown; tools?: unknown; system?: unknown }): {
   bytes: Buffer
   toolsJson: string
   messages: unknown[]
+  systemJson: string
 } {
   const tools = Array.isArray(input.tools) ? input.tools : []
   const messages = Array.isArray(input.messages) ? input.messages : []
   const toolsJson = stableStringify(tools)
-  const parts: Buffer[] = [Buffer.from(`tools:${toolsJson}\nmessages:\n`, 'utf8')]
+  // 兼容 one-shot 的 system 槽（loop-built 请求 system 恒 undefined，系统提示词在 messages[0]）；
+  // system 放在 header 最前，system 或 tools 变化都让公共前缀在 header 处截断。
+  const systemJson = stableStringify(input.system ?? null)
+  const parts: Buffer[] = [Buffer.from(`system:${systemJson}\ntools:${toolsJson}\nmessages:\n`, 'utf8')]
   for (let i = 0; i < messages.length; i += 1) {
     if (i > 0) parts.push(Buffer.from('\n', 'utf8'))
     parts.push(Buffer.from(stableStringify(messages[i]), 'utf8'))
   }
-  return { bytes: Buffer.concat(parts), toolsJson, messages }
+  return { bytes: Buffer.concat(parts), toolsJson, messages, systemJson }
 }
 
 /** 两段字节的公共前缀长度。 */
@@ -144,14 +150,30 @@ export function commonPrefixBytes(previous: Buffer, current: Buffer): number {
   return index
 }
 
-function messageSystemHash(messages: readonly unknown[]): string {
-  return messages.length === 0 ? '' : sha256Hex(stableStringify(messages[0]))
+function messageSystemHash(systemJson: string, messages: readonly unknown[]): string {
+  return sha256Hex(stableStringify({ system: systemJson, first: messages.length === 0 ? null : messages[0] }))
 }
+
+/**
+ * 宿主 dsh-time-context 注入的报时消息文本特征：
+ * `<system-reminder>\nTime sampled while preparing turn N, step M: ...`。
+ * llm/stream 的 RequestUserInput 不带 source 字段，所以按内容特征识别；若运行时保留了
+ * durable Message 的 source.kind === 'time-context' 也认。
+ */
+const TIME_CONTEXT_TEXT_RE = /Time sampled while preparing turn \d+, step \d+:/
 
 function isTimeContextMessage(message: unknown): boolean {
   if (typeof message !== 'object' || message === null) return false
   const source = (message as { source?: unknown }).source
-  return typeof source === 'object' && source !== null && (source as { kind?: unknown }).kind === 'time-context'
+  if (typeof source === 'object' && source !== null && (source as { kind?: unknown }).kind === 'time-context') return true
+  const content = (message as { content?: unknown }).content
+  if (!Array.isArray(content)) return false
+  for (const block of content) {
+    if (typeof block !== 'object' || block === null) continue
+    const b = block as { type?: unknown; text?: unknown }
+    if (b.type === 'text' && typeof b.text === 'string' && TIME_CONTEXT_TEXT_RE.test(b.text)) return true
+  }
+  return false
 }
 
 function finiteNonNegative(value: unknown): number {
@@ -172,8 +194,9 @@ interface SessionStatsState {
   normalRatioExact: number
   normalRatioSum: number
   usage: { inputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; samples: number }
-  compaction: { started: number; succeeded: number; failed: number; notSmaller: number; selfHandoffRejected: number }
-  tools: { bytes: number; sha256: string; estimatedTokens?: number } | null
+  compaction: { started: number; succeeded: number; failed: number; notSmaller: number; self: { started: number; succeeded: number; failed: number; notSmaller: number; rejectedBelowThreshold: number } }
+  selfCompactionIds: Set<string>
+  tools: { bytes: number; sha256: string } | null
   changes: Record<ChangePoint, number>
   lastChange: ChangePoint | null
   last: {
@@ -197,7 +220,8 @@ function emptyState(): SessionStatsState {
     normalRatioExact: 0,
     normalRatioSum: 0,
     usage: { inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, samples: 0 },
-    compaction: { started: 0, succeeded: 0, failed: 0, notSmaller: 0, selfHandoffRejected: 0 },
+    compaction: { started: 0, succeeded: 0, failed: 0, notSmaller: 0, self: { started: 0, succeeded: 0, failed: 0, notSmaller: 0, rejectedBelowThreshold: 0 } },
+    selfCompactionIds: new Set(),
     tools: null,
     changes: zeroChanges(),
     lastChange: null,
@@ -225,7 +249,7 @@ export function createPrefixStatsService(deps: PrefixStatsDeps = {}): PrefixStat
 
   /** 追加一行小对象到该会话的 jsonl（只追加、不改旧行；不含正文）。失败静默不影响请求路径。 */
   const persist = (sessionId: string, line: Record<string, unknown>): void => {
-    if (deps.dataDir === undefined || deps.dataDir === '' || !isValidPrefixSessionId(sessionId)) return
+    if (deps.dataDir === undefined || deps.dataDir === '' || !isValidSessionId(sessionId)) return
     try {
       const base = join(deps.dataDir, NAMESPACE)
       const dir = join(base, STATS_DIR)
@@ -274,10 +298,10 @@ export function createPrefixStatsService(deps: PrefixStatsDeps = {}): PrefixStat
     // 辅助调用（压缩摘要、标题生成等带 purpose）不是会话相邻请求，不计入前缀统计。
     if (typeof options.purpose === 'string' && options.purpose !== '') return
     const sessionId = options.sessionId
-    if (!isValidPrefixSessionId(sessionId)) return
+    if (!isValidSessionId(sessionId)) return
     const state = stateOf(sessionId)
-    const built = buildRequestBytes({ messages: options.messages, tools: options.tools })
-    const systemHash = messageSystemHash(built.messages)
+    const built = buildRequestBytes({ messages: options.messages, tools: options.tools, system: options.system })
+    const systemHash = messageSystemHash(built.systemJson, built.messages)
     const ratio = state.last === undefined || state.last.bytes.length === 0
       ? undefined
       : commonPrefixBytes(state.last.bytes, built.bytes) / state.last.bytes.length
@@ -300,19 +324,15 @@ export function createPrefixStatsService(deps: PrefixStatsDeps = {}): PrefixStat
     }
     // 工具表：每个会话第一次见到 tools 时记一次（字节长度 + sha256，可选估算）；不写原文。
     if (state.tools === null && Array.isArray(options.tools)) {
-      const toolsArray = options.tools as ReadonlyArray<unknown>
-      const estimated = deps.estimateTools?.(toolsArray)
       state.tools = {
         bytes: Buffer.byteLength(built.toolsJson, 'utf8'),
         sha256: sha256Hex(built.toolsJson),
-        ...(typeof estimated === 'number' && Number.isFinite(estimated) && estimated >= 0 ? { estimatedTokens: estimated } : {}),
       }
       persist(sessionId, {
         t: now(),
         kind: 'tools',
         bytes: state.tools.bytes,
         sha256: state.tools.sha256,
-        ...(state.tools.estimatedTokens === undefined ? {} : { estimatedTokens: state.tools.estimatedTokens }),
       })
     }
     state.last = {
@@ -334,7 +354,7 @@ export function createPrefixStatsService(deps: PrefixStatsDeps = {}): PrefixStat
   const observeSessionEvent = (session: unknown, event: unknown): void => {
     if (typeof session !== 'object' || session === null) return
     const sessionId = (session as { id?: unknown }).id
-    if (!isValidPrefixSessionId(sessionId)) return
+    if (!isValidSessionId(sessionId)) return
     if (typeof event !== 'object' || event === null) return
     const ev = event as { type?: unknown; data?: unknown }
     if (typeof ev.type !== 'string') return
@@ -357,42 +377,66 @@ export function createPrefixStatsService(deps: PrefixStatsDeps = {}): PrefixStat
     }
     if (ev.type === 'compaction/start') {
       const state = stateOf(sessionId)
-      state.compaction.started += 1
+      const compactionId = typeof data.compactionId === 'string' ? data.compactionId : ''
+      const isSelf = compactionId !== '' && state.selfCompactionIds.has(compactionId)
       state.compactionPending = true
-      persist(sessionId, { t: now(), kind: 'compaction', event: 'start' })
+      if (isSelf) state.compaction.self.started += 1
+      else state.compaction.started += 1
+      persist(sessionId, { t: now(), kind: 'compaction', event: 'start', self: isSelf })
       return
     }
     if (ev.type === 'compaction/end') {
       const state = stateOf(sessionId)
+      const compactionId = typeof data.compactionId === 'string' ? data.compactionId : ''
+      const isSelf = compactionId !== '' && state.selfCompactionIds.has(compactionId)
+      if (isSelf) state.selfCompactionIds.delete(compactionId)
       const error = typeof data.error === 'string' && data.error !== '' ? data.error : undefined
-      if (error === undefined) {
+      const notSmaller = error !== undefined && error.toLowerCase().includes('not smaller')
+      if (isSelf) {
+        if (error === undefined) state.compaction.self.succeeded += 1
+        else {
+          state.compaction.self.failed += 1
+          if (notSmaller) state.compaction.self.notSmaller += 1
+        }
+      } else if (error === undefined) {
         state.compaction.succeeded += 1
       } else {
         state.compaction.failed += 1
-        if (error.toLowerCase().includes('not smaller')) state.compaction.notSmaller += 1
+        if (notSmaller) state.compaction.notSmaller += 1
       }
       persist(sessionId, {
         t: now(),
         kind: 'compaction',
         event: 'end',
+        self: isSelf,
         ok: error === undefined,
-        notSmaller: error !== undefined && error.toLowerCase().includes('not smaller'),
+        notSmaller,
       })
     }
   }
 
   const noteChange = (sessionId: string, change: 'rules' | 'safety'): void => {
-    if (!isValidPrefixSessionId(sessionId)) return
+    if (!isValidSessionId(sessionId)) return
     const state = stateOf(sessionId)
     state.pendingChanges.push(change)
     if (state.pendingChanges.length > 16) state.pendingChanges.shift()
   }
 
   const noteSelfHandoffRejected = (sessionId: string | undefined): void => {
-    if (!isValidPrefixSessionId(sessionId)) return
+    if (!isValidSessionId(sessionId)) return
     const state = stateOf(sessionId)
-    state.compaction.selfHandoffRejected += 1
+    state.compaction.self.rejectedBelowThreshold += 1
     persist(sessionId, { t: now(), kind: 'self-handoff-rejected', reason: 'below-50%' })
+  }
+
+  const noteSelfCompactionId = (sessionId: string | undefined, compactionId: string): void => {
+    if (!isValidSessionId(sessionId) || typeof compactionId !== 'string' || compactionId === '') return
+    const state = stateOf(sessionId)
+    state.selfCompactionIds.add(compactionId)
+    if (state.selfCompactionIds.size > 256) {
+      const oldest = state.selfCompactionIds.values().next().value as string | undefined
+      if (oldest !== undefined) state.selfCompactionIds.delete(oldest)
+    }
   }
 
   const snapshot = (sessionId: string): PrefixStatsSnapshot => {
@@ -426,8 +470,9 @@ export function createPrefixStatsService(deps: PrefixStatsDeps = {}): PrefixStat
         succeeded: state.compaction.succeeded,
         failed: state.compaction.failed,
         notSmaller: state.compaction.notSmaller,
-        selfHandoffRejected: state.compaction.selfHandoffRejected,
         failureRate: state.compaction.started > 0 ? state.compaction.failed / state.compaction.started : null,
+        selfHandoffRejected: state.compaction.self.rejectedBelowThreshold,
+        self: { ...state.compaction.self },
       },
       tools: state.tools === null ? null : { ...state.tools },
       changes: { ...state.changes },
@@ -435,5 +480,5 @@ export function createPrefixStatsService(deps: PrefixStatsDeps = {}): PrefixStat
     }
   }
 
-  return { observeRequest, observeSessionEvent, noteChange, noteSelfHandoffRejected, snapshot }
+  return { observeRequest, observeSessionEvent, noteChange, noteSelfHandoffRejected, noteSelfCompactionId, snapshot }
 }

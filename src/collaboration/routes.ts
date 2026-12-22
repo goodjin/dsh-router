@@ -28,6 +28,7 @@ import { CollaborationError, type RecordQuery, type RecordStore, type RoleProble
 import { emptyDispatchedSessionsSnapshot, type DispatchedSessionsSource } from './dispatched-sessions.ts'
 import type { RouterPromptService } from './router-prompt.ts'
 import type { SessionRulesRefreshResult } from './session-rules.ts'
+import { isValidSessionId } from './path-guard.ts'
 import { createModelWeightsStore, DEFAULT_MODEL_WEIGHT } from './model-weights.ts'
 import { createProviderConcurrencyStore, createProviderConcurrencyGate } from './provider-concurrency.ts'
 import { createModelLevelsStore, effectiveLevelOf, presetPairs, type ModelLevel, type ModelLevelEntry, type ModelLevelsRead, MODEL_WIDE_PROVIDER, explicitLevelFor } from './model-levels.ts'
@@ -689,7 +690,7 @@ export function registerCollaborationRoutes(
   handle(COLLABORATION_SESSION_RULES_REFRESH_PATH, ['POST'], async (request) => {
     const body = await parseJsonObject(request)
     const sessionId = body.sessionId
-    if (typeof sessionId !== 'string' || sessionId.trim() === '' || /[/\\\0]/.test(sessionId)) {
+    if (!isValidSessionId(sessionId)) {
       return { status: 400, body: JSON.stringify({ ok: false, code: 'INVALID_INPUT', message: 'sessionId 必须是非空字符串，且不含路径分隔符或空字节' }) }
     }
     const service = deps.sessionRules
@@ -712,7 +713,7 @@ export function registerCollaborationRoutes(
   handle(COLLABORATION_PREFIX_STATS_PATH, ['GET'], async (request) => {
     const url = new URL(request.url ?? '/', 'http://localhost')
     const sessionId = url.searchParams.get('sessionId') ?? ''
-    if (sessionId.trim() === '' || /[/\\\0]/.test(sessionId)) {
+    if (!isValidSessionId(sessionId)) {
       throw new CollaborationError('INVALID_INPUT', 'sessionId 查询参数必填，且不得含路径分隔符或空字节')
     }
     if (deps.prefixStats === undefined) {

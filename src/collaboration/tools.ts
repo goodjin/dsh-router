@@ -253,6 +253,8 @@ export function buildCollaborationTools(deps: {
   tokenMeter?: () => { estimateMessage?: (message: unknown) => number } | undefined
   /** 自交接因缩减 <50% 被拒（前缀统计单独计数，不算失败）。 */
   onBelowThresholdRejected?: (sessionId: string | undefined) => void
+  /** 自交接 compactionId 登记（前缀统计用来区分宿主摘要器与 router_compact）。 */
+  onSelfCompaction?: (sessionId: string | undefined, compactionId: string) => void
   childModelRuns?: Map<string, ChildModelRun>
   /** 角色职责服务：派发后预热缓存与落盘会话绑定（缺席则不做）。 */
   roleDuties?: RoleDutyBinder
@@ -538,6 +540,6 @@ export function buildCollaborationTools(deps: {
       faces: { userQuestions: undefined, sessionController: undefined, workspaceRegistry: undefined },
     }),
     // 压缩工具放最后：与 COLLABORATION_TOOL_NAMES 的顺序一致。
-    buildCompactTool({ records, tokenMeter: deps.tokenMeter?.(), onBelowThresholdRejected: deps.onBelowThresholdRejected }),
+    buildCompactTool({ records, tokenMeter: deps.tokenMeter?.(), onBelowThresholdRejected: deps.onBelowThresholdRejected, onSelfCompaction: deps.onSelfCompaction }),
   ]
 }

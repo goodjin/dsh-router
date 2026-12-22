@@ -25,7 +25,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, wri
 import { lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
-import { PathGuard } from './path-guard.ts'
+import { isValidSessionId, PathGuard } from './path-guard.ts'
 import type { CollaborationFs } from './types.ts'
 import type { RoleDuty, SessionBinding, SessionKind } from './role-duty.ts'
 import type { RoleCatalogCache } from './roles.ts'
@@ -54,15 +54,7 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-/** sessionId 合法性：非空、不含路径分隔符与空字节（文件名只用 sha256，不拼用户路径）。 */
-export function isValidSessionId(value: unknown): value is string {
-  if (typeof value !== 'string' || value.trim() === '') return false
-  for (const ch of value) {
-    const code = ch.codePointAt(0)!
-    if (code === 47 || code === 92 || code === 0) return false
-  }
-  return true
-}
+export { isValidSessionId } from './path-guard.ts'
 
 /** 规则快照来源哈希（只供人排查，不参与组装比较）。 */
 export interface SessionRulesSources {
@@ -120,8 +112,7 @@ export interface SessionRulesService {
   freezeChild(input: ChildSnapshotInput): Promise<SessionRulesFreezeResult>
   /** 撤销预留 / 派发失败时删除该会话的规则与安全文件（并清进程内状态）。 */
   remove(sessionId: string): Promise<void>
-  /** 角色目录同步缓存：读取当前快照 / 重读（router_role_save 成功后调用）。 */
-  roleCatalog(): ReturnType<RoleCatalogCache['get']>
+  /** 角色目录同步缓存重读（router_role_save / 工作台保存成功后调用）。 */
   refreshRoleCatalog(): ReturnType<RoleCatalogCache['refresh']>
   /** 测试用：等待所有在途懒写完成。 */
   flush(): Promise<void>
@@ -146,6 +137,8 @@ export interface SessionRulesDeps {
   /** 刷新子会话时异步解析完整快照输入（绑定 + 职责 + 父会话）。 */
   resolveChildForRefresh?: (sessionId: string) => Promise<ChildSnapshotInput | undefined>
   now?: () => number
+  /** 启动初始化是否完成（角色迁移/种入 + 手册种入/旧段替换/读盘）；默认 true。未就绪不懒生成/不冻结。 */
+  ready?: () => boolean
   /** 规则快照 / 安全收紧导致最终文本变化（前缀统计用来把变化点归到 rules / safety）。 */
   onRulesTextChanged?: (sessionId: string, change: 'rules' | 'safety') => void
   /** 测试钩子：写入前的机会（便于模拟在途懒写）。 */
@@ -180,16 +173,15 @@ function sessionsDir(dataDir: string): string {
   return join(dataDir, NAMESPACE, SESSIONS_DIR)
 }
 
-function nodeFs(): CollaborationFs {
-  return {
-    mkdirp: async (dir) => { await mkdir(dir, { recursive: true }) },
-    readFile: (p) => readFile(p, 'utf8'),
-    readdir: async () => [],
-    writeFile: (p, content) => writeFile(p, content, 'utf8'),
-    rename: (from, to) => rename(from, to),
-    remove: (p) => rm(p, { force: true }),
-    lstat: (p) => lstat(p),
-  }
+/** 生产用 node:fs/promises 适配器（模块级单实例）。 */
+const NODE_FS: CollaborationFs = {
+  mkdirp: async (dir) => { await mkdir(dir, { recursive: true }) },
+  readFile: (p) => readFile(p, 'utf8'),
+  readdir: async () => [],
+  writeFile: (p, content) => writeFile(p, content, 'utf8'),
+  rename: (from, to) => rename(from, to),
+  remove: (p) => rm(p, { force: true }),
+  lstat: (p) => lstat(p),
 }
 
 /** 同步校验 collaboration/sessions 目录链不得有符号链接（懒生成同步路径兜底）。 */
@@ -379,7 +371,7 @@ async function writeRulesFile(
   options: { overwrite: boolean; kind: 'lazy' | 'refresh' | 'freeze' },
 ): Promise<void> {
   const base = join(deps.dataDir, NAMESPACE)
-  const guard = new PathGuard(nodeFs(), base)
+  const guard = new PathGuard(NODE_FS, base)
   await guard.assertDirectory(sessionsDir(deps.dataDir))
   const target = rulesPath(deps.dataDir, sessionId)
   await guard.assertDirChain(target)
@@ -404,11 +396,31 @@ async function writeRulesFile(
 /** 创建会话级规则服务。 */
 export function createSessionRulesService(deps: SessionRulesDeps): SessionRulesService {
   const now = deps.now ?? (() => Date.now())
+  const isReady = (): boolean => deps.ready?.() ?? true
+  /** 内存状态上限（LRU 近似：每次访问移到末尾，超限淘汰最久未用；磁盘快照仍是事实源）。 */
+  const MAX_STATES = 256
   const states = new Map<string, SessionState>()
   /** 懒生成在途写：同一 sessionId 只开一份。 */
   const lazyWrites = new Map<string, Promise<void>>()
-  /** 刷新串行队列（按 sessionId）：刷新不跳过、不与懒生成共用「正在写就返回」的锁。 */
-  const refreshChains = new Map<string, Promise<unknown>>()
+  /** 同一会话的全部写（懒写 / 刷新 / 冻结 / 删除）共用一条串行队列：刷新永远排在已入队的懒写之后。 */
+  const writeChains = new Map<string, Promise<unknown>>()
+  const getState = (sessionId: string): SessionState | undefined => {
+    const state = states.get(sessionId)
+    if (state !== undefined) {
+      states.delete(sessionId)
+      states.set(sessionId, state)
+    }
+    return state
+  }
+  const setState = (sessionId: string, state: SessionState): void => {
+    states.delete(sessionId)
+    states.set(sessionId, state)
+    while (states.size > MAX_STATES) {
+      const oldest = states.keys().next().value as string | undefined
+      if (oldest === undefined || oldest === sessionId) break
+      states.delete(oldest)
+    }
+  }
   /** 以内存状态为准的最近已知能否写入安全文件（失败只告警）。 */
   const warn = (what: string, error: unknown): void => {
     console.warn(`[dsh-router] ${what}:`, errorText(error))
@@ -470,17 +482,28 @@ export function createSessionRulesService(deps: SessionRulesDeps): SessionRulesS
     })
   }
 
+  function enqueueWrite<T>(sessionId: string, task: () => Promise<T>): Promise<T> {
+    const previous = writeChains.get(sessionId) ?? Promise.resolve()
+    const run = previous.then(task, task)
+    const tail = run.then(() => undefined, () => undefined)
+    writeChains.set(sessionId, tail)
+    void tail.finally(() => {
+      if (writeChains.get(sessionId) === tail) writeChains.delete(sessionId)
+    })
+    return run
+  }
+
   function startLazyWrite(sessionId: string, file: SessionRulesFile): Promise<void> {
     const existing = lazyWrites.get(sessionId)
     if (existing !== undefined) return existing
     let run: Promise<void>
-    run = (async () => {
+    run = enqueueWrite(sessionId, async () => {
       try {
         await writeRulesFile(deps, sessionId, file, { overwrite: false, kind: 'lazy' })
       } catch (error) {
         warn('session rules lazy write failed', error)
       }
-    })().finally(() => {
+    }).finally(() => {
       if (lazyWrites.get(sessionId) === run) lazyWrites.delete(sessionId)
     })
     lazyWrites.set(sessionId, run)
@@ -520,18 +543,21 @@ export function createSessionRulesService(deps: SessionRulesDeps): SessionRulesS
   function textFor(sessionId: string): string {
     try {
       if (!isValidSessionId(sessionId)) return unavailableRulesText(deps.dataDir)
-      let state = states.get(sessionId)
+      let state = getState(sessionId)
       if (state === undefined) {
         const file = readRulesFileSync(deps.dataDir, sessionId)
         if (file !== undefined) {
           state = stateFromSnapshot(file, readSafetyFileSync(deps.dataDir, sessionId))
-          states.set(sessionId, state)
+          setState(sessionId, state)
         } else {
+          // 启动初始化未完成（角色迁移/种入、手册种入/旧段替换/读盘）时不懒生成、不落盘快照，
+          // 先返回固定常量；就绪后下一次组装再生成完整快照并冻结（避免把空目录/默认手册永久冻进去）。
+          if (!isReady()) return unavailableRulesText(deps.dataDir)
           const kind = deps.kindOf?.(sessionId)
           if (kind === 'root') {
             const generated = buildRootFile(sessionId)
             state = stateFromSnapshot(generated, { adoptedIds: [], text: '' })
-            states.set(sessionId, state)
+            setState(sessionId, state)
             void startLazyWrite(sessionId, generated)
           } else if (kind === 'child') {
             const binding = deps.bindingOf?.(sessionId)
@@ -548,7 +574,7 @@ export function createSessionRulesService(deps: SessionRulesDeps): SessionRulesS
               description: duty.description,
             })
             state = stateFromSnapshot(generated, { adoptedIds: [], text: '' })
-            states.set(sessionId, state)
+            setState(sessionId, state)
             void startLazyWrite(sessionId, generated)
           } else {
             return unavailableRulesText(deps.dataDir)
@@ -558,31 +584,21 @@ export function createSessionRulesService(deps: SessionRulesDeps): SessionRulesS
       return applySecurity(state, sessionId)
     } catch (error) {
       warn('session rules text failed', error)
-      return states.get(sessionId)?.finalText ?? unavailableRulesText(deps.dataDir)
+      return getState(sessionId)?.finalText ?? unavailableRulesText(deps.dataDir)
     }
-  }
-
-  function enqueueRefresh<T>(sessionId: string, task: () => Promise<T>): Promise<T> {
-    const previous = refreshChains.get(sessionId) ?? Promise.resolve()
-    const run = previous.then(task, task)
-    const tail = run.then(() => undefined, () => undefined)
-    refreshChains.set(sessionId, tail)
-    void tail.finally(() => {
-      if (refreshChains.get(sessionId) === tail) refreshChains.delete(sessionId)
-    })
-    return run
   }
 
   async function refresh(sessionId: string): Promise<SessionRulesRefreshResult> {
     if (!isValidSessionId(sessionId)) {
       return { ok: false, code: 'INVALID_INPUT', message: 'sessionId 必须是非空字符串，且不含路径分隔符或空字节' }
     }
-    return enqueueRefresh(sessionId, async () => {
+    if (!isReady()) {
+      return { ok: false, code: 'IO_ERROR', message: '启动初始化尚未完成，暂不能刷新规则快照，请稍后重试' }
+    }
+    return enqueueWrite(sessionId, async () => {
       try {
-        const pending = lazyWrites.get(sessionId)
-        if (pending !== undefined) await pending.catch(() => {})
         const previousHash = readRulesFileSync(deps.dataDir, sessionId)?.contentHash
-        const previousFinal = states.get(sessionId)?.finalText
+        const previousFinal = getState(sessionId)?.finalText
         const kind = deps.kindOf?.(sessionId) ?? 'unknown'
         let file: SessionRulesFile
         if (kind === 'child') {
@@ -614,9 +630,9 @@ export function createSessionRulesService(deps: SessionRulesDeps): SessionRulesS
         if (readBack === undefined || readBack.sessionId !== sessionId || readBack.text !== file.text || sha256(readBack.text) !== file.contentHash) {
           return { ok: false, code: 'IO_ERROR', message: '规则快照落盘后校验失败：读回内容与写入不一致' }
         }
-        const safety = states.get(sessionId)?.safety ?? readSafetyFileSync(deps.dataDir, sessionId)
-        states.set(sessionId, stateFromSnapshot(file, safety))
-        const nextFinal = states.get(sessionId)!.finalText
+        const safety = getState(sessionId)?.safety ?? readSafetyFileSync(deps.dataDir, sessionId)
+        setState(sessionId, stateFromSnapshot(file, safety))
+        const nextFinal = getState(sessionId)!.finalText
         if (previousFinal !== undefined && previousFinal !== nextFinal) {
           try { deps.onRulesTextChanged?.(sessionId, 'rules') } catch { /* 统计回调失败不影响刷新结果 */ }
         }
@@ -632,40 +648,44 @@ export function createSessionRulesService(deps: SessionRulesDeps): SessionRulesS
   }
 
   async function freezeRoot(sessionId: string): Promise<SessionRulesFreezeResult> {
-    try {
-      if (!isValidSessionId(sessionId)) return { ok: false, message: 'sessionId 非法' }
-      const pending = lazyWrites.get(sessionId)
-      if (pending !== undefined) await pending.catch(() => {})
-      const file = buildRootFile(sessionId)
-      await writeRulesFile(deps, sessionId, file, { overwrite: true, kind: 'freeze' })
-      const safety = states.get(sessionId)?.safety ?? readSafetyFileSync(deps.dataDir, sessionId)
-      states.set(sessionId, stateFromSnapshot(file, safety))
-      return { ok: true, contentHash: file.contentHash }
-    } catch (error) {
-      return { ok: false, message: `冻结根会话规则快照失败：${errorText(error)}` }
-    }
+    if (!isValidSessionId(sessionId)) return { ok: false, message: 'sessionId 非法' }
+    if (!isReady()) return { ok: false, message: '启动初始化尚未完成，暂不冻结根会话规则快照（就绪后按懒生成补齐）' }
+    return enqueueWrite(sessionId, async () => {
+      try {
+        const file = buildRootFile(sessionId)
+        await writeRulesFile(deps, sessionId, file, { overwrite: true, kind: 'freeze' })
+        const safety = getState(sessionId)?.safety ?? readSafetyFileSync(deps.dataDir, sessionId)
+        setState(sessionId, stateFromSnapshot(file, safety))
+        return { ok: true, contentHash: file.contentHash }
+      } catch (error) {
+        return { ok: false, message: `冻结根会话规则快照失败：${errorText(error)}` }
+      }
+    })
   }
 
   async function freezeChild(input: ChildSnapshotInput): Promise<SessionRulesFreezeResult> {
-    try {
-      if (!isValidSessionId(input.sessionId)) return { ok: false, message: 'sessionId 非法' }
-      const file = buildChildFile(input)
-      await writeRulesFile(deps, input.sessionId, file, { overwrite: true, kind: 'freeze' })
-      states.set(input.sessionId, stateFromSnapshot(file, { adoptedIds: [], text: '' }))
-      return { ok: true, contentHash: file.contentHash }
-    } catch (error) {
-      return { ok: false, message: `冻结子会话规则快照失败：${errorText(error)}` }
-    }
+    if (!isValidSessionId(input.sessionId)) return { ok: false, message: 'sessionId 非法' }
+    // 子会话快照只含本次职责/绑定，不依赖角色目录与手册缓存，启动初始化期间也可安全冻结。
+    return enqueueWrite(input.sessionId, async () => {
+      try {
+        const file = buildChildFile(input)
+        await writeRulesFile(deps, input.sessionId, file, { overwrite: true, kind: 'freeze' })
+        setState(input.sessionId, stateFromSnapshot(file, { adoptedIds: [], text: '' }))
+        return { ok: true, contentHash: file.contentHash }
+      } catch (error) {
+        return { ok: false, message: `冻结子会话规则快照失败：${errorText(error)}` }
+      }
+    })
   }
 
   async function remove(sessionId: string): Promise<void> {
     if (!isValidSessionId(sessionId)) return
     states.delete(sessionId)
-    const pending = lazyWrites.get(sessionId)
-    if (pending !== undefined) await pending.catch(() => {})
     try {
-      await rm(rulesPath(deps.dataDir, sessionId), { force: true })
-      await rm(safetyPath(deps.dataDir, sessionId), { force: true })
+      await enqueueWrite(sessionId, async () => {
+        await rm(rulesPath(deps.dataDir, sessionId), { force: true })
+        await rm(safetyPath(deps.dataDir, sessionId), { force: true })
+      })
     } catch (error) {
       warn('session rules remove failed', error)
     }
@@ -677,10 +697,10 @@ export function createSessionRulesService(deps: SessionRulesDeps): SessionRulesS
     freezeRoot,
     freezeChild,
     remove,
-    roleCatalog: () => deps.roleCatalog.get(),
     refreshRoleCatalog: () => deps.roleCatalog.refresh(),
     async flush() {
       await Promise.all([...lazyWrites.values()].map((task) => task.catch(() => {})))
+      await Promise.all([...writeChains.values()].map((task) => task.catch(() => {})))
     },
   }
 }

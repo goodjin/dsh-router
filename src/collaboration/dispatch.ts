@@ -413,6 +413,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
             description: '只有异常才出现：分工记录没写上、级别退让、熔断/目录/额度跳过、标题没改成、绑定回退等',
             properties: {
               recordError: { type: 'string' },
+              levelNote: { type: 'string', description: '级别退让 / 忽略额度时的简短说明（正常成功不带）' },
               dutyBinding: {
                 type: 'object',
                 additionalProperties: false,
@@ -1091,6 +1092,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         }
       }
       if (levelInfo.fallback !== undefined) diagnostics.levelFallback = levelInfo.fallback
+      if (levelInfo.fallback !== undefined || ignoreQuota) diagnostics.levelNote = levelInfo.note
       if (titleStatus !== undefined && titleStatus.applied !== true) diagnostics.titleStatus = titleStatus
       if (reservedChildId === undefined && duties !== undefined) {
         diagnostics.dutyBinding = {

@@ -44,19 +44,17 @@ const BACKUP_PREFIX = 'roles.bak-'
 
 let tmpSeq = 0
 
-/** 生产用 node:fs/promises 适配器。 */
-function nodeFs(): CollaborationFs {
-  return {
-    mkdirp: async (dir) => {
-      await mkdir(dir, { recursive: true })
-    },
-    readFile: (p) => readFile(p, 'utf8'),
-    readdir: (p) => readdir(p, { withFileTypes: false }),
-    writeFile: (p, content) => writeFile(p, content, 'utf8'),
-    rename: (from, to) => rename(from, to),
-    remove: (p) => rm(p, { force: true }),
-    lstat: (p) => lstat(p),
-  }
+/** 生产用 node:fs/promises 适配器（模块级单实例，不每次调用重建）。 */
+const NODE_FS: CollaborationFs = {
+  mkdirp: async (dir) => {
+    await mkdir(dir, { recursive: true })
+  },
+  readFile: (p) => readFile(p, 'utf8'),
+  readdir: (p) => readdir(p, { withFileTypes: false }),
+  writeFile: (p, content) => writeFile(p, content, 'utf8'),
+  rename: (from, to) => rename(from, to),
+  remove: (p) => rm(p, { force: true }),
+  lstat: (p) => lstat(p),
 }
 
 function isEnoent(error: unknown): boolean {
@@ -139,7 +137,7 @@ function toTemplate(file: RoleFile): RoleTemplate {
 export function createRoleStore(dataDir: string, deps: RoleStoreDeps = {}): RoleStore {
   const base = join(dataDir, NAMESPACE)
   const rolesDir = join(base, 'roles')
-  const fs = deps.fs ?? nodeFs()
+  const fs = deps.fs ?? NODE_FS
   const now = deps.now ?? (() => Date.now())
   const guard = new PathGuard(fs, base)
 

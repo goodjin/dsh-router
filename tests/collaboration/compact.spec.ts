@@ -11,6 +11,7 @@ import {
   buildCompactTool,
   estimateCjk4,
   findCompactRange,
+  openTurnOf,
   renderTaskListCheckpoint,
   SUMMARY_CLOSE_TAG,
   SUMMARY_OPEN_TAG,
@@ -29,17 +30,28 @@ const SURFACE_TYPES = new Set(['system/message', 'user/message', 'assistant/mess
 const BIG = '长内容'.repeat(2000)
 
 function makeSession(layout: Array<{ type: string; checkpoint?: boolean; text?: string }>): SessionFace & { appended: Array<{ type: string; data: unknown; opts: unknown }> } {
-  const events: SessionEventLike[] = layout.map((item, index) => ({
-    seq: index + 1,
-    type: item.type,
-    data: item.type === 'user/message' && item.checkpoint === true
-      ? { content: [{ type: 'text', text: item.text ?? 'cp' }], source: { kind: 'compact-checkpoint', compactionId: 'c' } }
-      : item.type === 'user/message'
-        ? { content: [{ type: 'text', text: item.text ?? 'm' }], source: { kind: 'user' } }
-        : item.text !== undefined
-          ? { content: [{ type: 'text', text: item.text }] }
-          : {},
-  }))
+  let nextTurn = 0
+  let openTurn: number | null = null
+  const events: SessionEventLike[] = layout.map((item, index) => {
+    let data: unknown
+    if (item.type === 'turn/start') {
+      nextTurn += 1
+      openTurn = nextTurn
+      data = { turn: openTurn }
+    } else if (item.type === 'turn/end') {
+      data = { turn: openTurn ?? nextTurn }
+      openTurn = null
+    } else if (item.type === 'user/message' && item.checkpoint === true) {
+      data = { content: [{ type: 'text', text: item.text ?? 'cp' }], source: { kind: 'compact-checkpoint', compactionId: 'c' } }
+    } else if (item.type === 'user/message') {
+      data = { content: [{ type: 'text', text: item.text ?? 'm' }], source: { kind: 'user' } }
+    } else if (item.text !== undefined) {
+      data = { content: [{ type: 'text', text: item.text }] }
+    } else {
+      data = {}
+    }
+    return { seq: index + 1, type: item.type, data }
+  })
   const nodes = events.filter((e) => SURFACE_TYPES.has(e.type)).map((e) => e.seq)
   const appended: Array<{ type: string; data: unknown; opts: unknown }> = []
   let nextSeq = events.length + 1
@@ -250,8 +262,8 @@ describe('tool_lands_handoff — compactionId / 50% 门槛 / 模板', () => {
     expect(s.appended.map((a) => a.type)).toEqual(['compaction/start', 'user/message', 'compaction/end'])
     expect(s.appended.some((a) => a.type === 'compaction/summary')).toBe(false)
     // 0.3 事件体必带同一个 compactionId
-    expect(s.appended[0]!.data).toEqual({ turn: null, compactionId: '11111111-1111-4111-8111-111111111111' })
-    expect(s.appended[2]!.data).toEqual({ turn: null, compactionId: '11111111-1111-4111-8111-111111111111' })
+    expect(s.appended[0]!.data).toEqual({ turn: 3, compactionId: '11111111-1111-4111-8111-111111111111' })
+    expect(s.appended[2]!.data).toEqual({ turn: 3, compactionId: '11111111-1111-4111-8111-111111111111' })
     expect(s.appended[0]!.opts).toEqual({ surfaceOp: 'append' })
     expect(s.appended[1]!.opts).toEqual({ surfaceOp: { op: 'replace', startSeq: 4, endSeq: 8 }, sourceEventSeqs: [4, 7, 8] })
     const data = s.appended[1]!.data as { content: Array<{ text: string }>; source: unknown }
@@ -347,6 +359,101 @@ describe('tool_lands_handoff — compactionId / 50% 门槛 / 模板', () => {
     expect(s.appended[1]!.opts).toEqual({ surfaceOp: { op: 'replace', startSeq: 2, endSeq: 6 }, sourceEventSeqs: [2, 3, 5, 6] })
   })
 
+  it('openTurnOf：取最后一个未配对 turn/start 的 turn 号；全闭合 / 无 turn → null', () => {
+    expect(openTurnOf(makeSession([{ type: 'turn/start' }, { type: 'user/message' }]))).toBe(1)
+    expect(openTurnOf(makeSession([{ type: 'turn/start' }, { type: 'user/message' }, { type: 'turn/end' }]))).toBeNull()
+    expect(openTurnOf(makeSession([{ type: 'turn/start' }, { type: 'turn/end' }, { type: 'turn/start' }, { type: 'user/message' }]))).toBe(2)
+    expect(openTurnOf(makeSession([{ type: 'user/message' }]))).toBeNull()
+  })
+
+  it('无 open turn 时 compaction/start 与 end 写 turn:null', async () => {
+    const { records } = await makeDeps()
+    const s = makeSession([
+      { type: 'system/message' }, { type: 'turn/start' }, { type: 'user/message' },
+      { type: 'assistant/message', text: BIG }, { type: 'turn/end' },
+      { type: 'turn/start' }, { type: 'user/message' }, { type: 'turn/end' },
+      { type: 'user/message' }, { type: 'assistant/message' },
+    ])
+    const tool = buildCompactTool({ records, uuid: () => 'u', balancedBefore: alwaysBalanced })
+    const result = (await tool.execute({ rootSessionId: 'root-1' }, EXEC(s))) as Record<string, unknown>
+    expect(result.compacted).toBe(true)
+    expect(s.appended[0]!.data).toMatchObject({ turn: null, compactionId: 'u' })
+    expect(s.appended[2]!.data).toMatchObject({ turn: null, compactionId: 'u' })
+  })
+
+  it('50% 门槛（真实中文样本）：明显变短才通过；只差一点拒绝；被遮段按渲染文本估，不把事件元数据算进分母', async () => {
+    const { records } = await makeDeps()
+    const tasks = await records.list('root-1', { kind: 'task' })
+    const lines = tasks.map((task) => ({
+      taskId: task.taskId,
+      title: task.title,
+      workLabel: task.workLabel ?? '未标注',
+      parentTaskId: task.parentRecordId,
+      createdAt: task.createdAt,
+      sessions: task.title === '主任务' ? [{ label: '执行者', sessionId: 'c-1' }] : [],
+      latestReportTitle: task.title === '主任务' ? '最近报告' : undefined,
+    }))
+    const handoff = renderTaskListCheckpoint({ tasks: lines, notes: [], rootSessionId: 'root-1' })
+    const after = estimateCjk4(handoff)
+
+    // 明显变短：被遮段是交接单的 3 倍以上 → 缩减 > 50%，通过。
+    const long = makeSession([
+      { type: 'system/message' }, { type: 'turn/start' }, { type: 'user/message' },
+      { type: 'assistant/message', text: '这是较早的对话内容，'.repeat(Math.ceil((after * 3) / 10)) }, { type: 'turn/end' },
+      { type: 'turn/start' }, { type: 'user/message' }, { type: 'tool/call' },
+    ])
+    const okTool = buildCompactTool({ records, uuid: () => 'u', balancedBefore: alwaysBalanced })
+    const ok = (await okTool.execute({ rootSessionId: 'root-1' }, EXEC(long))) as Record<string, unknown>
+    expect(ok).toMatchObject({ compacted: true, estimate: 'cjk-4' })
+
+    // 只差一点：被遮段只比交接单长约 20% → 缩减约 17% < 50%，拒绝且不写任何事件。
+    const near = makeSession([
+      { type: 'system/message' }, { type: 'turn/start' }, { type: 'user/message' },
+      { type: 'assistant/message', text: '字'.repeat(Math.ceil(after * 1.2)) }, { type: 'turn/end' },
+      { type: 'turn/start' }, { type: 'user/message' }, { type: 'tool/call' },
+    ])
+    const nearTool = buildCompactTool({ records, uuid: () => 'u', balancedBefore: alwaysBalanced })
+    const rejected = (await nearTool.execute({ rootSessionId: 'root-1' }, EXEC(near))) as Record<string, unknown>
+    expect(rejected.compacted).toBe(false)
+    expect(rejected.estimatedReduction as number).toBeLessThan(0.5)
+    expect(near.appended).toHaveLength(0)
+
+    // 分母按 deriveEventMessage 的渲染文本估：事件 data 里塞进巨量元数据也不该把分母撑大。
+    const withDerived = makeSession([
+      { type: 'system/message' }, { type: 'turn/start' }, { type: 'user/message' },
+      { type: 'assistant/message', text: '短' }, { type: 'turn/end' },
+      { type: 'turn/start' }, { type: 'user/message' }, { type: 'tool/call' },
+    ])
+    ;(withDerived as unknown as { deriveEventMessage: (event: SessionEventLike) => unknown }).deriveEventMessage = (event) => {
+      if (event.type === 'assistant/message') return { content: [{ type: 'text', text: '短' }] }
+      return event.data
+    }
+    // 给被遮的 assistant 事件塞入巨大事件元数据（旧 JSON 估算会算进去，渲染文本估算不算）。
+    const ev = withDerived.events.find((item) => item.type === 'assistant/message')!
+    ;(ev.data as Record<string, unknown>).stream = [{ delta: '元'.repeat(5000) }]
+    const derivedTool = buildCompactTool({ records, uuid: () => 'u', balancedBefore: alwaysBalanced })
+    const derived = (await derivedTool.execute({ rootSessionId: 'root-1' }, EXEC(withDerived))) as Record<string, unknown>
+    expect(derived.compacted).toBe(false)
+  })
+
+  it('自交接登记 compactionId 回调（在 append start 之前）', async () => {
+    const { records } = await makeDeps()
+    const s = makeSession([
+      { type: 'system/message' }, { type: 'turn/start' }, { type: 'user/message' },
+      { type: 'assistant/message', text: BIG }, { type: 'turn/end' },
+      { type: 'turn/start' }, { type: 'user/message' }, { type: 'tool/call' },
+    ])
+    const calls: Array<{ sessionId: string | undefined; id: string; appended: number }> = []
+    const tool = buildCompactTool({
+      records,
+      uuid: () => 'u-self',
+      balancedBefore: alwaysBalanced,
+      onSelfCompaction: (sessionId, id) => { calls.push({ sessionId, id, appended: s.appended.length }) },
+    })
+    await tool.execute({ rootSessionId: 'root-1' }, EXEC(s))
+    expect(calls).toEqual([{ sessionId: undefined, id: 'u-self', appended: 0 }])
+  })
+
   it('参数校验：坏参数 → INVALID_INPUT，不写事件', async () => {
     const { records } = await makeDeps()
     const tool = buildCompactTool({ records, uuid: () => 'u', balancedBefore: alwaysBalanced })
@@ -405,8 +512,8 @@ describe('tool_noop_and_failures', () => {
     }) as typeof s.append
     await expect(tool.execute({ rootSessionId: 'root-1' }, EXEC(s))).rejects.toMatchObject({ code: 'IO_ERROR' })
     expect(s.appended.map((a) => a.type)).toEqual(['compaction/start', 'compaction/end'])
-    expect(s.appended[0]!.data).toMatchObject({ turn: null, compactionId: 'u' })
-    expect(s.appended[1]!.data).toMatchObject({ turn: null, compactionId: 'u', error: 'surface changed' })
+    expect(s.appended[0]!.data).toMatchObject({ turn: 2, compactionId: 'u' })
+    expect(s.appended[1]!.data).toMatchObject({ turn: 2, compactionId: 'u', error: 'surface changed' })
     expect(count).toBe(3)
   })
 })

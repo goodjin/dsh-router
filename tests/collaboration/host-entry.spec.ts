@@ -10,9 +10,11 @@
  *  - 宿主根服务行：裸包名、提供 routerCollaboration、不再 require 旧宿主服务、不注册旧路由。
  */
 
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 
 import { apply as entryApply, name as entryName, inject as entryInject, QUOTA_REFRESH_EFFECT_LABEL } from '../../src/entry.ts'
@@ -21,6 +23,7 @@ import { apply as contextApply, name as contextName, inject as contextInject, Co
 import { COLLABORATION_TOOL_NAMES } from '../../src/collaboration/tools.ts'
 import { PRESET_ROLE_TEMPLATES } from '../../src/collaboration/preset-roles.ts'
 import { createCollaborationRuntime } from '../../src/collaboration/runtime.ts'
+import { unavailableRulesText } from '../../src/collaboration/context.ts'
 import type { ToolDefinition } from '../../src/collaboration/tools.ts'
 
 /** 记录型假 tools 面：capture register 定义与其注销器。 */
@@ -222,6 +225,39 @@ describe('entry 预置角色种入（seedPresetRoles 接线）', () => {
     await new Promise((resolve) => { setTimeout(resolve, 50) })
     const again = (await second.face().roles.list()).map((r) => r.name)
     expect(again).toEqual(expected)
+  })
+})
+
+describe('entry 启动就绪门槛（B-1 / D3）', () => {
+  it('启动初始化未完成时不冻结空角色目录/默认手册；就绪后懒生成完整目录与盘上手册', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'router-entry-ready-'))
+    seededRoots.push(dir)
+    await mkdir(join(dir, 'collaboration', 'prompts'), { recursive: true })
+    await writeFile(join(dir, 'collaboration', 'prompts', 'router.md'), '## Router 手册\n用户改过的手册 CUSTOM_HANDBOOK', 'utf8')
+    const provided: Array<[string, unknown]> = []
+    const ctx = {
+      provide(name: string, value: unknown) { provided.push([name, value]); return () => {} },
+      effect: () => () => {},
+    }
+    entryApply(ctx, { dataDir: dir })
+    const face = provided.find(([n]) => n === 'routerCollaboration')![1] as {
+      sessionRules: { textFor(id: string): string; flush(): Promise<void> }
+    }
+    const sha = createHash('sha256').update('root-ready').digest('hex')
+    const rulesFile = join(dir, 'collaboration', 'sessions', `${sha}.rules.json`)
+    // 紧接 apply 的同步一拍：启动链（角色迁移/种入、手册种入/替换/读盘）尚未完成 → 固定常量、不落盘。
+    expect(face.sessionRules.textFor('root-ready')).toBe(unavailableRulesText(dir))
+    expect(() => { readFileSync(rulesFile) }).toThrow()
+    // 等启动链完成：下一次组装生成完整快照（含种子角色 + 盘上用户手册），且落盘。
+    await waitUntil(async () => {
+      const text = face.sessionRules.textFor('root-ready')
+      return text.includes('执行者') && text.includes('CUSTOM_HANDBOOK')
+    }, 3000)
+    await face.sessionRules.flush()
+    const parsed = JSON.parse(await readFile(rulesFile, 'utf8')) as { text: string }
+    expect(parsed.text).toContain('执行者')
+    expect(parsed.text).toContain('CUSTOM_HANDBOOK')
+    expect(parsed.text).not.toContain('暂无角色模板')
   })
 })
 

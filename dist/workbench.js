@@ -16,6 +16,18 @@ var CollaborationError = class extends Error {
 };
 
 //#endregion
+//#region src/collaboration/path-guard.ts
+/** 会话 ID 合法性（规则快照 / 前缀统计 / 刷新与统计路由共用）：非空、不含路径分隔符与空字节。 */
+function isValidSessionId(value) {
+	if (typeof value !== "string" || value.trim() === "") return false;
+	for (const ch of value) {
+		const code = ch.codePointAt(0);
+		if (code === 47 || code === 92 || code === 0) return false;
+	}
+	return true;
+}
+
+//#endregion
 //#region src/collaboration/records.ts
 const RECORD_KINDS = new Set([
 	"task",
@@ -1008,7 +1020,7 @@ function registerCollaborationRoutes(ctx, deps) {
 	*/
 	handle(COLLABORATION_SESSION_RULES_REFRESH_PATH, ["POST"], async (request) => {
 		const sessionId = (await parseJsonObject(request)).sessionId;
-		if (typeof sessionId !== "string" || sessionId.trim() === "" || /[/\\\0]/.test(sessionId)) return {
+		if (!isValidSessionId(sessionId)) return {
 			status: 400,
 			body: JSON.stringify({
 				ok: false,
@@ -1049,7 +1061,7 @@ function registerCollaborationRoutes(ctx, deps) {
 	/** 前缀一致性与缓存统计累计（GET ?sessionId=）：只返回数字、变化点计数与工具表哈希/字节，不含原文。 */
 	handle(COLLABORATION_PREFIX_STATS_PATH, ["GET"], async (request) => {
 		const sessionId = new URL(request.url ?? "/", "http://localhost").searchParams.get("sessionId") ?? "";
-		if (sessionId.trim() === "" || /[/\\\0]/.test(sessionId)) throw new CollaborationError("INVALID_INPUT", "sessionId 查询参数必填，且不得含路径分隔符或空字节");
+		if (!isValidSessionId(sessionId)) throw new CollaborationError("INVALID_INPUT", "sessionId 查询参数必填，且不得含路径分隔符或空字节");
 		if (deps.prefixStats === void 0) throw new CollaborationError("IO_ERROR", "前缀统计服务不可用");
 		return {
 			status: 200,

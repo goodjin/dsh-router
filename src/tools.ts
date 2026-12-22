@@ -44,8 +44,11 @@ interface ToolsContext {
     roles: Parameters<typeof buildCollaborationTools>[0]['roles']
     /** 会话级规则快照服务（共享单实例）；缺席时派发/分流不写快照（留给懒生成）。 */
     sessionRules?: Parameters<typeof buildCollaborationTools>[0]['sessionRules']
-    /** 前缀统计（共享单实例）：自交接因 <50% 被拒计数。 */
-    prefixStats?: { noteSelfHandoffRejected(sessionId: string | undefined): void }
+    /** 前缀统计（共享单实例）：自交接因 <50% 被拒与 compactionId 登记。 */
+    prefixStats?: {
+      noteSelfHandoffRejected(sessionId: string | undefined): void
+      noteSelfCompactionId(sessionId: string | undefined, compactionId: string): void
+    }
     /** 本次入口 apply 的子会话候选游标；缺席时派发不登记自动切换。 */
     childModelRuns?: Map<string, ChildModelRun>
     /** 派发起点随机源（共享单实例）：混入单调计数 + 时间戳 + Math.random。 */
@@ -144,6 +147,7 @@ export function apply(ctx: ToolsContext): () => void {
     subagents: ctx.subagents,
     sessionRules: ctx.routerCollaboration.sessionRules,
     onBelowThresholdRejected: (sessionId) => { ctx.routerCollaboration.prefixStats?.noteSelfHandoffRejected(sessionId) },
+    onSelfCompaction: (sessionId, compactionId) => { ctx.routerCollaboration.prefixStats?.noteSelfCompactionId(sessionId, compactionId) },
     tokenMeter: () => tokenMeterFace,
     childModelRuns: ctx.routerCollaboration.childModelRuns,
     roleDuties: (() => {

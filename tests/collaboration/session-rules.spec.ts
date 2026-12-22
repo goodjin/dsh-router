@@ -42,6 +42,7 @@ const securityFile = (dir: string): string => join(dir, 'collaboration', 'securi
 
 function makeService(dir: string, options: {
   handbook?: () => string
+  ready?: () => boolean
   kindOf?: (sessionId: string) => 'root' | 'child' | 'unknown'
   resolveChildForRefresh?: (sessionId: string) => Promise<{
     sessionId: string; rootSessionId: string; parentSessionId?: string; taskId: string; roleName: string; description: string
@@ -51,6 +52,7 @@ function makeService(dir: string, options: {
   return createSessionRulesService({
     dataDir: dir,
     handbook: options.handbook ?? (() => '## Router 手册\n手册正文 v1'),
+    ready: options.ready,
     roleCatalog: createRoleCatalogCache(dir),
     kindOf: options.kindOf ?? (() => 'root'),
     resolveChildForRefresh: options.resolveChildForRefresh,
@@ -382,10 +384,9 @@ describe('同步角色目录缓存', () => {
     expect(refreshed.entries.map((entry) => entry.name)).toEqual(['调研员'])
   })
 
-  it('sessionRules.roleCatalog / refreshRoleCatalog 走同一缓存', async () => {
+  it('sessionRules.refreshRoleCatalog 重读同步缓存', async () => {
     const dir = await tempDir('router-rolesync-service-')
     const service = makeService(dir)
-    expect(service.roleCatalog().status).toBe('ok')
     const roles = createRoleStore(dir)
     await roles.save({ name: '评审员', description: '对照验收条件逐条检查。' })
     const refreshed = service.refreshRoleCatalog()
@@ -423,5 +424,98 @@ describe('onRulesTextChanged — 刷新 / 安全收紧通知前缀统计', () =>
     await writeSecurity(dir, { revokedToolNames: [], notices: [] })
     service.textFor('root-1')
     expect(changes).toHaveLength(2)
+  })
+})
+
+describe('启动就绪门槛（B-1 / D3）', () => {
+  it('未就绪不懒生成/不落盘/不冻结，返回固定常量；就绪后生成完整目录与盘上手册', async () => {
+    const dir = await tempDir('router-rules-ready-')
+    let ready = false
+    let handbook = '## Router 手册\n内置默认（尚未读盘）'
+    const cache = createRoleCatalogCache(dir)
+    const service = createSessionRulesService({
+      dataDir: dir,
+      ready: () => ready,
+      handbook: () => handbook,
+      roleCatalog: cache,
+      kindOf: () => 'root',
+    })
+    // 启动初始化未完成（角色未种入、手册未读盘）：不生成、不落盘、返回固定常量。
+    expect(service.textFor('root-1')).toBe(unavailableRulesText(dir))
+    expect(existsSync(rulesFile(dir, 'root-1'))).toBe(false)
+    expect(await service.freezeRoot('root-1')).toMatchObject({ ok: false })
+    expect((await service.refresh('root-1')).ok).toBe(false)
+    expect(existsSync(rulesFile(dir, 'root-1'))).toBe(false)
+
+    // 模拟启动链写入种子角色与用户手册，但门槛仍未放开：仍不冻结空/旧内容。
+    const roles = createRoleStore(dir)
+    await roles.save({ name: '执行者', description: '按分工完成改动并自检。' })
+    handbook = '## Router 手册\n用户改过的手册正文'
+    cache.refresh() // 启动链在种入完成后同步重读角色目录
+    expect(service.textFor('root-1')).toBe(unavailableRulesText(dir))
+    expect(existsSync(rulesFile(dir, 'root-1'))).toBe(false)
+
+    // 就绪后：下一次组装生成完整快照并落盘（含完整角色目录与盘上手册）。
+    ready = true
+    const text = service.textFor('root-1')
+    expect(text).toContain('执行者')
+    expect(text).toContain('用户改过的手册正文')
+    await service.flush()
+    const parsed = parseRulesFile(await readFile(rulesFile(dir, 'root-1'), 'utf8'))!
+    expect(parsed.text).toContain('执行者')
+    expect(parsed.text).toContain('用户改过的手册正文')
+    expect(service.textFor('root-1')).toBe(parsed.text)
+  })
+})
+
+describe('写队列串行（刷新 / 懒写 / 冻结）', () => {
+  it('刷新先入队、期间 textFor 触发懒写：刷新最后落盘且读回一致（懒写不覆盖新快照）', async () => {
+    const dir = await tempDir('router-rules-race-')
+    let handbook = '## Router 手册\n手册 v1'
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    let refreshStarted!: () => void
+    const started = new Promise<void>((resolve) => { refreshStarted = resolve })
+    let lazyAttempts = 0
+    const service = makeService(dir, {
+      handbook: () => handbook,
+      hooks: {
+        beforeWrite: async (_target, kind) => {
+          if (kind === 'refresh') {
+            refreshStarted()
+            await gate
+          } else if (kind === 'lazy') {
+            lazyAttempts += 1
+          }
+        },
+      },
+    })
+    handbook = '## Router 手册\n手册 v2'
+    const refreshPromise = service.refresh('root-1')
+    await started // 刷新已入队并暂停在写前；此时还没有状态与文件
+    handbook = '## Router 手册\n手册 v3'
+    const during = service.textFor('root-1') // 触发懒写，排在刷新之后
+    expect(during).toContain('手册 v3')
+    release()
+    const result = await refreshPromise
+    expect(result.ok).toBe(true)
+    await service.flush()
+    const parsed = parseRulesFile(await readFile(rulesFile(dir, 'root-1'), 'utf8'))!
+    expect(parsed.text).toContain('手册 v2')
+    expect(parsed.text).not.toContain('手册 v3')
+    expect(result.contentHash).toBe(parsed.contentHash)
+    expect(service.textFor('root-1')).toBe(parsed.text)
+    expect(lazyAttempts).toBe(1) // 懒写排在刷新之后，发现目标已存在直接跳过
+  })
+
+  it('内存状态超过 256 个会话仍正确：淘汰后旧会话从磁盘快照读回，文本一致', async () => {
+    const dir = await tempDir('router-rules-cap-')
+    const service = makeService(dir, { handbook: () => '## Router 手册\n容量测试手册' })
+    const ids = Array.from({ length: 260 }, (_, index) => `root-cap-${index}`)
+    const first = service.textFor(ids[0]!)
+    for (const id of ids.slice(1)) service.textFor(id)
+    await service.flush()
+    expect(service.textFor(ids[0]!)).toBe(first)
+    expect(service.textFor(ids[259]!)).toContain('root-cap-259')
   })
 })
