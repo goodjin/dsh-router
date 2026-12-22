@@ -17,6 +17,7 @@ import {
   COLLABORATION_API_ROLES_PATH,
   COLLABORATION_API_MODELS_PATH,
   COLLABORATION_API_PROMPT_PATH,
+  COLLABORATION_API_DISPATCHED_SESSIONS_PATH,
 } from '../../src/client/collaboration-api.ts'
 import type { RecordQuery, RoleTemplate, SavedRecord, WorkRecord } from '../../src/collaboration/types.ts'
 
@@ -170,5 +171,83 @@ describe('createCollaborationApi — 失败保留不变空数组', () => {
   it('错误体缺 code/message 时退回 HTTP 状态描述（仍有 status）', async () => {
     const api = createCollaborationApi({ fetch: fakeFetch({ status: 503, body: null }) })
     await expect(api.listRoles()).rejects.toMatchObject({ status: 503 })
+  })
+})
+
+
+describe('createCollaborationApi — listDispatchedSessions（树形列表数据源）', () => {
+  it('走 GET /dispatched-sessions，解析 rows/generatedAt/etag，只保留契约字段', async () => {
+    const capture: Call[] = []
+    const api = createCollaborationApi({
+      fetch: async (input, init) => {
+        capture.push({ url: input, init })
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (name: string) => (name.toLowerCase() === 'etag' ? '"abc"' : null) },
+          json: async () => ({
+            rows: [
+              {
+                childSessionId: 'child-1',
+                parentSessionId: 'parent-1',
+                rootSessionId: 'root-1',
+                taskId: 'task-1',
+                roleName: '执行者',
+                workLabel: '进行中',
+                createdAt: 10,
+                updatedAt: 20,
+              },
+              { childSessionId: 'child-2', roleName: '调研员', workLabel: '待处理', createdAt: 11, updatedAt: 21 },
+              { childSessionId: '' },
+            ],
+            generatedAt: 123,
+          }),
+        } as unknown as Response
+      },
+    })
+    const result = await api.listDispatchedSessions()
+    expect(capture[0]!.url).toBe(COLLABORATION_API_DISPATCHED_SESSIONS_PATH)
+    expect((capture[0]!.init?.headers as Record<string, string>)['if-none-match']).toBeUndefined()
+    expect(result.notModified).toBe(false)
+    expect(result.generatedAt).toBe(123)
+    expect(result.etag).toBe('"abc"')
+    expect(result.rows).toEqual([
+      { childSessionId: 'child-1', parentSessionId: 'parent-1', roleName: '执行者', workLabel: '进行中', createdAt: 10, updatedAt: 20 },
+      { childSessionId: 'child-2', roleName: '调研员', workLabel: '待处理', createdAt: 11, updatedAt: 21 },
+    ])
+  })
+
+  it('带 If-None-Match；304 返回 notModified=true（不是错误）', async () => {
+    const capture: Call[] = []
+    const api = createCollaborationApi({
+      fetch: async (input, init) => {
+        capture.push({ url: input, init })
+        return {
+          ok: false,
+          status: 304,
+          headers: { get: (name: string) => (name.toLowerCase() === 'etag' ? '"abc"' : null) },
+          json: async () => null,
+        } as unknown as Response
+      },
+    })
+    const result = await api.listDispatchedSessions('"abc"')
+    expect((capture[0]!.init?.headers as Record<string, string>)['if-none-match']).toBe('"abc"')
+    expect(result).toEqual({ notModified: true, rows: [], generatedAt: 0, etag: '"abc"' })
+  })
+
+  it('应答缺 rows 或非 2xx → 抛 CollaborationApiError（不冒充空清单）', async () => {
+    const missingRows = createCollaborationApi({
+      fetch: async () => ({ ok: true, status: 200, headers: { get: () => null }, json: async () => ({ generatedAt: 1 }) } as unknown as Response),
+    })
+    await expect(missingRows.listDispatchedSessions()).rejects.toBeInstanceOf(CollaborationApiError)
+    const failed = createCollaborationApi({
+      fetch: async () => ({
+        ok: false,
+        status: 500,
+        headers: { get: () => null },
+        json: async () => ({ error: { code: 'IO_ERROR', message: '读盘失败' } }),
+      } as unknown as Response),
+    })
+    await expect(failed.listDispatchedSessions()).rejects.toMatchObject({ code: 'IO_ERROR', status: 500 })
   })
 })

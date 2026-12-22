@@ -308,6 +308,7 @@ describe('lib/client.js 是页面能装的产物', () => {
     expect([...captured.injected].sort()).toEqual([
       'conversation.view',
       'settings.section',
+      'threadharbor.sessionTree.sources',
     ].sort())
     expect(captured.injected, '旧浮窗/设置段/头部按钮已退役，不得再注入').not.toContain('shell.overlay')
     // 新表面已接入，旧的 settings.models.footer 已退役
@@ -318,6 +319,7 @@ describe('lib/client.js 是页面能装的产物', () => {
     expect(ids).toEqual([
       'router-collaboration',
       'router-model-levels',
+      'dsh-router',
     ])
     expect(ids, '产物不得再登记旧表面').not.toContain('router-workbench-tabs')
     expect(ids).not.toContain('router-settings')

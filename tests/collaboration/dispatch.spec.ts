@@ -261,6 +261,28 @@ describe('dispatch_spawns_and_records — 创建子会话并登记分工记录',
     expect(result.record.recordId).toBe(record.id)
   })
 
+  it('派发写分工记录时把父会话 id 写进会话项（可选字段 parentSessionId）；调用方无 id 时省略该字段', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '拆解并汇总。' })
+    const taskId = await makeTask(records)
+    const sub = fakeSubagents('child-with-parent')
+    const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
+    await run(tool, { ...BASE_ARGS, taskId }, { agent: { id: 'parent-session-9', session: 'parent-session-9' } })
+    const withParent = await records.list('root-1', { taskId, kind: 'assignment' })
+    expect(withParent[0]!.sessions).toEqual([
+      { sessionId: 'child-with-parent', label: '执行者', parentSessionId: 'parent-session-9' },
+    ])
+
+    // 调用方 agent 没有 id（旧/测试形状）：省略可选字段，不写空串。
+    const sub2 = fakeSubagents('child-no-parent-id')
+    const tool2 = buildDispatchTool({ records, roles, subagents: sub2.face, modelCatalog: dispatchableCatalog() })
+    await run(tool2, { ...BASE_ARGS, taskId }, { agent: { session: 'no-id' } })
+    const withoutParent = await records.list('root-1', { taskId, kind: 'assignment' })
+    const row = withoutParent.find((r) => r.sessions?.[0]?.sessionId === 'child-no-parent-id')!
+    expect(row.sessions).toEqual([{ sessionId: 'child-no-parent-id', label: '执行者' }])
+    expect('parentSessionId' in row.sessions![0]!).toBe(false)
+  })
+
   it('mode 枚举只有 spawn / continue（fork 已撤掉）；工具描述说明背景靠任务说明、交接单与记录传递', async () => {
     const { records, roles } = await makeDeps()
     const tool = buildDispatchTool({ records, roles })

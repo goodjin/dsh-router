@@ -27,6 +27,8 @@ export const COLLABORATION_API_MODEL_LEVELS_PATH = '/router/collaboration/model-
 export const COLLABORATION_API_MODEL_WEIGHTS_PATH = '/router/collaboration/model-weights'
 export const COLLABORATION_API_PROVIDER_CONCURRENCY_PATH = '/router/collaboration/provider-concurrency'
 export const COLLABORATION_API_ROLE_PROBLEMS_PATH = '/router/collaboration/role-problems'
+/** 派发子会话汇总（左侧会话树形列表数据源；与宿主 routes.ts 的 COLLABORATION_DISPATCHED_SESSIONS_PATH 逐字对齐）。 */
+export const COLLABORATION_API_DISPATCHED_SESSIONS_PATH = '/router/collaboration/dispatched-sessions'
 
 /** 宿主 dsh-model-enable 插件的同源接口（GET/POST /model-enable/state；不引它的包，直接走 fetch）。 */
 export const MODEL_ENABLE_STATE_PATH = '/model-enable/state'
@@ -91,6 +93,42 @@ export interface ModelEnableState {
   providers: Array<{ id: string; name: string; models: Array<{ id: string; name: string }> }>
   disabled: { providers: string[]; models: Array<{ provider: string; model: string }> }
   status: string
+}
+
+/**
+ * 左侧会话树形列表的数据源契约（与 threadharbor 的树形浏览器对齐，字段名逐字一致，设计文档 §4.5 / §5.1）：
+ * 一条 = 一个 Router 派出的子会话。
+ */
+export interface RouterChildRow {
+  readonly childSessionId: string
+  /** 父会话 id（派发时已知；旧记录可能缺省，由数据源条目用会话清单的父子关系补）。 */
+  readonly parentSessionId?: string
+  /** 角色名（分工记录 sessions[].label；缺失时回退 title 里「：」前的部分）。 */
+  readonly roleName: string
+  /** 工作状态（分工记录 workLabel，原样透传）。 */
+  readonly workLabel: string
+  readonly createdAt: number
+  readonly updatedAt: number
+}
+
+/** GET /dispatched-sessions 的应答行（在契约字段之外多带排查字段；数据源条目只取契约字段）。 */
+export interface DispatchedSessionRow extends RouterChildRow {
+  readonly rootSessionId?: string
+  readonly taskId?: string
+}
+
+/** GET /dispatched-sessions 的客户端结果：304 时 notModified=true（沿用上次数据）。 */
+export interface DispatchedSessionsResult {
+  notModified: boolean
+  rows: RouterChildRow[]
+  generatedAt: number
+  etag?: string
+}
+
+/** 数据源条目要用的取数面（与 CollaborationApi 分开，避免改动既有 stub 的形状）。 */
+export interface DispatchedSessionsApi {
+  /** GET /router/collaboration/dispatched-sessions；可带上次的 ETag（If-None-Match），命中时 notModified=true。 */
+  listDispatchedSessions(ifNoneMatch?: string): Promise<DispatchedSessionsResult>
 }
 
 /** GET /role-problems 的一个坏角色文件条目。 */
@@ -230,7 +268,7 @@ function readModelEnableResponse(body: unknown): ModelEnableState {
   throw new CollaborationApiError('model-enable: state response missing view')
 }
 
-export function createCollaborationApi(deps: CollaborationApiDeps = {}): CollaborationApi {
+export function createCollaborationApi(deps: CollaborationApiDeps = {}): CollaborationApi & DispatchedSessionsApi {
   const doFetch = deps.fetch ?? ((input: string, init?: RequestInit) => globalThis.fetch(input, init))
 
   /** 发请求并解包：非 2xx 抛 CollaborationApiError（保留 code/message/status）。 */
@@ -436,6 +474,44 @@ export function createCollaborationApi(deps: CollaborationApiDeps = {}): Collabo
         throw new CollaborationApiError('router: prompt response missing prompt')
       }
       return (body as { prompt: string }).prompt
+    },
+
+    async listDispatchedSessions(ifNoneMatch?: string): Promise<DispatchedSessionsResult> {
+      const headers: Record<string, string> = { accept: 'application/json' }
+      if (ifNoneMatch !== undefined && ifNoneMatch !== '') headers['if-none-match'] = ifNoneMatch
+      const response = await doFetch(COLLABORATION_API_DISPATCHED_SESSIONS_PATH, { headers })
+      const etagHeader = typeof response.headers?.get === 'function' ? response.headers.get('etag') : null
+      const etag = typeof etagHeader === 'string' && etagHeader !== '' ? etagHeader : undefined
+      // 304 = 没变化（沿用上次数据），不是错误。
+      if (response.status === 304) {
+        return { notModified: true, rows: [], generatedAt: 0, ...(etag === undefined ? {} : { etag }) }
+      }
+      const body = await readJson(response)
+      if (!response.ok) {
+        const { code, message } = errorFromBody(body, response.status)
+        throw new CollaborationApiError(message, code, response.status)
+      }
+      if (body === null || typeof body !== 'object' || !Array.isArray((body as { rows?: unknown }).rows)) {
+        throw new CollaborationApiError('router: dispatched-sessions response missing rows')
+      }
+      const generatedAt = typeof (body as { generatedAt?: unknown }).generatedAt === 'number'
+        ? (body as { generatedAt: number }).generatedAt
+        : 0
+      const rows: RouterChildRow[] = []
+      for (const raw of (body as { rows: unknown[] }).rows) {
+        if (raw === null || typeof raw !== 'object') continue
+        const row = raw as Record<string, unknown>
+        if (typeof row.childSessionId !== 'string' || row.childSessionId === '') continue
+        rows.push({
+          childSessionId: row.childSessionId,
+          ...(typeof row.parentSessionId === 'string' && row.parentSessionId !== '' ? { parentSessionId: row.parentSessionId } : {}),
+          roleName: typeof row.roleName === 'string' ? row.roleName : '',
+          workLabel: typeof row.workLabel === 'string' ? row.workLabel : '',
+          createdAt: typeof row.createdAt === 'number' ? row.createdAt : 0,
+          updatedAt: typeof row.updatedAt === 'number' ? row.updatedAt : 0,
+        })
+      }
+      return { notModified: false, rows, generatedAt, ...(etag === undefined ? {} : { etag }) }
     },
   }
 }

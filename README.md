@@ -137,9 +137,26 @@ Router 接到任务的第一动作不是建任务、派发，而是**拷问式�
 | 共享 UI 包 | `@goodjin2/dsh-model-settings-ui`（本仓 devDep `file:../dsh-model-settings-ui`，当前 0.2.1）：行组件加「能力级别」下拉、`levelPicker`、controller/hook；12 个消费仓各自内联 0.2.1 |
 | Router 手册 | `src/collaboration/{prompt,router-prompt}.ts`：内置默认文本（唯一来源）+ 固定名文件的种入/读取/TTL 缓存/失败兜底 |
 | 两级模型新增 | `src/collaboration/dispatch.ts` 可选 taskId 自动建任务 + continue 泛化；`src/collaboration/active-tasks.ts` 活跃任务视图缓存；`src/collaboration/compact.ts` 模型主动调的 `router_compact` 自交接工具（交接单原位取代此前对话，住 tools 行） |
+| 会话树数据源 | `src/collaboration/dispatched-sessions.ts` + `routes.ts` 的 `GET /router/collaboration/dispatched-sessions`（全部根会话的派发子会话汇总，ETag/304，按文件 mtime/size 缓存）；`src/client/sidebar-tree-source.ts` 往 `threadharbor.sessionTree.sources` 槽位注册数据源条目（契约见下节） |
 
 第一版不新增：执行代理、SQLite 业务库、消息箱、预算熔断、任务图调度、自动修复服务、旧会话迁移、
 业务授权引擎、独立投递状态机、自动成功判断、自动补做/换人、跨任务异步排空。
+
+## 左侧会话树形列表的数据源（threadharbor 联调契约）
+
+与 threadharbor 的树形会话列表对齐（设计文档 `threadharbor/docs/design/2026-12-21-sidebar-session-tree.md` §4.5 / §5）。两仓互不 import，只依赖下面这份契约（字符串常量 + props 形状）。
+
+- **宿主汇总路由**：`GET /router/collaboration/dispatched-sessions`（只读，同源，沿用 `routes.ts` 现有鉴权与错误口径）。覆盖全部根会话，一次返回 Router 派出的全部子会话，浏览器不按会话行逐个请求。
+  - 200 应答：`{ rows: RouterChildRow[], generatedAt: number }`，响应头带 `ETag`（rows 的稳定哈希）；请求带 `If-None-Match` 命中时返回 `304`（无体，仍带 `ETag`）。
+  - 每行：`childSessionId`（子会话 id）、`parentSessionId?`（父会话 id，派发时写入分工记录；旧记录缺省）、`roleName`（分工记录 `sessions[].label`，缺失时回退 title 里「：」前的部分）、`workLabel`（分工记录工作标签，原样透传）、`createdAt` / `updatedAt`（毫秒）。行里另带 `rootSessionId` / `taskId` 只用于排查，不属于树形浏览器依赖的契约字段。
+  - 同一子会话出现在多条记录时取 `updatedAt` 最大者；rows 按 `createdAt` 升序、再按 `childSessionId` 排序。
+  - 来源实现 `src/collaboration/dispatched-sessions.ts`：扫描 `<dataDir>/collaboration/roots/*/tasks/*/*.json`（只取 `kind === 'assignment'` 记录）；按文件 mtime/size 缓存解析结果、整次扫描 2 秒内复用、并发调用共享同一在途扫描；符号链接与坏文件跳过。
+- **派发写父会话 id**：`router_dispatch` 登记分工记录时在 `sessions[]` 项写入可选字段 `parentSessionId`（`src/collaboration/dispatch.ts`）。记录形状只增不改，`records.ts` 的校验放行旧记录缺省。
+- **浏览器数据源条目**：`src/client/sidebar-tree-source.ts` 在槽位孔 `threadharbor.sessionTree.sources`（list / root，由 threadharbor 的树形浏览器声明）注册条目 id `dsh-router`，不渲染可见内容。
+  - 条目 props：`{ sourceId: string; publish(rows: readonly RouterChildRow[] | null): void }`；`publish(rows)` 推送清单，`publish(null)` 撤回。
+  - `RouterChildRow`：`{ childSessionId, parentSessionId?, roleName, workLabel, createdAt, updatedAt }`。
+  - 取数：挂载立即拉一次，之后每 4 秒轮询；页面不可见时暂停、恢复可见立即拉一次；会话清单快照变化时去抖 250ms 立即拉一次；同一时刻只有一个在途请求；失败保留上一次好数据、每次失败序列只 warn 一次、重试间隔退避到最长 30 秒。推送前用会话清单 `byId[childId].parentId` 补旧记录缺省的父会话 id。
+  - 槽位未声明（threadharbor 未装 / 旧版 / fork 关闭）时 `slots.inject` 静默等待：不注册、不取数、不报错；卸载时停表、撤回数据。
 
 ## 现在装上会发生什么
 

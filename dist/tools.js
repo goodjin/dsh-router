@@ -1032,6 +1032,7 @@ function buildDispatchTool(deps) {
 			if (deps.subagents === void 0) throw new CollaborationError("IO_ERROR", "subagents 服务不可用：无法创建子会话（检查宿主装载）");
 			const parent = exec?.agent;
 			if (parent === void 0) throw new CollaborationError("INVALID_INPUT", "router_dispatch 需要调用方 agent（exec.agent 缺失）");
+			const parentSessionId = agentId(parent);
 			const execSignal = exec?.signal;
 			const signal = execSignal instanceof AbortSignal ? execSignal : dispatchLifetime.signal;
 			const afterWrite = async () => {
@@ -1451,19 +1452,16 @@ function buildDispatchTool(deps) {
 					});
 				} else releaseOnce();
 			}
-			if (first !== void 0 && deps.childModelRuns !== void 0) {
-				const parentSessionId = agentId(parent);
-				deps.childModelRuns.set(childId, {
-					sequence: finalSequence,
-					index: 0,
-					phase: "armed",
-					rootSessionId,
-					taskId,
-					roleName: role.name,
-					parentSessionId,
-					failures: []
-				});
-			}
+			if (first !== void 0 && deps.childModelRuns !== void 0) deps.childModelRuns.set(childId, {
+				sequence: finalSequence,
+				index: 0,
+				phase: "armed",
+				rootSessionId,
+				taskId,
+				roleName: role.name,
+				parentSessionId,
+				failures: []
+			});
 			if (reservedChildId === void 0 || childId !== reservedChildId) {
 				if (reservedChildId !== void 0) {
 					console.warn("[dsh-router] host did not adopt the reserved child id, binding after start instead:", `${reservedChildId} -> ${childId}`);
@@ -1521,7 +1519,8 @@ function buildDispatchTool(deps) {
 					workLabel: "待处理",
 					sessions: [{
 						sessionId: childId,
-						label: role.name
+						label: role.name,
+						...parentSessionId === "" ? {} : { parentSessionId }
 					}]
 				});
 				await afterWrite();

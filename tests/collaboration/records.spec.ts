@@ -502,3 +502,76 @@ describe('removeTask：只清理还没有子记录的任务', () => {
     expect(await store.list('root-1')).toHaveLength(1)
   })
 })
+
+describe('sessions[] 可选字段 parentSessionId（只增不改）', () => {
+  it('带 parentSessionId 的分工会话关联能写能读，read/list 原样返回', async () => {
+    const { store } = await makeStore()
+    const task = await store.create('root-1', { kind: 'task', title: '任务', body: '' })
+    const saved = await store.create('root-1', {
+      kind: 'assignment',
+      taskId: task.record.taskId,
+      title: '执行者：派发',
+      body: '',
+      sessions: [{ sessionId: 'child-1', label: '执行者', parentSessionId: 'parent-1' }],
+    })
+    expect(saved.record.sessions).toEqual([{ sessionId: 'child-1', label: '执行者', parentSessionId: 'parent-1' }])
+    const read = await store.read('root-1', task.record.taskId, saved.record.id)
+    expect(read.record.sessions).toEqual([{ sessionId: 'child-1', label: '执行者', parentSessionId: 'parent-1' }])
+    const listed = await store.list('root-1', { taskId: task.record.taskId, kind: 'assignment' })
+    expect(listed[0]!.sessions).toEqual([{ sessionId: 'child-1', label: '执行者', parentSessionId: 'parent-1' }])
+  })
+
+  it('旧记录没有 parentSessionId 照常读（形状校验放行缺省）', async () => {
+    const { store, dir } = await makeStore()
+    const task = await store.create('root-1', { kind: 'task', title: '任务', body: '' })
+    const saved = await store.create('root-1', {
+      kind: 'assignment',
+      taskId: task.record.taskId,
+      title: '旧分工',
+      body: '',
+      sessions: [{ sessionId: 'child-old', label: '执行者' }],
+    })
+    // 直接改写落盘文件模拟旧版本写出的记录：sessions 项没有 parentSessionId。
+    const path = join(tasksRoot(dir, 'root-1'), task.record.taskId, `${saved.record.id}.json`)
+    const raw = JSON.parse(await readFile(path, 'utf8')) as { sessions: Array<Record<string, unknown>> }
+    expect(raw.sessions[0]).toEqual({ sessionId: 'child-old', label: '执行者' })
+    const read = await store.read('root-1', task.record.taskId, saved.record.id)
+    expect(read.record.sessions).toEqual([{ sessionId: 'child-old', label: '执行者' }])
+    expect('parentSessionId' in (read.record.sessions ?? [])[0]!).toBe(false)
+  })
+
+  it('parentSessionId 类型非法（空串 / 非字符串）被拒为 INVALID_INPUT', async () => {
+    const { store } = await makeStore()
+    const task = await store.create('root-1', { kind: 'task', title: '任务', body: '' })
+    await expect(store.create('root-1', {
+      kind: 'assignment',
+      taskId: task.record.taskId,
+      title: '坏字段',
+      body: '',
+      sessions: [{ sessionId: 'child-1', label: '执行者', parentSessionId: '' }],
+    })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    await expect(store.create('root-1', {
+      kind: 'assignment',
+      taskId: task.record.taskId,
+      title: '坏字段',
+      body: '',
+      sessions: [{ sessionId: 'child-1', label: '执行者', parentSessionId: 42 as unknown as string }],
+    })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+  })
+
+  it('update 补 sessions 时同样深拷贝并保留 parentSessionId', async () => {
+    const { store } = await makeStore()
+    const task = await store.create('root-1', { kind: 'task', title: '任务', body: '' })
+    const saved = await store.create('root-1', {
+      kind: 'assignment',
+      taskId: task.record.taskId,
+      title: '分工',
+      body: '',
+      sessions: [{ sessionId: 'child-1', label: '执行者' }],
+    })
+    const input = [{ sessionId: 'child-1', label: '执行者', parentSessionId: 'parent-9' }]
+    const updated = await store.update('root-1', task.record.taskId, saved.record.id, { sessions: input })
+    input[0]!.parentSessionId = 'mutated'
+    expect(updated.record.sessions).toEqual([{ sessionId: 'child-1', label: '执行者', parentSessionId: 'parent-9' }])
+  })
+})

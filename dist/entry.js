@@ -142,7 +142,7 @@ function requireUuid(value, what) {
 	if (typeof value !== "string" || !isUuid(value)) throw new CollaborationError("INVALID_INPUT", `${what} 必须是 UUID`);
 	return value;
 }
-/** sessions 形状：省略合法；存在须为数组，每项含非空 sessionId/label。 */
+/** sessions 形状：省略合法；存在须为数组，每项含非空 sessionId/label；可选 parentSessionId 出现时须非空字符串。 */
 function areSessionLinksValid(links) {
 	if (links === void 0) return true;
 	if (!Array.isArray(links)) return false;
@@ -150,8 +150,17 @@ function areSessionLinksValid(links) {
 		if (typeof link !== "object" || link === null) return false;
 		const l = link;
 		if (!isNonEmptyString$1(l.sessionId) || !isNonEmptyString$1(l.label)) return false;
+		if (l.parentSessionId !== void 0 && !isNonEmptyString$1(l.parentSessionId)) return false;
 	}
 	return true;
+}
+/** 会话关联深拷贝：保留可选 parentSessionId（旧记录没有它时不凭空补字段）。 */
+function copySessionLink(s) {
+	return {
+		sessionId: s.sessionId,
+		label: s.label,
+		...s.parentSessionId === void 0 ? {} : { parentSessionId: s.parentSessionId }
+	};
 }
 /** artifacts 形状：省略合法；存在须为数组，每项含非空 location/label。 */
 function areArtifactRefsValid(refs) {
@@ -275,10 +284,7 @@ function createRecordStore(dataDir, deps = {}) {
 			const title = input.title;
 			const body = input.body;
 			const workLabel = input.workLabel;
-			const sessions = input.sessions === void 0 ? void 0 : input.sessions.map((s) => ({
-				sessionId: s.sessionId,
-				label: s.label
-			}));
+			const sessions = input.sessions === void 0 ? void 0 : input.sessions.map(copySessionLink);
 			const artifacts = input.artifacts === void 0 ? void 0 : input.artifacts.map((a) => ({
 				location: a.location,
 				label: a.label
@@ -382,10 +388,7 @@ function createRecordStore(dataDir, deps = {}) {
 				...patch.title !== void 0 ? { title: patch.title } : {},
 				...patch.body !== void 0 ? { body: patch.body } : {},
 				...patch.workLabel !== void 0 ? { workLabel: patch.workLabel } : {},
-				...patch.sessions !== void 0 ? { sessions: patch.sessions.map((s) => ({
-					sessionId: s.sessionId,
-					label: s.label
-				})) } : {},
+				...patch.sessions !== void 0 ? { sessions: patch.sessions.map(copySessionLink) } : {},
 				...patch.artifacts !== void 0 ? { artifacts: patch.artifacts.map((a) => ({
 					location: a.location,
 					label: a.label
@@ -4634,7 +4637,7 @@ function createProviderConcurrencyStore(dataDir) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/constants.js
+//#region ../../../dsh-model-quota/lib/constants.js
 /**
 * 额度快照契约的常量。
 *
@@ -4666,7 +4669,7 @@ const DEFAULT_QUOTA_REFRESH_MS = 5 * 6e4;
 const QUOTA_SLUG_PATTERN = /^[a-z0-9-]{1,40}$/;
 
 //#endregion
-//#region ../dsh-model-quota/lib/paths.js
+//#region ../../../dsh-model-quota/lib/paths.js
 /** 判断 slug 是否合法（文件名白名单，防路径穿越）。 */
 function isValidQuotaSlug(slug) {
 	return typeof slug === "string" && QUOTA_SLUG_PATTERN.test(slug);
@@ -4687,7 +4690,7 @@ function quotaDirectory(options = {}) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/scrub.js
+//#region ../../../dsh-model-quota/lib/scrub.js
 /**
 * 脱敏工具：契约不允许出现绝对路径。
 *
@@ -4742,7 +4745,7 @@ function describeError(error) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/normalize.js
+//#region ../../../dsh-model-quota/lib/normalize.js
 const STATES = new Set(QUOTA_STATES);
 const WINDOW_KINDS = new Set(QUOTA_WINDOW_KINDS);
 /** stateDetail 的长度上限（契约要求 ≤200 字符）。 */
@@ -4899,7 +4902,7 @@ function normalizeSnapshot(raw) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/read.js
+//#region ../../../dsh-model-quota/lib/read.js
 /**
 * 读 `model-quota/` 目录下全部 `*.json` 快照。
 *

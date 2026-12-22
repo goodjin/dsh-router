@@ -18,6 +18,12 @@ export type WorkLabel = '待处理' | '进行中' | '受阻' | '已报告'
 export interface SessionLink {
   sessionId: string
   label: string
+  /**
+   * 派发该子会话时的父会话 id（可选，只增不改：旧记录没有这个字段照常读）。
+   * 由 router_dispatch 在登记分工记录时写入（派发时父会话已知）；树形会话列表据此把
+   * 子会话挂到父会话行下面，缺省时由浏览器侧用会话清单的父子关系补。
+   */
+  parentSessionId?: string
 }
 
 /** 成果引用：展示引用，不自动读取、执行或覆盖目标。 */
