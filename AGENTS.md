@@ -89,7 +89,7 @@ patch 现含：裸包名根服务行（`@goodjin2/dsh-router`）+ 独立工作�
 （/router/collaboration/{records,record,roles,models}，以及能力级别读写与角色坏文件清单
 /router/collaboration/{model-levels,role-problems}，以及左侧会话树数据源
 /router/collaboration/dispatched-sessions，以及人手动刷新会话规则的
-POST /router/collaboration/session-rules/refresh），与工具行共享同一 RecordStore/RoleStore 单实例，
+POST /router/collaboration/session-rules/refresh，以及前缀与缓存统计 GET /router/collaboration/prefix-stats?sessionId=），与工具行共享同一 RecordStore/RoleStore 单实例，
 工作台行捕获宿主 sessionController（可选能力），/router/collaboration/models 取 sessionController.modelCatalog() 的可路由分组（与界面模型选择器同源），failures 不进清单；拿不到目录时 models 路由返回 unavailable:true，绝不退回全量枚举）+ 一条静态「Router」预设行（`dsh-router`/`Router`，
 persona 不再 `complete:true`（唯一 complete 段是 context 行注册的 `router-rules`），prefix 只是**一句中性兜底身份**（`personaPrompt` 单一来源）——**Router 手册不在 persona 里**，它是固定名文件 `collaboration/prompts/router.md` 的内容，写进会话级固定规则快照）+ 十条协作工具行（含派发工具
 `router_open_session`：无关新任务确认后分流到独立 Router 根会话的工具——工具自己弹窗，用户同意后新建同预设、同位置的 Router 根会话，投入用户原话并留痕（仍在工具行里，不新增插件行）；
@@ -101,9 +101,8 @@ continue 忽略不报错）；生效级别 = 显式标签 > 内置预填 > 默�
 `provider-empty` / `missing` 归因）→ **熔断**（`filterTripped`）→ **额度**（`filterByQuota`）→ **均匀洗牌**（Fisher–Yates，
 `shuffleCandidates`），洗牌后的顺序即回退链、派发时定死。级别退让链为 `[L, 中]`（请求中档时只有一级）：请求级别没有可路由
 候选（或全被额度跳过）就退到「中」继续派；「中」档若也没有可路由候选则拒绝派发（建任务之前，不留孤儿任务）；「中」是退让
-终点，中档额度不足时**忽略额度预判照常派**（不堵死任务）。返回值的 `level` 是嵌套对象 `{requested, used, source,
-fallback{from, reason, skipped[], note}, note}`：`source` 按实际派出模型的洗牌后首位生效级别取，`fallback` 写被放弃级的归因
-（cause ∈ quota/missing/provider-empty），分工记录正文首行带「【级别退让】」说明。派发依赖宿主 `sessionController`（模型目录
+终点，中档额度不足时**忽略额度预判照常派**（不堵死任务）。返回值顶层 `level` 只有 `{requested, used, source}`；`source` 按实际派出模型的洗牌后首位生效级别取，
+级别退让的归因（`fallback{from, reason, skipped[], note}`，cause ∈ quota/missing/provider-empty）放 `diagnostics.levelFallback`，分工记录正文首行带「【级别退让】」说明。派发依赖宿主 `sessionController`（模型目录
 服务，由 `@deepseek-ai/dsh-web-app` 提供、dsh-base 不含）：入口用 `ctx.inject(['sessionController'])` 的**取用器**（调用时读 live
 值，晚注入/重启后也能取到，卸载置 undefined 不留旧引用），目录读不到时在建任务前拒绝并区分「目录为空 / 服务未就绪」与「全部不可
 路由」；装了 router 的 profile 目前都同时装 web-app，所以这是装载约束。
@@ -112,7 +111,7 @@ fallback{from, reason, skipped[], note}, note}`：`source` 按实际派出模型
 xhigh/extra_high < max，未知档排末尾），取排序后中间一档（偶数档取靠下那档）作为 `reasoningEffort`；查不到目录 / 空档位就
 不带该键（按该模型/通道自己的默认），派发与运行中失败回退两处共用；判定集中在 `src/collaboration/reasoning-effort.ts` 的
 `pickMidReasoningEffort`，传出的用模型自己声明的原档名（不改大小写）；没配候选时不传 `agentOptions`、不单独补强度）；
-`taskId` 可选，省略即自动建任务；含压缩工具 `router_compact`：自交接——把此前的全部工作对话（含旧交接单）一次性原位替换成一份交接单，走 `session.append(surfaceOp:replace)` 公开 API，**不自动压**；缩减估算优先宿主 `tokenMeter`、否则汉字 1 / 其余 4 字 1，不足 50% 返回 `compacted:false` 不写 surface）+ 规则快照行（唯一 `complete:true` section `router-rules`：按会话返回落盘的固定规则快照 + 已采纳安全文本；**活跃任务不再注入**；`child` 子会话快照只含职责全文与工作协议，不含手册 / 角色目录 / 任务总览）+ DSH 原生
+`taskId` 可选，省略即自动建任务；含压缩工具 `router_compact`：自交接——把此前的全部工作对话（含旧交接单）一次性原位替换成一份交接单，走 `session.append(surfaceOp:replace)` 公开 API，**不自动压**；缩减估算优先宿主 `tokenMeter`、否则汉字 1 / 其余 4 字 1，不足 50% 返回 `compacted:false`（`reason` / `estimatedReduction` / `estimate`）不写 surface；成功返回 `{compacted:true, shadowedCount, taskCount, checkpointSeq, estimate}`，不回交接单正文）+ 规则快照行（唯一 `complete:true` section `router-rules`：按会话返回落盘的固定规则快照 + 已采纳安全文本；**活跃任务不再注入**；`child` 子会话快照只含职责全文与工作协议，不含手册 / 角色目录 / 任务总览）+ DSH 原生
 执行/用户提问/项目指令/默认压缩/子代理控制（仅 `tool-subagent-control`；原生 spawn 工具行已删，
 防绕过职责注入；spawn 后端由 base 全局提供）。
 **压缩不走宿主摘要器**：宿主 `compactNow` 是累积的（每次从 surface 头重选、合并 PRIOR checkpoint），摘要器
@@ -171,6 +170,8 @@ frozenAt / contentHash / sources / text）。`context.ts` 行只注册唯一一�
   `startActivation` 返回的 `childId` 与预留不一致时撤销这次派发（解绑预留、删规则文件、不补绑定、不写
   `childModelRuns`、清理自动新建任务、返回失败），取消旧的「改绑实际 ID」路径。
 - 不再有「每步注入活跃任务」：`active-tasks.ts` 与写后刷新链已删除；`router_record_list` 的完整查询保留。
+- 工具首次返回收短（2026-12-22 第二块）：`router_record_create` / `router_record_update` 只回执 `{ok, id, taskId, title, workLabel?, path, updatedAt?}`（不回显 body）；`router_role_list` 回 `[{id, name, summary}]`、`router_role_save` 回 `{id, name, summary}`（summary = 职责首行，`roles.ts` 的 `roleDutySummary` 共用）；`router_dispatch` 正常回 `{ok, childId, taskId, createdTask, recordId, model?, level:{requested, used, source}}`，异常才附 `diagnostics`（recordError / levelFallback / breaker / catalog / quota / titleStatus / dutyBinding），recordError 也是 `ok:true + diagnostics.recordError`；`router_compact` 成功回 `{compacted:true, shadowedCount, taskCount, checkpointSeq, estimate}`（不回正文）；`router_record_read` / `router_record_list` / `router_role_read` 保持完整。存储层与 HTTP 路由不变。
+- 前缀与缓存统计（2026-12-22 第二块）：`src/collaboration/prefix-stats.ts`，监听只注册在预设作用域 `context.ts` 的 `apply()`（`llm/stream` 观察主对话请求、忽略带 `purpose` 的辅助调用；`session/event` 记助手消息 usage 与 `compaction/start|end`）。请求按稳定字节序（tools 在前、messages 在后）算 sha256 与公共前缀字节；`stablePrefixRatio = 公共前缀字节 / 上一次总字节`；变化点枚举只允许 `rules / safety / tools / time-context / compaction / tail / unknown`，刷新/安全收紧/压缩不计入 `prefix.normal` 正常一致率。usage 只记 `inputTokens`（未缓存量，不减 cacheRead）/ `cacheReadTokens` / `cacheWriteTokens`，无 usage 记空不估算；压缩记发起/成功/失败/`notSmaller`，自交接 <50% 拒绝单独计数不算失败；每会话首次 tools 记字节长度与 sha256（可选估算）。进程内累计 + 可选追加 `collaboration/prefix-stats/<sha256(sessionId)>.jsonl`（只追加，不含正文/schema 原文）；`GET /router/collaboration/prefix-stats?sessionId=` 只返回累计数字、变化点计数与工具表哈希/字节。
 
 ## 工作方式
 

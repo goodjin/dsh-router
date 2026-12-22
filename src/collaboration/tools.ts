@@ -24,6 +24,7 @@ import { buildCompactTool } from './compact.ts'
 import { buildOpenSessionTool, type OpenSessionDeps } from './open-session.ts'
 import type { ModelCatalogLookup } from './reasoning-effort.ts'
 import type { SessionRulesService } from './session-rules.ts'
+import { roleDutySummary } from './roles.ts'
 
 import type { QuotaService } from './quota.ts'
 
@@ -131,6 +132,49 @@ const SAVED_RECORD_SCHEMA = {
   required: ['record', 'path'],
 }
 
+/** 工具层保存结果（首次返回收短：不回显正文；读/列仍用完整记录）。 */
+const RECORD_CREATE_RESULT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ok: { type: 'boolean' },
+    id: { type: 'string' },
+    taskId: { type: 'string' },
+    kind: { type: 'string', enum: [...RECORD_KINDS] },
+    title: { type: 'string' },
+    workLabel: { type: 'string', enum: [...WORK_LABELS] },
+    path: { type: 'string' },
+  },
+  required: ['ok', 'id', 'taskId', 'kind', 'title', 'path'],
+}
+
+const RECORD_UPDATE_RESULT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ok: { type: 'boolean' },
+    id: { type: 'string' },
+    taskId: { type: 'string' },
+    title: { type: 'string' },
+    workLabel: { type: 'string', enum: [...WORK_LABELS] },
+    updatedAt: { type: 'number' },
+    path: { type: 'string' },
+  },
+  required: ['ok', 'id', 'taskId', 'title', 'updatedAt', 'path'],
+}
+
+/** 角色工具层返回（role_list / role_save）：名称 + 职责首行摘要，不回显全文。 */
+const ROLE_SUMMARY_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    id: { type: 'string' },
+    name: { type: 'string' },
+    summary: { type: 'string' },
+  },
+  required: ['id', 'name', 'summary'],
+}
+
 /** 角色模板 schema。 */
 const ROLE_TEMPLATE_SCHEMA = {
   type: 'object',
@@ -207,6 +251,8 @@ export function buildCollaborationTools(deps: {
   sessionRules?: Pick<SessionRulesService, 'freezeChild' | 'freezeRoot' | 'remove' | 'refreshRoleCatalog'>
   /** 宿主 tokenMeter 取用器（可选；router_compact 缩减估算优先用它）。 */
   tokenMeter?: () => { estimateMessage?: (message: unknown) => number } | undefined
+  /** 自交接因缩减 <50% 被拒（前缀统计单独计数，不算失败）。 */
+  onBelowThresholdRejected?: (sessionId: string | undefined) => void
   childModelRuns?: Map<string, ChildModelRun>
   /** 角色职责服务：派发后预热缓存与落盘会话绑定（缺席则不做）。 */
   roleDuties?: RoleDutyBinder
@@ -295,13 +341,22 @@ export function buildCollaborationTools(deps: {
         },
         required: ['rootSessionId', 'input'],
       },
-      output: { schema: SAVED_RECORD_SCHEMA, render: jsonRender },
+      output: { schema: RECORD_CREATE_RESULT_SCHEMA, render: jsonRender },
       async execute(args: unknown): Promise<unknown> {
         const a = asObject(args, '参数')
         const rootSessionId = asNonEmptyString(a.rootSessionId, 'rootSessionId')
         const input = asObject(a.input, 'input')
         const saved = await records.create(rootSessionId, input as unknown as RecordDraft)
-        return saved
+        const record = saved.record
+        return {
+          ok: true,
+          id: record.id,
+          taskId: record.taskId,
+          kind: record.kind,
+          title: record.title,
+          ...(record.workLabel === undefined ? {} : { workLabel: record.workLabel }),
+          path: saved.path,
+        }
       },
     },
     {
@@ -383,7 +438,7 @@ export function buildCollaborationTools(deps: {
         },
         required: ['rootSessionId', 'taskId', 'recordId', 'patch'],
       },
-      output: { schema: SAVED_RECORD_SCHEMA, render: jsonRender },
+      output: { schema: RECORD_UPDATE_RESULT_SCHEMA, render: jsonRender },
       async execute(args: unknown): Promise<unknown> {
         const a = asObject(args, '参数')
         const rootSessionId = asNonEmptyString(a.rootSessionId, 'rootSessionId')
@@ -391,17 +446,27 @@ export function buildCollaborationTools(deps: {
         const recordId = asNonEmptyString(a.recordId, 'recordId')
         const patch = asObject(a.patch, 'patch')
         const saved = await records.update(rootSessionId, taskId, recordId, patch as unknown as RecordPatch)
-        return saved
+        const record = saved.record
+        return {
+          ok: true,
+          id: record.id,
+          taskId: record.taskId,
+          title: record.title,
+          ...(record.workLabel === undefined ? {} : { workLabel: record.workLabel }),
+          updatedAt: record.updatedAt,
+          path: saved.path,
+        }
       },
     },
     {
       name: 'router_role_list',
       description: '列出全部角色模板（专业类型）。dispatch/派发专业类型时只从这里选，不要凭记忆或猜测。',
       parameters: { type: 'object', additionalProperties: false, properties: {} },
-      output: { schema: { type: 'array', items: ROLE_TEMPLATE_SCHEMA }, render: jsonRender },
+      output: { schema: { type: 'array', items: ROLE_SUMMARY_SCHEMA }, render: jsonRender },
       async execute(args: unknown): Promise<unknown> {
         if (args !== undefined) asObject(args, '参数')
-        return roles.list()
+        const list = await roles.list()
+        return list.map((role) => ({ id: role.id, name: role.name, summary: roleDutySummary(role.description) }))
       },
     },
     {
@@ -444,25 +509,25 @@ export function buildCollaborationTools(deps: {
         },
         required: ['input'],
       },
-      output: { schema: ROLE_TEMPLATE_SCHEMA, render: jsonRender },
+      output: { schema: ROLE_SUMMARY_SCHEMA, render: jsonRender },
       async execute(args: unknown): Promise<unknown> {
         const a = asObject(args, '参数')
         const input = asObject(a.input, 'input')
         const name = asNonEmptyString(input.name, 'name')
         const description = typeof input.description === 'string' ? input.description : ''
         const id = typeof input.id === 'string' && input.id.trim() !== '' ? input.id.trim() : undefined
+        let saved
         if (id !== undefined) {
-          const saved = await roles.save({ id, name, description })
-          onRolesChanged()
-          return saved
+          saved = await roles.save({ id, name, description })
+        } else {
+          // 按名 upsert：找到同名角色就原地更新（ID 与文件路径不变），找不到才新建。
+          const existing = (await roles.list()).find((role) => role.name === name)
+          saved = existing !== undefined
+            ? await roles.save({ id: existing.id, name, description })
+            : await roles.save({ name, description })
         }
-        // 按名 upsert：找到同名角色就原地更新（ID 与文件路径不变），找不到才新建。
-        const existing = (await roles.list()).find((role) => role.name === name)
-        const saved = existing !== undefined
-          ? await roles.save({ id: existing.id, name, description })
-          : await roles.save({ name, description })
         onRolesChanged()
-        return saved
+        return { id: saved.id, name: saved.name, summary: roleDutySummary(saved.description) }
       },
     },
     // 无关新任务分流工具（router_open_session）：排在压缩工具之前，注册顺序与 COLLABORATION_TOOL_NAMES 一致。
@@ -473,6 +538,6 @@ export function buildCollaborationTools(deps: {
       faces: { userQuestions: undefined, sessionController: undefined, workspaceRegistry: undefined },
     }),
     // 压缩工具放最后：与 COLLABORATION_TOOL_NAMES 的顺序一致。
-    buildCompactTool({ records, tokenMeter: deps.tokenMeter?.() }),
+    buildCompactTool({ records, tokenMeter: deps.tokenMeter?.(), onBelowThresholdRejected: deps.onBelowThresholdRejected }),
   ]
 }

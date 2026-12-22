@@ -207,3 +207,51 @@ describe('context row apply — 唯一 complete section router-rules', () => {
     expect(throwing.sections[0]!.text({ agent: { id: 'root-1' } })).toBe(unavailableRulesText('/tmp/router-rules-test'))
   })
 })
+
+describe('context row apply — 预设作用域前缀统计监听', () => {
+  it('注册 llm/stream 与 session/event；llm/stream 观察请求后照常 next；dispose 注销监听', () => {
+    const listeners = new Map<string, Array<(...args: any[]) => unknown>>()
+    const offs: string[] = []
+    const observeRequest = vi.fn()
+    const observeSessionEvent = vi.fn()
+    const section = vi.fn((_entry: unknown) => () => {})
+    const ctx = {
+      systemPrompt: { section },
+      routerCollaboration: {
+        dataDir: '/tmp/router-stats-test',
+        prefixStats: { observeRequest, observeSessionEvent },
+      },
+      on(event: string, listener: (...args: any[]) => unknown) {
+        const list = listeners.get(event) ?? []
+        list.push(listener)
+        listeners.set(event, list)
+        return () => { offs.push(event) }
+      },
+    }
+    const dispose = contextApply(ctx as never, contextConfig({}))
+    expect([...listeners.keys()].sort()).toEqual(['llm/stream', 'session/event'])
+    const next = vi.fn(() => 'STREAM')
+    const options = { sessionId: 's1', messages: [], tools: [] }
+    expect(listeners.get('llm/stream')![0]!(options, next)).toBe('STREAM')
+    expect(next).toHaveBeenCalledTimes(1)
+    expect(observeRequest).toHaveBeenCalledWith(options)
+    const session = { id: 's1' }
+    const event = { type: 'assistant/message', data: {} }
+    listeners.get('session/event')![0]!(session, event)
+    expect(observeSessionEvent).toHaveBeenCalledWith(session, event)
+    // 统计回调抛错不影响模型调用 / 事件分发
+    observeRequest.mockImplementationOnce(() => { throw new Error('stats boom') })
+    const next2 = vi.fn(() => 'STREAM2')
+    expect(listeners.get('llm/stream')![0]!({ sessionId: 's1' }, next2)).toBe('STREAM2')
+    expect(next2).toHaveBeenCalledTimes(1)
+    dispose()
+    expect(offs.sort()).toEqual(['llm/stream', 'session/event'])
+  })
+
+  it('没有 prefixStats 或宿主没有 on：不注册监听，规则段照常', () => {
+    const section = vi.fn((_entry: unknown) => () => {})
+    const dispose = contextApply({ systemPrompt: { section }, routerCollaboration: { dataDir: '/tmp/x' } } as never, contextConfig({}))
+    expect(section).toHaveBeenCalledTimes(1)
+    expect(() => dispose()).not.toThrow()
+  })
+})

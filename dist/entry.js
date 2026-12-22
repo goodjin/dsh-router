@@ -4,7 +4,7 @@ import { Context } from "@deepseek-ai/cordis";
 import { homedir } from "node:os";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { lstat, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import "node:buffer";
 import "@deepseek-ai/dsh-compaction";
 import "@deepseek-ai/dsh-compaction/checkpoint";
@@ -107,7 +107,7 @@ const WORK_LABELS$1 = new Set([
 	"已报告"
 ]);
 const RECORD_EXT = ".json";
-const NAMESPACE$4 = "collaboration";
+const NAMESPACE$5 = "collaboration";
 /** UUID v4 形态（含版本位 4、变体位 8/9/a/b）——taskId/recordId 必须匹配，拒绝任意路径。 */
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 /** 进程内临时文件序号：与 pid 一起保证同目录临时名唯一，并发写不互踩。 */
@@ -242,7 +242,7 @@ async function atomicWrite$2(fs, target, content) {
 }
 /** 创建 RecordStore。dataDir 为插件数据根，内部拼一次 collaboration 命名空间。 */
 function createRecordStore(dataDir, deps = {}) {
-	const base = join(dataDir, NAMESPACE$4);
+	const base = join(dataDir, NAMESPACE$5);
 	const now = deps.now ?? (() => Date.now());
 	const uuid = deps.uuid ?? randomUUID;
 	const fs = deps.fs ?? nodeFs$3();
@@ -1564,7 +1564,7 @@ const HISTORICAL_PRESET_DESCRIPTIONS = {
 //#region src/collaboration/roles.ts
 const ROLE_EXT = ".md";
 const LEGACY_EXT = ".json";
-const NAMESPACE$3 = "collaboration";
+const NAMESPACE$4 = "collaboration";
 /** 名字长度上限。 */
 const NAME_MAX = 64;
 /** ID 长度上限（ID 是文件名主干）。 */
@@ -1638,7 +1638,7 @@ function toTemplate(file) {
 }
 /** 创建 RoleStore。dataDir 为插件数据根，内部拼一次 collaboration 命名空间。 */
 function createRoleStore(dataDir, deps = {}) {
-	const base = join(dataDir, NAMESPACE$3);
+	const base = join(dataDir, NAMESPACE$4);
 	const rolesDir = join(base, "roles");
 	const fs = deps.fs ?? nodeFs$2();
 	const now = deps.now ?? (() => Date.now());
@@ -1956,7 +1956,8 @@ function createRoleStore(dataDir, deps = {}) {
 		}
 	};
 }
-function firstNonEmptyLine(description) {
+/** 职责首行摘要（取第一个非空行；router_role_list / 角色目录 / 快照共用同一口径）。 */
+function roleDutySummary(description) {
 	for (const line of description.split("\n")) {
 		const trimmed = line.trim();
 		if (trimmed !== "") return trimmed;
@@ -1968,7 +1969,7 @@ function firstNonEmptyLine(description) {
 * 单个坏文件跳过，目录不存在＝空清单，目录本身读失败（含符号链接目录）＝failed。
 */
 function readRoleCatalogSync(dataDir) {
-	const base = join(dataDir, NAMESPACE$3);
+	const base = join(dataDir, NAMESPACE$4);
 	const rolesDir = join(base, "roles");
 	try {
 		for (const dir of [base, rolesDir]) {
@@ -2008,7 +2009,7 @@ function readRoleCatalogSync(dataDir) {
 				entries.push({
 					name: name$1,
 					description: parsed.description,
-					summary: firstNonEmptyLine(parsed.description)
+					summary: roleDutySummary(parsed.description)
 				});
 			} catch {}
 		}
@@ -2105,12 +2106,12 @@ function createCollaborationRuntime(input = {}) {
 //#endregion
 //#region src/collaboration/role-duty.ts
 /** 协作命名空间（与 RecordStore/RoleStore 一致）。 */
-const NAMESPACE$2 = "collaboration";
+const NAMESPACE$3 = "collaboration";
 /** 会话绑定目录名（collaboration/sessions/）。 */
 const SESSIONS_DIR$1 = "sessions";
 /** 绑定文件路径：会话 id 哈希做文件名（只用于文件名，不产生权限）。 */
 function bindingPath(dataDir, sessionId) {
-	return join(dataDir, NAMESPACE$2, SESSIONS_DIR$1, `${createHash("sha256").update(sessionId).digest("hex")}.json`);
+	return join(dataDir, NAMESPACE$3, SESSIONS_DIR$1, `${createHash("sha256").update(sessionId).digest("hex")}.json`);
 }
 function isNonEmptyString(value) {
 	return typeof value === "string" && value.trim() !== "";
@@ -2348,7 +2349,7 @@ function createRoleDutyService(deps) {
 				rootSessionId: input.rootSessionId,
 				taskId: input.taskId
 			}, null, 2);
-			await mkdir(join(deps.dataDir, NAMESPACE$2, SESSIONS_DIR$1), { recursive: true });
+			await mkdir(join(deps.dataDir, NAMESPACE$3, SESSIONS_DIR$1), { recursive: true });
 			await writeTextAtomic(bindingPath(deps.dataDir, input.sessionId), written);
 			ownBindings.set(input.sessionId, {
 				before: ownBindings.get(input.sessionId)?.before ?? before,
@@ -2639,7 +2640,7 @@ function extractFocusSection(text) {
 	return text.slice(start, end).replace(/\n+$/, "");
 }
 /** 协作命名空间（与 RecordStore/RoleStore 一致）。 */
-const NAMESPACE$1 = "collaboration";
+const NAMESPACE$2 = "collaboration";
 /** 提示词目录名（collaboration/prompts/）。 */
 const PROMPTS_DIR = "prompts";
 /** 固定名文件名（collaboration/prompts/router.md）。 */
@@ -2648,7 +2649,7 @@ const PROMPTS_FILE = "router.md";
 const DEFAULT_TTL_MS = 1e4;
 /** Router 手册文件路径（dataDir 是插件数据根，内部拼 collaboration/prompts/）。 */
 function routerPromptPath(dataDir) {
-	return join(dataDir, NAMESPACE$1, PROMPTS_DIR, PROMPTS_FILE);
+	return join(dataDir, NAMESPACE$2, PROMPTS_DIR, PROMPTS_FILE);
 }
 function isErrno(error, code) {
 	return typeof error === "object" && error !== null && error.code === code;
@@ -2664,7 +2665,7 @@ function errorText$1(error) {
 async function ensureRouterPromptFile(dataDir, defaultText = routerPrompt) {
 	const path = routerPromptPath(dataDir);
 	try {
-		await mkdir(join(dataDir, NAMESPACE$1, PROMPTS_DIR), { recursive: true });
+		await mkdir(join(dataDir, NAMESPACE$2, PROMPTS_DIR), { recursive: true });
 		await writeFile(path, defaultText, {
 			encoding: "utf8",
 			flag: "wx"
@@ -2695,7 +2696,7 @@ async function saveRouterPrompt(dataDir, text) {
 	const path = routerPromptPath(dataDir);
 	const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
 	try {
-		await mkdir(join(dataDir, NAMESPACE$1, PROMPTS_DIR), { recursive: true });
+		await mkdir(join(dataDir, NAMESPACE$2, PROMPTS_DIR), { recursive: true });
 		await writeFile(tmp, text, { encoding: "utf8" });
 		await rename(tmp, path);
 	} catch (error) {
@@ -3959,6 +3960,58 @@ const RECORD_SCHEMA = {
 		"updatedAt"
 	]
 };
+/** 工具层保存结果（首次返回收短：不回显正文；读/列仍用完整记录）。 */
+const RECORD_CREATE_RESULT_SCHEMA = {
+	type: "object",
+	additionalProperties: false,
+	properties: {
+		ok: { type: "boolean" },
+		id: { type: "string" },
+		taskId: { type: "string" },
+		kind: {
+			type: "string",
+			enum: [...RECORD_KINDS]
+		},
+		title: { type: "string" },
+		workLabel: {
+			type: "string",
+			enum: [...WORK_LABELS]
+		},
+		path: { type: "string" }
+	},
+	required: [
+		"ok",
+		"id",
+		"taskId",
+		"kind",
+		"title",
+		"path"
+	]
+};
+const RECORD_UPDATE_RESULT_SCHEMA = {
+	type: "object",
+	additionalProperties: false,
+	properties: {
+		ok: { type: "boolean" },
+		id: { type: "string" },
+		taskId: { type: "string" },
+		title: { type: "string" },
+		workLabel: {
+			type: "string",
+			enum: [...WORK_LABELS]
+		},
+		updatedAt: { type: "number" },
+		path: { type: "string" }
+	},
+	required: [
+		"ok",
+		"id",
+		"taskId",
+		"title",
+		"updatedAt",
+		"path"
+	]
+};
 /** 固定工具名（注册与上下文共用的基准顺序；router_open_session 视依赖注入情况注册，见 buildCollaborationTools）。 */
 const COLLABORATION_TOOL_NAMES = [
 	"router_dispatch",
@@ -4084,22 +4137,14 @@ function renderRoles(roles, failed) {
 	if (roles.length === 0) return [header, "暂无角色模板：用 router_role_save 新建，或在协作页角色区创建。"];
 	return [
 		header,
-		...roles.map((role) => `- ${role.name}：${dutySummary(role.description) === "" ? "（无职责说明）" : dutySummary(role.description)}`),
+		...roles.map((role) => `- ${role.name}：${roleDutySummary(role.description) === "" ? "（无职责说明）" : roleDutySummary(role.description)}`),
 		"最新清单与详情用 router_role_list / router_role_read 查询；router_role_save 可新增或修改。"
 	];
-}
-/** 职责摘要：取第一个非空行（v2 两层结构的首行）。 */
-function dutySummary(description) {
-	for (const line of description.split("\n")) {
-		const trimmed = line.trim();
-		if (trimmed !== "") return trimmed;
-	}
-	return "";
 }
 
 //#endregion
 //#region src/collaboration/session-rules.ts
-const NAMESPACE = "collaboration";
+const NAMESPACE$1 = "collaboration";
 const SESSIONS_DIR = "sessions";
 const PROMPTS_REL = "prompts/router.md";
 const RULES_VERSION = 1;
@@ -4124,16 +4169,16 @@ function isValidSessionId(value) {
 	return true;
 }
 function rulesPath(dataDir, sessionId) {
-	return join(dataDir, NAMESPACE, SESSIONS_DIR, `${sha256(sessionId)}${RULES_SUFFIX}`);
+	return join(dataDir, NAMESPACE$1, SESSIONS_DIR, `${sha256(sessionId)}${RULES_SUFFIX}`);
 }
 function safetyPath(dataDir, sessionId) {
-	return join(dataDir, NAMESPACE, SESSIONS_DIR, `${sha256(sessionId)}${SAFETY_FILE}`);
+	return join(dataDir, NAMESPACE$1, SESSIONS_DIR, `${sha256(sessionId)}${SAFETY_FILE}`);
 }
 function securityPath(dataDir) {
-	return join(dataDir, NAMESPACE, "security.json");
+	return join(dataDir, NAMESPACE$1, "security.json");
 }
 function sessionsDir(dataDir) {
-	return join(dataDir, NAMESPACE, SESSIONS_DIR);
+	return join(dataDir, NAMESPACE$1, SESSIONS_DIR);
 }
 function nodeFs() {
 	return {
@@ -4150,7 +4195,7 @@ function nodeFs() {
 }
 /** 同步校验 collaboration/sessions 目录链不得有符号链接（懒生成同步路径兜底）。 */
 function assertSessionsDirSync(dataDir) {
-	const base = join(dataDir, NAMESPACE);
+	const base = join(dataDir, NAMESPACE$1);
 	for (const dir of [base, sessionsDir(dataDir)]) try {
 		if (lstatSync(dir).isSymbolicLink()) throw new Error(`会话规则目录不接受符号链接目录: ${dir}`);
 	} catch (error) {
@@ -4309,7 +4354,7 @@ function makeRulesFile(input) {
 	return file;
 }
 async function writeRulesFile(deps, sessionId, file, options) {
-	const base = join(deps.dataDir, NAMESPACE);
+	const base = join(deps.dataDir, NAMESPACE$1);
 	const guard = new PathGuard(nodeFs(), base);
 	await guard.assertDirectory(sessionsDir(deps.dataDir));
 	const target = rulesPath(deps.dataDir, sessionId);
@@ -4360,7 +4405,7 @@ function createSessionRulesService(deps) {
 				roles,
 				roleCatalogFailed: catalog.status === "failed",
 				routerPrompt: handbook,
-				routerPromptPath: join(deps.dataDir, NAMESPACE, PROMPTS_REL)
+				routerPromptPath: join(deps.dataDir, NAMESPACE$1, PROMPTS_REL)
 			}),
 			now: now(),
 			sources: {
@@ -4432,11 +4477,15 @@ function createSessionRulesService(deps) {
 		if (state.securityHash === security.hash) return state.finalText;
 		if (isProperSuperset(security.ids, state.safety.adoptedIds)) {
 			const safetyText = buildSafetyText(security);
+			const previous = state.finalText;
 			state.safety = {
 				adoptedIds: [...security.ids],
 				text: safetyText
 			};
 			state.finalText = combineText(state.snap.text, safetyText);
+			if (state.finalText !== previous) try {
+				deps.onRulesTextChanged?.(sessionId, "safety");
+			} catch {}
 			try {
 				writeSafetyFileSync(deps.dataDir, sessionId, state.safety);
 			} catch (error) {
@@ -4514,6 +4563,7 @@ function createSessionRulesService(deps) {
 				const pending = lazyWrites.get(sessionId);
 				if (pending !== void 0) await pending.catch(() => {});
 				const previousHash = readRulesFileSync(deps.dataDir, sessionId)?.contentHash;
+				const previousFinal = states.get(sessionId)?.finalText;
 				const kind = deps.kindOf?.(sessionId) ?? "unknown";
 				let file;
 				if (kind === "child") {
@@ -4558,6 +4608,10 @@ function createSessionRulesService(deps) {
 				};
 				const safety = states.get(sessionId)?.safety ?? readSafetyFileSync(deps.dataDir, sessionId);
 				states.set(sessionId, stateFromSnapshot(file, safety));
+				const nextFinal = states.get(sessionId).finalText;
+				if (previousFinal !== void 0 && previousFinal !== nextFinal) try {
+					deps.onRulesTextChanged?.(sessionId, "rules");
+				} catch {}
 				return {
 					ok: true,
 					contentHash: file.contentHash,
@@ -4647,6 +4701,345 @@ function createSessionRulesService(deps) {
 		async flush() {
 			await Promise.all([...lazyWrites.values()].map((task) => task.catch(() => {})));
 		}
+	};
+}
+
+//#endregion
+//#region src/collaboration/prefix-stats.ts
+const NAMESPACE = "collaboration";
+const STATS_DIR = "prefix-stats";
+/** sessionId 校验（与路由/快照同一口径）：非空、无路径分隔符与空字节。 */
+function isValidPrefixSessionId(value) {
+	if (typeof value !== "string" || value.trim() === "") return false;
+	for (const ch of value) {
+		const code = ch.codePointAt(0);
+		if (code === 47 || code === 92 || code === 0) return false;
+	}
+	return true;
+}
+/** 稳定 JSON：对象键按字典序排序、数组保序、undefined 字段省略。 */
+function stableStringify(value) {
+	if (value === null || value === void 0) return "null";
+	if (typeof value !== "object") return JSON.stringify(value) ?? "null";
+	if (Array.isArray(value)) return `[${value.map((item) => stableStringify(item)).join(",")}]`;
+	const obj = value;
+	return `{${Object.keys(obj).filter((key) => obj[key] !== void 0).sort().map((key) => `${JSON.stringify(key)}:${stableStringify(obj[key])}`).join(",")}}`;
+}
+/** sha256 十六进制。 */
+function sha256Hex(input) {
+	return createHash("sha256").update(input).digest("hex");
+}
+/** 请求字节构造：tools 在前，messages 在后（逐条换行分隔，追加消息时旧字节保持为前缀）。 */
+function buildRequestBytes(input) {
+	const tools = Array.isArray(input.tools) ? input.tools : [];
+	const messages = Array.isArray(input.messages) ? input.messages : [];
+	const toolsJson = stableStringify(tools);
+	const parts = [Buffer.from(`tools:${toolsJson}\nmessages:\n`, "utf8")];
+	for (let i = 0; i < messages.length; i += 1) {
+		if (i > 0) parts.push(Buffer.from("\n", "utf8"));
+		parts.push(Buffer.from(stableStringify(messages[i]), "utf8"));
+	}
+	return {
+		bytes: Buffer.concat(parts),
+		toolsJson,
+		messages
+	};
+}
+/** 两段字节的公共前缀长度。 */
+function commonPrefixBytes(previous, current) {
+	const max = Math.min(previous.length, current.length);
+	let index = 0;
+	while (index < max && previous[index] === current[index]) index += 1;
+	return index;
+}
+function messageSystemHash(messages) {
+	return messages.length === 0 ? "" : sha256Hex(stableStringify(messages[0]));
+}
+function isTimeContextMessage(message) {
+	if (typeof message !== "object" || message === null) return false;
+	const source = message.source;
+	return typeof source === "object" && source !== null && source.kind === "time-context";
+}
+function finiteNonNegative(value) {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+function zeroChanges() {
+	return {
+		rules: 0,
+		safety: 0,
+		tools: 0,
+		"time-context": 0,
+		compaction: 0,
+		tail: 0,
+		unknown: 0
+	};
+}
+function emptyState() {
+	return {
+		requests: 0,
+		ratioCount: 0,
+		ratioExact: 0,
+		ratioSum: 0,
+		lastRatio: null,
+		normalRatioCount: 0,
+		normalRatioExact: 0,
+		normalRatioSum: 0,
+		usage: {
+			inputTokens: 0,
+			cacheReadTokens: 0,
+			cacheWriteTokens: 0,
+			samples: 0
+		},
+		compaction: {
+			started: 0,
+			succeeded: 0,
+			failed: 0,
+			notSmaller: 0,
+			selfHandoffRejected: 0
+		},
+		tools: null,
+		changes: zeroChanges(),
+		lastChange: null,
+		last: void 0,
+		pendingChanges: [],
+		compactionPending: false
+	};
+}
+const NORMAL_EXCLUDED = new Set([
+	"rules",
+	"safety",
+	"compaction"
+]);
+/** 创建前缀统计服务（进程内累计 + 可选 jsonl 追加）。 */
+function createPrefixStatsService(deps = {}) {
+	const now = deps.now ?? (() => Date.now());
+	const sessions = /* @__PURE__ */ new Map();
+	const stateOf = (sessionId) => {
+		let state = sessions.get(sessionId);
+		if (state === void 0) {
+			state = emptyState();
+			sessions.set(sessionId, state);
+		}
+		return state;
+	};
+	/** 追加一行小对象到该会话的 jsonl（只追加、不改旧行；不含正文）。失败静默不影响请求路径。 */
+	const persist = (sessionId, line) => {
+		if (deps.dataDir === void 0 || deps.dataDir === "" || !isValidPrefixSessionId(sessionId)) return;
+		try {
+			const base = join(deps.dataDir, NAMESPACE);
+			const dir = join(base, STATS_DIR);
+			for (const path of [base, dir]) try {
+				if (lstatSync(path).isSymbolicLink()) return;
+			} catch {}
+			mkdirSync(dir, { recursive: true });
+			appendFileSync(join(dir, `${sha256Hex(sessionId)}.jsonl`), `${JSON.stringify(line)}\n`, "utf8");
+		} catch {}
+	};
+	const classify = (state, current, ratio) => {
+		if (state.last === void 0) return null;
+		const previous = state.last;
+		const hadCompaction = state.compactionPending;
+		state.compactionPending = false;
+		if (current.toolsJson !== previous.toolsJson) return "tools";
+		if (current.systemHash !== previous.systemHash) {
+			const pending = state.pendingChanges;
+			state.pendingChanges = [];
+			return pending[pending.length - 1] === "safety" ? "safety" : "rules";
+		}
+		if (ratio === 1) {
+			const appended = current.messages.slice(previous.messageCount);
+			if (appended.length === 0) return null;
+			if (appended.some(isTimeContextMessage)) return "time-context";
+			return "tail";
+		}
+		if (hadCompaction) return "compaction";
+		if (current.messages.length < previous.messageCount) return "compaction";
+		return "unknown";
+	};
+	const observeRequest = (raw) => {
+		if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return;
+		const options = raw;
+		if (typeof options.purpose === "string" && options.purpose !== "") return;
+		const sessionId = options.sessionId;
+		if (!isValidPrefixSessionId(sessionId)) return;
+		const state = stateOf(sessionId);
+		const built = buildRequestBytes({
+			messages: options.messages,
+			tools: options.tools
+		});
+		const systemHash = messageSystemHash(built.messages);
+		const ratio = state.last === void 0 || state.last.bytes.length === 0 ? void 0 : commonPrefixBytes(state.last.bytes, built.bytes) / state.last.bytes.length;
+		const change = classify(state, {
+			toolsJson: built.toolsJson,
+			systemHash,
+			messages: built.messages
+		}, ratio);
+		state.requests += 1;
+		if (ratio !== void 0) {
+			state.ratioCount += 1;
+			state.ratioSum += ratio;
+			state.lastRatio = ratio;
+			if (ratio === 1) state.ratioExact += 1;
+			if (change === null || !NORMAL_EXCLUDED.has(change)) {
+				state.normalRatioCount += 1;
+				state.normalRatioSum += ratio;
+				if (ratio === 1) state.normalRatioExact += 1;
+			}
+		}
+		if (change !== null) {
+			state.changes[change] += 1;
+			state.lastChange = change;
+		}
+		if (state.tools === null && Array.isArray(options.tools)) {
+			const toolsArray = options.tools;
+			const estimated = deps.estimateTools?.(toolsArray);
+			state.tools = {
+				bytes: Buffer.byteLength(built.toolsJson, "utf8"),
+				sha256: sha256Hex(built.toolsJson),
+				...typeof estimated === "number" && Number.isFinite(estimated) && estimated >= 0 ? { estimatedTokens: estimated } : {}
+			};
+			persist(sessionId, {
+				t: now(),
+				kind: "tools",
+				bytes: state.tools.bytes,
+				sha256: state.tools.sha256,
+				...state.tools.estimatedTokens === void 0 ? {} : { estimatedTokens: state.tools.estimatedTokens }
+			});
+		}
+		state.last = {
+			bytes: built.bytes,
+			toolsJson: built.toolsJson,
+			systemHash,
+			messageCount: built.messages.length
+		};
+		persist(sessionId, {
+			t: now(),
+			kind: "request",
+			ratio: ratio === void 0 ? null : ratio,
+			change,
+			bytes: built.bytes.length,
+			sha256: sha256Hex(built.bytes)
+		});
+	};
+	const observeSessionEvent = (session, event) => {
+		if (typeof session !== "object" || session === null) return;
+		const sessionId = session.id;
+		if (!isValidPrefixSessionId(sessionId)) return;
+		if (typeof event !== "object" || event === null) return;
+		const ev = event;
+		if (typeof ev.type !== "string") return;
+		const data = typeof ev.data === "object" && ev.data !== null ? ev.data : {};
+		if (ev.type === "assistant/message") {
+			const usage = data.usage;
+			if (typeof usage !== "object" || usage === null || Array.isArray(usage)) return;
+			const raw = usage;
+			if (typeof raw.inputTokens !== "number") return;
+			const inputTokens = finiteNonNegative(raw.inputTokens);
+			const cacheReadTokens = finiteNonNegative(raw.cacheReadTokens);
+			const cacheWriteTokens = finiteNonNegative(raw.cacheWriteTokens);
+			const state = stateOf(sessionId);
+			state.usage.inputTokens += inputTokens;
+			state.usage.cacheReadTokens += cacheReadTokens;
+			state.usage.cacheWriteTokens += cacheWriteTokens;
+			state.usage.samples += 1;
+			persist(sessionId, {
+				t: now(),
+				kind: "usage",
+				inputTokens,
+				cacheReadTokens,
+				cacheWriteTokens
+			});
+			return;
+		}
+		if (ev.type === "compaction/start") {
+			const state = stateOf(sessionId);
+			state.compaction.started += 1;
+			state.compactionPending = true;
+			persist(sessionId, {
+				t: now(),
+				kind: "compaction",
+				event: "start"
+			});
+			return;
+		}
+		if (ev.type === "compaction/end") {
+			const state = stateOf(sessionId);
+			const error = typeof data.error === "string" && data.error !== "" ? data.error : void 0;
+			if (error === void 0) state.compaction.succeeded += 1;
+			else {
+				state.compaction.failed += 1;
+				if (error.toLowerCase().includes("not smaller")) state.compaction.notSmaller += 1;
+			}
+			persist(sessionId, {
+				t: now(),
+				kind: "compaction",
+				event: "end",
+				ok: error === void 0,
+				notSmaller: error !== void 0 && error.toLowerCase().includes("not smaller")
+			});
+		}
+	};
+	const noteChange = (sessionId, change) => {
+		if (!isValidPrefixSessionId(sessionId)) return;
+		const state = stateOf(sessionId);
+		state.pendingChanges.push(change);
+		if (state.pendingChanges.length > 16) state.pendingChanges.shift();
+	};
+	const noteSelfHandoffRejected = (sessionId) => {
+		if (!isValidPrefixSessionId(sessionId)) return;
+		const state = stateOf(sessionId);
+		state.compaction.selfHandoffRejected += 1;
+		persist(sessionId, {
+			t: now(),
+			kind: "self-handoff-rejected",
+			reason: "below-50%"
+		});
+	};
+	const snapshot = (sessionId) => {
+		const state = sessions.get(sessionId) ?? emptyState();
+		const ratioOrNull = (count, value) => count > 0 ? value : null;
+		return {
+			sessionId,
+			requests: state.requests,
+			prefix: {
+				compared: state.ratioCount,
+				exact: state.ratioExact,
+				stablePrefixRatio: ratioOrNull(state.ratioCount, state.ratioExact / state.ratioCount),
+				average: ratioOrNull(state.ratioCount, state.ratioSum / state.ratioCount),
+				last: state.lastRatio,
+				normal: {
+					compared: state.normalRatioCount,
+					exact: state.normalRatioExact,
+					stablePrefixRatio: ratioOrNull(state.normalRatioCount, state.normalRatioExact / state.normalRatioCount),
+					average: ratioOrNull(state.normalRatioCount, state.normalRatioSum / state.normalRatioCount)
+				}
+			},
+			usage: {
+				inputTokens: state.usage.inputTokens,
+				cacheReadTokens: state.usage.cacheReadTokens,
+				cacheWriteTokens: state.usage.cacheWriteTokens,
+				totalTokens: state.usage.inputTokens + state.usage.cacheReadTokens + state.usage.cacheWriteTokens,
+				samples: state.usage.samples
+			},
+			compaction: {
+				started: state.compaction.started,
+				succeeded: state.compaction.succeeded,
+				failed: state.compaction.failed,
+				notSmaller: state.compaction.notSmaller,
+				selfHandoffRejected: state.compaction.selfHandoffRejected,
+				failureRate: state.compaction.started > 0 ? state.compaction.failed / state.compaction.started : null
+			},
+			tools: state.tools === null ? null : { ...state.tools },
+			changes: { ...state.changes },
+			lastChange: state.lastChange
+		};
+	};
+	return {
+		observeRequest,
+		observeSessionEvent,
+		noteChange,
+		noteSelfHandoffRejected,
+		snapshot
 	};
 }
 
@@ -6177,7 +6570,9 @@ function apply(ctx, rawConfig) {
 		roles: runtime.roles
 	});
 	const roleCatalog = createRoleCatalogCache(runtime.dataDir);
+	const prefixStats = createPrefixStatsService({ dataDir: runtime.dataDir });
 	const sessionRules = createSessionRulesService({
+		onRulesTextChanged: (sessionId, change) => prefixStats.noteChange(sessionId, change),
 		dataDir: runtime.dataDir,
 		handbook: () => routerPrompt$1.get(),
 		refreshHandbook: async () => {
@@ -6226,6 +6621,7 @@ function apply(ctx, rawConfig) {
 		roleDuties,
 		routerPrompt: routerPrompt$1,
 		sessionRules,
+		prefixStats,
 		childModelRuns,
 		nextDispatchRandom,
 		modelBreakers,

@@ -225,7 +225,7 @@ describe('dispatch_spawns_and_records — 创建子会话并登记分工记录',
     const taskId = await makeTask(records)
     const sub = fakeSubagents('child-9')
     const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
-    const result = (await run(tool, { ...BASE_ARGS, taskId })) as { childId: string; record: { taskId: string; recordId: string } }
+    const result = (await run(tool, { ...BASE_ARGS, taskId })) as { ok: boolean; childId: string; taskId: string; createdTask: boolean; recordId: string; model?: { provider: string; model: string }; level: { requested: string; used: string; source: string }; diagnostics?: Record<string, unknown> }
     expect(result.childId).toBe('child-9')
     const started = sub.started()!
     expect(started.provider).toBe('spawn')
@@ -244,8 +244,13 @@ describe('dispatch_spawns_and_records — 创建子会话并登记分工记录',
     expect(record.sessions).toEqual([{ sessionId: 'child-9', label: '执行者' }])
     expect(record.body).toContain('改造登录模块')
     expect(record.body).not.toContain('拆解并汇总。')
-    expect(result.record.taskId).toBe(taskId)
-    expect(result.record.recordId).toBe(record.id)
+    expect(result.ok).toBe(true)
+    expect(result.taskId).toBe(taskId)
+    expect(result.recordId).toBe(record.id)
+    expect(result).not.toHaveProperty('diagnostics')
+    // 首次返回收短：正常派发只有核心字段，不带候选/熔断/目录/额度/正文明细。
+    expect(Object.keys(result).sort()).toEqual(['childId', 'createdTask', 'level', 'model', 'ok', 'recordId', 'taskId'].sort())
+    expect(result.level).toEqual({ requested: 'medium', used: 'medium', source: 'default' })
   })
 
   it('派发写分工记录时把父会话 id 写进会话项（可选字段 parentSessionId）；调用方无 id 时省略该字段', async () => {
@@ -406,9 +411,10 @@ describe('dispatch_failure_edges — 失败边界', () => {
     }
     const sub = fakeSubagents('child-77')
     const tool = buildDispatchTool({ records: failingRecords, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
-    const result = (await run(tool, BASE_ARGS)) as { childId: string; recordError: string }
+    const result = (await run(tool, BASE_ARGS)) as { ok: boolean; childId: string; diagnostics?: { recordError?: string } }
+    expect(result.ok).toBe(true)
     expect(result.childId).toBe('child-77')
-    expect(result.recordError).toContain('disk full')
+    expect(result.diagnostics?.recordError).toContain('disk full')
   })
 })
 
@@ -617,8 +623,8 @@ describe('dispatch role models', () => {
       },
     }
     const tool2 = buildDispatchTool({ records: failing, roles, subagents, childModelRuns: runs as never, random: () => 0, modelCatalog: dispatchableCatalog([['deepseek', 'deepseek-chat'], ['openai', 'gpt-4.1']]) })
-    const errored = await run(tool2, { ...BASE_ARGS, taskId, task: '另一件' }, { agent: { id: 'parent-9' } }) as { recordError?: string; model?: { provider: string; model: string } }
-    expect(errored.recordError).toContain('disk full')
+    const errored = await run(tool2, { ...BASE_ARGS, taskId, task: '另一件' }, { agent: { id: 'parent-9' } }) as { ok: boolean; diagnostics?: { recordError?: string }; model?: { provider: string; model: string } }
+    expect(errored.diagnostics?.recordError).toContain('disk full')
     // random=0 → 2 元素洗牌后 [openai, deepseek]，第一项 openai。
     expect(errored.model).toEqual({ provider: 'openai', model: 'gpt-4.1' })
   })
@@ -747,8 +753,8 @@ describe('dispatch role models', () => {
     // 只传 model 报错。
     await expect(run(tool, { ...BASE_ARGS, model: 'only-model' })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
     // 成对传参且模型可路由：成功派发，指定模型为首项，回退链去重续接。
-    const result = await run(tool, { ...BASE_ARGS, provider: 'deepseek', model: 'deepseek-chat' }) as { explicitModel?: { provider: string; model: string } }
-    expect(result.explicitModel).toEqual({ provider: 'deepseek', model: 'deepseek-chat' })
+    const result = await run(tool, { ...BASE_ARGS, provider: 'deepseek', model: 'deepseek-chat' }) as { model?: { provider: string; model: string } }
+    expect(result.model).toEqual({ provider: 'deepseek', model: 'deepseek-chat' })
     expect(agentOptions).toEqual({ provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'medium' })
     expect(runs.get('child-override')?.sequence).toEqual([
       { provider: 'deepseek', model: 'deepseek-chat' },
@@ -853,9 +859,9 @@ describe('dispatch circuit breaker — 熔断中的候选被跳过，全熔断�
       { provider: 'g1', model: 'm2' },
     ])
     tripBreaker(h.breakers, 'g1', 'm1', { code: 'AUTH' })
-    const result = await run(h.tool, { ...BASE_ARGS, taskId: h.taskId }) as Record<string, unknown>
+    const result = await run(h.tool, { ...BASE_ARGS, taskId: h.taskId }) as { diagnostics?: { breaker?: { skipped: Array<{ provider: string; model: string }>; allTripped: boolean; note: string } } }
     expect(h.getRequest()?.agentOptions).toMatchObject({ provider: 'g1', model: 'm2' })
-    const breaker = result.breaker as { skipped: Array<{ provider: string; model: string }>; allTripped: boolean; note: string }
+    const breaker = result.diagnostics?.breaker as { skipped: Array<{ provider: string; model: string }>; allTripped: boolean; note: string }
     expect(breaker.skipped).toEqual([{ provider: 'g1', model: 'm1' }])
     expect(breaker.allTripped).toBe(false)
     expect(breaker.note).toContain('跳过')
@@ -868,11 +874,11 @@ describe('dispatch circuit breaker — 熔断中的候选被跳过，全熔断�
     ])
     tripBreaker(h.breakers, 'g1', 'm1', { code: 'AUTH' })
     tripBreaker(h.breakers, 'g1', 'm2', { code: 'AUTH' })
-    const result = await run(h.tool, { ...BASE_ARGS, taskId: h.taskId }) as Record<string, unknown>
+    const result = await run(h.tool, { ...BASE_ARGS, taskId: h.taskId }) as { diagnostics?: { breaker?: { skipped: Array<{ provider: string; model: string }>; allTripped: boolean; note: string } } }
     // 熔断只是优化，不堵死任务：照样派出去。
     // random=0 → 2 元素洗牌后 [m2, m1]；全部熔断时 filterTripped 返回原序列，第一项 m2。
     expect(h.getRequest()?.agentOptions).toMatchObject({ provider: 'g1', model: 'm2' })
-    const breaker = result.breaker as { skipped: Array<{ provider: string; model: string }>; allTripped: boolean; note: string }
+    const breaker = result.diagnostics?.breaker as { skipped: Array<{ provider: string; model: string }>; allTripped: boolean; note: string }
     expect(breaker.allTripped).toBe(true)
     expect(breaker.skipped).toHaveLength(2)
     expect(breaker.note).toContain('全部候选处于熔断中，仍按回退链派出')
@@ -885,16 +891,16 @@ describe('dispatch circuit breaker — 熔断中的候选被跳过，全熔断�
     ])
     // 熔断已经过期（写入时刻在过去）：到期即恢复。
     tripBreaker(h.breakers, 'g1', 'm1', { code: 'AUTH' }, Date.now() - 60 * 60_000)
-    const result = await run(h.tool, { ...BASE_ARGS, taskId: h.taskId }) as Record<string, unknown>
+    const result = await run(h.tool, { ...BASE_ARGS, taskId: h.taskId }) as { diagnostics?: { breaker?: { skipped: Array<{ provider: string; model: string }>; allTripped: boolean; note: string } } }
     // random=0 → 2 元素洗牌后 [m2, m1]；m1 熔断已过期 → 不跳过，第一项 m2。
     expect(h.getRequest()?.agentOptions).toMatchObject({ provider: 'g1', model: 'm2' })
-    expect(result).not.toHaveProperty('breaker')
+    expect(result).not.toHaveProperty('diagnostics')
   })
 
   it('没有候选被跳过时，返回值不带 breaker 字段', async () => {
     const h = await setup([{ provider: 'g1', model: 'm1' }])
-    const result = await run(h.tool, { ...BASE_ARGS, taskId: h.taskId }) as Record<string, unknown>
-    expect(result).not.toHaveProperty('breaker')
+    const result = await run(h.tool, { ...BASE_ARGS, taskId: h.taskId }) as { diagnostics?: { breaker?: { skipped: Array<{ provider: string; model: string }>; allTripped: boolean; note: string } } }
+    expect(result).not.toHaveProperty('diagnostics')
   })
 })
 
@@ -1039,14 +1045,14 @@ describe('dispatch quota filter — 派发前额度预判（W2）', () => {
         },
       },
     })
-    const result = (await run(tool, { ...BASE_ARGS, taskId })) as { model?: { provider: string; model: string }; quota?: { skipped: Array<{ provider: string; model: string; reason: string; observed: number }>; note?: string } }
+    const result = (await run(tool, { ...BASE_ARGS, taskId })) as { model?: { provider: string; model: string }; diagnostics?: { quota?: { skipped: Array<{ provider: string; model: string; reason: string; observed: number }>; note?: string } } }
     // 洗牌后 [m2,m3,m4,m5,m1]；额度过滤 m1 → [m2,m3,m4,m5]；再洗牌 → [m3,m4,m5,m2]，起点 m3。
     expect(agentOptions).toEqual({ provider: 'g1', model: 'm3', reasoningEffort: 'medium' })
     expect(result.model).toEqual({ provider: 'g1', model: 'm3' })
     // 回退链只剩 g1/m2、g1/m3、g1/m4、g1/m5（洗牌后顺序）：额度不足的 g1/m1 既不是起点也不进回退链。
     expect(runs.get('child-quota')?.sequence).toHaveLength(4)
-    expect(result.quota?.skipped).toEqual([{ provider: 'g1', model: 'm1', reason: 'ratio', observed: 0.02 }])
-    expect(result.quota?.note).toContain('跳过')
+    expect(result.diagnostics?.quota?.skipped).toEqual([{ provider: 'g1', model: 'm1', reason: 'ratio', observed: 0.02 }])
+    expect(result.diagnostics?.quota?.note).toContain('跳过')
   })
 
   it('读不到额度（unknown）→ 照常参与，返回值无 quota 字段（行为与没有额度预判时一致）', async () => {
@@ -1071,7 +1077,7 @@ describe('dispatch quota filter — 派发前额度预判（W2）', () => {
     const result = (await run(tool, { ...BASE_ARGS, taskId })) as { model?: { provider: string; model: string }; quota?: unknown }
     // random=0 → 5 元素洗牌后 [m2,m3,m4,m5,m1]，起点 m2。
     expect(result.model).toEqual({ provider: 'g1', model: 'm2' })
-    expect(result).not.toHaveProperty('quota')
+    expect(result).not.toHaveProperty('diagnostics')
   })
 
   it('轻档角色候选全部额度不足 → 回退为不过滤照常派，quota.allSkipped=true', async () => {
@@ -1101,13 +1107,13 @@ describe('dispatch quota filter — 派发前额度预判（W2）', () => {
         },
       },
     })
-    const result = (await run(tool, { ...BASE_ARGS, taskId })) as { model?: { provider: string; model: string }; quota?: { allSkipped?: boolean; skipped?: unknown[]; note?: string } }
+    const result = (await run(tool, { ...BASE_ARGS, taskId })) as { model?: { provider: string; model: string }; diagnostics?: { quota?: { allSkipped?: boolean; skipped?: unknown[]; note?: string } } }
     // 全部 5 个候选额度不足 → 忽略额度预判、照常派（不堵死任务）。起点 = 洗牌后第一项 m2。
     expect(agentOptions).toEqual({ provider: 'g1', model: 'm2', reasoningEffort: 'medium' })
     expect(result.model).toEqual({ provider: 'g1', model: 'm2' })
-    expect(result.quota?.allSkipped).toBe(true)
-    expect(result.quota?.skipped).toHaveLength(5)
-    expect(result.quota?.note).toContain('照常派')
+    expect(result.diagnostics?.quota?.allSkipped).toBe(true)
+    expect(result.diagnostics?.quota?.skipped).toHaveLength(5)
+    expect(result.diagnostics?.quota?.note).toContain('照常派')
   })
 
   it('熔断与额度互不影响：熔断中的候选只被熔断剔，额度不足的候选只被额度剔', async () => {
@@ -1136,14 +1142,16 @@ describe('dispatch quota filter — 派发前额度预判（W2）', () => {
     })
     const result = (await run(tool, { ...BASE_ARGS, taskId })) as {
       model?: { provider: string; model: string }
-      breaker?: { skipped: Array<{ provider: string; model: string }> }
-      quota?: { skipped: Array<{ provider: string; model: string; reason: string; observed: number }> }
+      diagnostics?: {
+        breaker?: { skipped: Array<{ provider: string; model: string }> }
+        quota?: { skipped: Array<{ provider: string; model: string; reason: string; observed: number }> }
+      }
     }
     // 起点 = g1/m3（洗牌后）；g1/m1 只进 breaker.skipped，g1/m2 只进 quota.skipped。
     // dispatchableCatalog 带 resolveEffortsFor(['medium']) → 强度 medium。
     expect(agentOptions).toEqual({ provider: 'g1', model: 'm3', reasoningEffort: 'medium' })
-    expect(result.breaker?.skipped).toEqual([{ provider: 'g1', model: 'm1' }])
-    expect(result.quota?.skipped).toEqual([{ provider: 'g1', model: 'm2', reason: 'balance', observed: 10 }])
+    expect(result.diagnostics?.breaker?.skipped).toEqual([{ provider: 'g1', model: 'm1' }])
+    expect(result.diagnostics?.quota?.skipped).toEqual([{ provider: 'g1', model: 'm2', reason: 'balance', observed: 10 }])
   })
 })
 
@@ -1181,12 +1189,12 @@ describe('review regressions: level dispatch', () => {
       subagents: fakeSubagents().face,
     })
     const result = await run(tool, { ...BASE_ARGS, level: 'high' })
-    expect(result).toMatchObject({ model: { provider: 'live', model: 'good' }, level: { fallback: { reason: 'no-routable', skipped: [
+    expect(result).toMatchObject({ model: { provider: 'live', model: 'good' }, diagnostics: { levelFallback: { reason: 'no-routable', skipped: [
       { provider: 'hidden', model: 'gone', cause: 'provider-empty', reason: 'provider-empty' },
       { provider: 'failed', model: 'gone', cause: 'provider-empty', reason: 'provider-empty' },
       { provider: 'live', model: 'gone', cause: 'missing', reason: 'missing' },
     ] } } })
-    expect(result).not.toHaveProperty('catalog')
+    expect((result as { diagnostics?: Record<string, unknown> }).diagnostics).not.toHaveProperty('catalog')
     expect(listProviders).toHaveBeenCalledTimes(1)
   })
 
@@ -1253,7 +1261,7 @@ describe('review regressions: level dispatch', () => {
     const f = await fixture([['acp:acp-zcode', 'GLM-5.3']])
     const result = await run(f.tool, { ...BASE_ARGS, level: 'high' })
     expect(f.runs.get('review-child')?.sequence).toEqual([{ provider: 'acp:acp-zcode', model: 'GLM-5.3' }])
-    expect(result).toMatchObject({ catalog: { skipped: [{ provider: 'acp:acp-zcode', model: 'glm-5.4', reason: 'missing' }] } })
+    expect(result).toMatchObject({ diagnostics: { catalog: { skipped: [{ provider: 'acp:acp-zcode', model: 'glm-5.4', reason: 'missing' }] } } })
   })
 
   it.each(['low', 'medium'] as const)('P1-3 预填high显式%s后不留在high，标签只读一次', async (level) => {
@@ -1268,22 +1276,22 @@ describe('review regressions: level dispatch', () => {
   it('P1-4 全high额度不足退medium，保留额度原因与观测值', async () => {
     const f = await fixture([['p', 'h'], ['p', 'm']], [{ provider: 'p', model: 'h', level: 'high' }], ['h'])
     const result = await run(f.tool, { ...BASE_ARGS, level: 'high' })
-    expect(result).toMatchObject({ model: { model: 'm' }, level: { requested: 'high', used: 'medium', fallback: {
+    expect(result).toMatchObject({ model: { model: 'm' }, level: { requested: 'high', used: 'medium' }, diagnostics: { levelFallback: {
       reason: 'no-quota-sufficient', skipped: [{ provider: 'p', model: 'h', cause: 'quota', reason: 'balance', observed: 0 }],
     } } })
-    expect(result).not.toHaveProperty('quota')
+    expect((result as { diagnostics?: Record<string, unknown> }).diagnostics).not.toHaveProperty('quota')
   })
 
   it('P1-4 中档也不足时从中档忽略额度；不回high', async () => {
     const f = await fixture([['p', 'h'], ['p', 'm']], [{ provider: 'p', model: 'h', level: 'high' }], ['h', 'm'])
-    expect(await run(f.tool, { ...BASE_ARGS, level: 'high' })).toMatchObject({ model: { model: 'm' }, level: { used: 'medium' }, quota: { allSkipped: true, skipped: [{ model: 'm', reason: 'balance', observed: 0 }] } })
+    expect(await run(f.tool, { ...BASE_ARGS, level: 'high' })).toMatchObject({ model: { model: 'm' }, level: { used: 'medium' }, diagnostics: { quota: { allSkipped: true, skipped: [{ model: 'm', reason: 'balance', observed: 0 }] } } })
   })
 
   it('P1-4 中档为空而high全不足，回原档忽略额度并说明', async () => {
     const f = await fixture([['p', 'h']], [{ provider: 'p', model: 'h', level: 'high' }], ['h'])
     const result = await run(f.tool, { ...BASE_ARGS, level: 'high' })
-    expect(result).toMatchObject({ model: { model: 'h' }, level: { used: 'high', note: expect.stringContaining('中') }, quota: { allSkipped: true } })
-    expect(result).not.toHaveProperty('level.fallback')
+    expect(result).toMatchObject({ model: { model: 'h' }, level: { used: 'high' }, diagnostics: { quota: { allSkipped: true } } })
+    expect(result).not.toHaveProperty('diagnostics.levelFallback')
   })
 
   it('P2-12 返回嵌套level且source来自洗牌后的实际模型，符合输出schema', async () => {
@@ -1368,19 +1376,18 @@ describe('dispatch explicit model — B4 边界覆盖', () => {
       modelCatalog: dispatchableCatalog([['g1', 'm1'], ['g1', 'm2']]),
     })
     const result = (await run(tool, { ...BASE_ARGS, provider: 'g1', model: 'm1' })) as {
-      explicitModel?: { provider: string; model: string }
       model?: { provider: string; model: string }
-      level: { requested: string; used: string; source: string; note?: string; fallback?: unknown }
+      level: { requested: string; used: string; source: string }
+      diagnostics?: { levelFallback?: unknown }
     }
     // 首项是显式指定的熔断模型，照常派出。
     expect(agentOptions).toMatchObject({ provider: 'g1', model: 'm1' })
     expect(result.model).toEqual({ provider: 'g1', model: 'm1' })
-    expect(result.explicitModel).toEqual({ provider: 'g1', model: 'm1' })
     // R1：level.used/source 按实际派出的首项（显式模型）生效级别算，不按请求 level。
     // g1/m1 无显式标签、目录无级别信息 → 默认 medium；请求也是 medium → source=default、无 fallback。
     expect(result.level.used).toBe('medium')
     expect(result.level.source).toBe('default')
-    expect(result.level).not.toHaveProperty('fallback')
+    expect(result.diagnostics?.levelFallback).toBeUndefined()
   })
 
   it('(b-r2) 显式模型同时被熔断且额度不足：breaker/quota skipped 不含显式首项，照常派出', async () => {
@@ -1412,15 +1419,17 @@ describe('dispatch explicit model — B4 边界覆盖', () => {
     })
     const result = (await run(tool, { ...BASE_ARGS, provider: 'g1', model: 'm1' })) as {
       model?: { provider: string; model: string }
-      breaker?: { skipped: Array<{ provider: string; model: string }>; allTripped: boolean; note: string }
-      quota?: { skipped: Array<{ provider: string; model: string }>; note: string }
+      diagnostics?: {
+        breaker?: { skipped: Array<{ provider: string; model: string }>; allTripped: boolean; note: string }
+        quota?: { skipped: Array<{ provider: string; model: string }>; note: string }
+      }
     }
     // 首项是显式模型，照常派出（不因熔断或额度跳过）。
     expect(agentOptions).toMatchObject({ provider: 'g1', model: 'm1' })
     expect(result.model).toEqual({ provider: 'g1', model: 'm1' })
     // 显式首项不出现在 breaker.skipped / quota.skipped 里（它已作为首项派出，不算被跳过）。
-    expect(result.breaker?.skipped ?? []).not.toContainEqual({ provider: 'g1', model: 'm1' })
-    expect(result.quota?.skipped ?? []).not.toContainEqual({ provider: 'g1', model: 'm1' })
+    expect(result.diagnostics?.breaker?.skipped ?? []).not.toContainEqual({ provider: 'g1', model: 'm1' })
+    expect(result.diagnostics?.quota?.skipped ?? []).not.toContainEqual({ provider: 'g1', model: 'm1' })
   })
 
   it('(b2) 显式模型生效级别无其他候选（请求 medium 但显式模型只属 high）也成功，回退链仅显式首项', async () => {
@@ -1445,12 +1454,10 @@ describe('dispatch explicit model — B4 边界覆盖', () => {
     })
     const result = (await run(tool, { ...BASE_ARGS, provider: 'g1', model: 'hi' })) as {
       model?: { provider: string; model: string }
-      explicitModel?: { provider: string; model: string }
     }
     // 不因 medium 无候选而拒绝，显式 high 模型作为首项（也是唯一项）派出。
     expect(agentOptions).toMatchObject({ provider: 'g1', model: 'hi' })
     expect(result.model).toEqual({ provider: 'g1', model: 'hi' })
-    expect(result.explicitModel).toEqual({ provider: 'g1', model: 'hi' })
     expect(runs.get('child-onlyhi')?.sequence).toEqual([{ provider: 'g1', model: 'hi' }])
   })
 
@@ -1573,6 +1580,7 @@ describe('dispatch explicit model — B4 边界覆盖', () => {
       explicitModel?: unknown
       model?: { provider: string; model: string }
       level: { requested: string; used: string; source: string; explicit?: unknown }
+      diagnostics?: { levelFallback?: unknown }
     }
     // 无显式模型：不返回 explicitModel / level.explicit，首项按 level 洗牌选出（顺序不固定，断言集合）。
     expect(result).not.toHaveProperty('explicitModel')
@@ -1582,7 +1590,7 @@ describe('dispatch explicit model — B4 边界覆盖', () => {
     expect(result.level.requested).toBe('medium')
     expect(result.level.used).toBe('medium')
     expect(result.level.source).toBe('default')
-    expect(result.level).not.toHaveProperty('fallback')
+    expect(result.diagnostics?.levelFallback).toBeUndefined()
     // 回退链包含两个候选（顺序可能因洗牌而异，用集合断言）。
     const seq = runs.get('child-nodefault')?.sequence ?? []
     expect(seq).toHaveLength(2)
@@ -1768,13 +1776,8 @@ describe('dispatch explicit model list — models 数组', () => {
     const result = (await run(tool, { ...BASE_ARGS, models })) as any
     const expected = [p('g1', 'm4'), p('g1', 'm2'), p('g1', 'm3'), p('g1', 'm1')]
     expect(result.model).toEqual(p('g1', 'm4'))
-    expect(result.explicitModel).toEqual(p('g1', 'm4'))
-    expect(result.explicitModels).toEqual(expected)
-    expect(result.level.explicit).toEqual(p('g1', 'm4'))
-    expect(result).not.toHaveProperty('level.fallback')
-    expect(result).not.toHaveProperty('breaker')
-    expect(result).not.toHaveProperty('catalog')
-    expect(result).not.toHaveProperty('quota')
+    expect(result.level).toEqual({ requested: 'medium', used: 'medium', source: 'default' })
+    expect(result).not.toHaveProperty('diagnostics')
     expect(agentOptions).toMatchObject({ provider: 'g1', model: 'm4' })
     expect(runs.get('child-list-4')?.sequence).toEqual(expected)
     const assignments = await records.list('root-1', { kind: 'assignment' })
@@ -1806,7 +1809,6 @@ describe('dispatch explicit model list — models 数组', () => {
     const result = (await run(tool, { ...BASE_ARGS, models: [p('g1', 'm1'), p('g1', 'm2'), p('g1', 'm3')] })) as any
     // m1 显式权重 0、m2 model-wide 权重 0 → 都排除；只剩 m3（无匹配项按默认 5）。
     expect(result.model).toEqual(p('g1', 'm3'))
-    expect(result.explicitModels).toEqual([p('g1', 'm3')])
     expect(runs.get('child-w')?.sequence).toEqual([p('g1', 'm3')])
   })
 
@@ -1839,12 +1841,8 @@ describe('dispatch explicit model list — models 数组', () => {
     })
     const result = (await run(tool, { ...BASE_ARGS, level: 'high', models: [p('g1', 'm1'), p('g1', 'm2')] })) as any
     expect(result.model).toEqual(p('g1', 'm1'))
-    expect(result.explicitModels).toEqual([p('g1', 'm1'), p('g1', 'm2')])
-    expect(result.level).toMatchObject({ requested: 'high', used: 'low', source: 'explicit', explicit: p('g1', 'm1') })
-    expect(result).not.toHaveProperty('level.fallback')
-    expect(result).not.toHaveProperty('breaker')
-    expect(result).not.toHaveProperty('catalog')
-    expect(result).not.toHaveProperty('quota')
+    expect(result.level).toEqual({ requested: 'high', used: 'low', source: 'explicit' })
+    expect(result).not.toHaveProperty('diagnostics')
     expect(runs.get('child-skip')?.sequence).toEqual([p('g1', 'm1'), p('g1', 'm2')])
     expect(quotaJudge).not.toHaveBeenCalled()
     expect(hasRoom).not.toHaveBeenCalled()
@@ -1926,6 +1924,7 @@ describe('dispatch explicit model list — models 数组', () => {
     const defaultResult = (await run(defaultTool, BASE_ARGS)) as Record<string, unknown>
     expect(defaultResult).not.toHaveProperty('explicitModels')
     expect(defaultResult).not.toHaveProperty('explicitModel')
+    expect(defaultResult).not.toHaveProperty('diagnostics')
     expect(runs.get('child-default')?.sequence).toHaveLength(2)
 
     const singleTool = buildDispatchTool({
@@ -1938,7 +1937,8 @@ describe('dispatch explicit model list — models 数组', () => {
     })
     const singleResult = (await run(singleTool, { ...BASE_ARGS, provider: 'g1', model: 'm1' })) as Record<string, unknown>
     expect(singleResult).not.toHaveProperty('explicitModels')
-    expect(singleResult.explicitModel).toEqual(p('g1', 'm1'))
+    expect(singleResult.model).toEqual(p('g1', 'm1'))
+    expect(singleResult).not.toHaveProperty('diagnostics')
     expect(runs.get('child-single')?.sequence).toEqual([p('g1', 'm1'), p('g1', 'm2')])
   })
 })
@@ -1957,13 +1957,15 @@ describe('dispatch_title — 新建子会话固定标题', () => {
       renameChildTitle,
     })
     const result = (await run(tool, { ...BASE_ARGS, title: '  执行者.#12.修复登录  ' })) as {
+      ok: boolean
       childId: string
       taskId: string
-      titleStatus: { requested: string; applied: boolean; title?: string }
+      diagnostics?: { titleStatus?: { requested: string; applied: boolean; title?: string } }
     }
     expect(renameChildTitle).toHaveBeenCalledWith('child-title', '执行者.#12.修复登录')
     expect(sub.started()!.label).toBe(`执行者·${result.taskId}`)
-    expect(result.titleStatus).toEqual({ requested: '执行者.#12.修复登录', applied: true, title: '执行者.#12.修复登录' })
+    // 标题设置成功不是异常：不附 diagnostics；标题失败才进 diagnostics.titleStatus。
+    expect(result).not.toHaveProperty('diagnostics')
   })
 
   it('标题设置返回失败：派发仍成功，结果保留 childId 与原因', async () => {
@@ -1974,10 +1976,10 @@ describe('dispatch_title — 新建子会话固定标题', () => {
     const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog(), renameChildTitle })
     const result = (await run(tool, { ...BASE_ARGS, title: '固定标题' })) as {
       childId: string
-      titleStatus: { requested: string; applied: boolean; reason: string }
+      diagnostics?: { titleStatus?: { requested: string; applied: boolean; reason: string } }
     }
     expect(result.childId).toBe('child-title-fail')
-    expect(result.titleStatus).toEqual({ requested: '固定标题', applied: false, reason: 'rename denied' })
+    expect(result.diagnostics?.titleStatus).toEqual({ requested: '固定标题', applied: false, reason: 'rename denied' })
     expect(await records.list('root-1', { kind: 'assignment' })).toHaveLength(1)
   })
 
@@ -1994,10 +1996,10 @@ describe('dispatch_title — 新建子会话固定标题', () => {
     })
     const result = (await run(tool, { ...BASE_ARGS, title: '固定标题' })) as {
       childId: string
-      titleStatus: { applied: boolean; reason: string }
+      diagnostics?: { titleStatus?: { applied: boolean; reason: string } }
     }
     expect(result.childId).toBe('child-title-throw')
-    expect(result.titleStatus).toEqual({ requested: '固定标题', applied: false, reason: 'title service offline' })
+    expect(result.diagnostics?.titleStatus).toEqual({ requested: '固定标题', applied: false, reason: 'title service offline' })
   })
 
   it('标题服务缺失：派发仍成功，结果说明标题未设置', async () => {
@@ -2007,11 +2009,11 @@ describe('dispatch_title — 新建子会话固定标题', () => {
     const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
     const result = (await run(tool, { ...BASE_ARGS, title: '固定标题' })) as {
       childId: string
-      titleStatus: { applied: boolean; reason: string }
+      diagnostics?: { titleStatus?: { applied: boolean; reason: string } }
     }
     expect(result.childId).toBe('child-no-title-service')
-    expect(result.titleStatus.applied).toBe(false)
-    expect(result.titleStatus.reason).toContain('标题服务不可用')
+    expect(result.diagnostics?.titleStatus?.applied).toBe(false)
+    expect(result.diagnostics?.titleStatus?.reason).toContain('标题服务不可用')
   })
 
   it('不传 title：不调用 rename，返回里没有 titleStatus', async () => {
@@ -2022,7 +2024,7 @@ describe('dispatch_title — 新建子会话固定标题', () => {
     const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog(), renameChildTitle })
     const result = (await run(tool, BASE_ARGS)) as Record<string, unknown>
     expect(renameChildTitle).not.toHaveBeenCalled()
-    expect(result).not.toHaveProperty('titleStatus')
+    expect(result).not.toHaveProperty('diagnostics')
   })
 
   it('空标题、非字符串与超过 80 UTF-8 字节：创建子会话前拒绝', async () => {
@@ -2037,8 +2039,9 @@ describe('dispatch_title — 新建子会话固定标题', () => {
     expect(sub.started()).toBeUndefined()
     expect(renameChildTitle).not.toHaveBeenCalled()
 
-    const exact = await run(tool, { ...BASE_ARGS, title: `${'汉'.repeat(26)}ab` }) as { titleStatus: { applied: boolean } }
-    expect(exact.titleStatus.applied).toBe(true)
+    const exact = await run(tool, { ...BASE_ARGS, title: `${'汉'.repeat(26)}ab` }) as { ok: boolean; diagnostics?: unknown }
+    expect(exact.ok).toBe(true)
+    expect(exact).not.toHaveProperty('diagnostics')
   })
 
   it('continue 带 title：拒绝，不投递、不改任务正文、不设置标题', async () => {
@@ -2090,12 +2093,13 @@ describe('dispatch_title — 新建子会话固定标题', () => {
       renameChildTitle: async () => ({ ok: true, title: '固定标题' }),
     })
     const result = (await run(tool, { ...BASE_ARGS, title: '固定标题' })) as {
+      ok: boolean
       childId: string
-      recordError: string
-      titleStatus: { applied: boolean }
+      diagnostics?: { recordError?: string; titleStatus?: { applied: boolean } }
     }
+    expect(result.ok).toBe(true)
     expect(result.childId).toBe('child-record-error')
-    expect(result.recordError).toContain('disk full')
-    expect(result.titleStatus.applied).toBe(true)
+    expect(result.diagnostics?.recordError).toContain('disk full')
+    expect(result.diagnostics?.titleStatus).toBeUndefined()
   })
 })

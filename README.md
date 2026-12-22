@@ -42,11 +42,15 @@ Router 接到任务的第一动作不是建任务、派发，而是**拷问式�
 - **spawn**：轻装新建子会话，任务说明材料自足，子会话不继承 Router 的对话历史。这是常规默认；子会话的背景由任务说明、交接单与工作记录传递（子会话自己读记录）。
 - **continue**：向既有子会话追加要求（把追加内容拼进任务描述），不新建。
 
-新建子会话时可传可选参数 `title`。标题去首尾空白后不能为空，最多 80 个 UTF-8 字节；只在 `spawn` 生效，`continue` 不接受。设置成功后标题被固定，不会被自动生成覆盖。标题服务不可用、取不到活会话或设置失败都不拦派发，结果里的 `titleStatus` 会说明原因。不传 `title` 时不改标题，也不增加返回字段。
+新建子会话时可传可选参数 `title`。标题去首尾空白后不能为空，最多 80 个 UTF-8 字节；只在 `spawn` 生效，`continue` 不接受。设置成功后标题被固定，不会被自动生成覆盖。标题服务不可用、取不到活会话或设置失败都不拦派发，原因写在 `diagnostics.titleStatus`（正常派发不带 `diagnostics`）。不传 `title` 时不改标题，也不增加返回字段。
 
 `fork` 派发已撤掉（2026-12-17）：背景应由任务说明、交接单与记录承载，继承父对话历史会每轮重发、多烧 token、放大视角噪声；历史与原因见设计文档 §9.8。
 
 **prompt cache 与省 token 的关键（方案 B，2026-12-22 起）**：每个会话的规则在创建时固定进系统提示词（唯一一条 `complete: true` 的 `router-rules` 段，落盘为 `collaboration/sessions/<sha256(sessionId)>.rules.json`）：根会话拿中性身份 + Router 手册全文 + 角色目录 + 工具用法，子会话拿中性身份 + 角色职责全文 + 子会话工作协议（不含手册与角色目录）。历史只追加，规则不再每步重渲染；工作记录也不自动注入，由工具按需查询。改手册 / 角色只影响之后新开的会话，已有会话要人在工作台显式刷新（`POST /router/collaboration/session-rules/refresh`），安全收紧（`collaboration/security.json`）按内容哈希只增采纳、拼进同一段。相邻请求只有尾部新增内容变化，前缀缓存才能持续命中。
+
+**工具首次返回收短（2026-12-22 起）**：进历史的是 `output.render`，所以创建/更新/角色工具只回执关键字段，不回显正文或职责全文：`router_record_create` 回 `{ok, id, taskId, kind, title, workLabel?, path}`；`router_record_update` 回 `{ok, id, taskId, title, workLabel?, updatedAt, path}`；`router_role_list` 回 `[{id, name, summary}]`（summary = 职责首个非空行），`router_role_save` 回 `{id, name, summary}`；`router_dispatch` 正常回 `{ok, childId, taskId, createdTask, recordId, model?, level:{requested, used, source}}`，异常明细（记录没写上、级别退让、熔断/目录/额度跳过、标题没改成、绑定回退）只放 `diagnostics`；`router_compact` 成功回 `{compacted:true, shadowedCount, taskCount, checkpointSeq, estimate}`，不回交接单正文。`router_record_read` / `router_record_list` / `router_role_read` 保持完整正文与过滤。失败仍走工具错误（`code` + `message`）。存储层与工作台 HTTP 路由不变。
+
+**前缀与缓存统计（2026-12-22 起）**：`src/collaboration/prefix-stats.ts` 在预设作用域的 `context.ts` 里监听 `llm/stream`（主对话请求，忽略带 `purpose` 的辅助调用）与 `session/event`（助手消息 usage、`compaction/start|end`）。请求按稳定顺序（tools 在前、messages 在后）拼字节算 sha256 与相邻请求公共前缀字节，`stablePrefixRatio = 公共前缀字节 / 上一次总字节`；变化点只允许 `rules / safety / tools / time-context / compaction / tail / unknown`，刷新、安全收紧、压缩那一步不计入正常一致率（`prefix.normal` 单独统计）。用量只记助手消息的三个字段 `inputTokens`（未缓存量，不再减 `cacheReadTokens`）、`cacheReadTokens`、`cacheWriteTokens`，无 usage 记空不估算；压缩记发起/成功/失败/`notSmaller`，自交接因 <50% 被拒单独计数（不算失败）。每个会话第一次见到 tools 时记工具表字节长度与 sha256（可选估算）。进程内按会话累计，可选追加 `collaboration/prefix-stats/<sha256(sessionId)>.jsonl`（只追加，不含消息正文 / 工具 schema 原文）；工作台 `GET /router/collaboration/prefix-stats?sessionId=` 返回累计数字、变化点计数与工具表哈希/字节，不返回原文。验收读法：相邻请求前缀一致率 = `prefix.stablePrefixRatio`（ratio===1 次数 / 有比值次数），未缓存输入 = `usage.inputTokens`，压缩失败率 = `compaction.failureRate`（宿主 `compaction/end` 带 error 次数 / `compaction/start` 次数），主动压缩缩减比例按 `estimate`（`meter` / `cjk-4`）分开统计。
 
 **共享任务背景（2026-12-17 起）**：子会话不继承 Router 的对话历史，但同一任务树的成员仍要共享同一段背景。派发时插件从工作记录沿 `parentRecordId` 上溯到任务树的顶层任务（没有父任务的那条），取它的标题与完整说明，生成一段「## 任务背景（所有团队成员共享）」放在初始指令**最前面**：
 
@@ -91,8 +95,7 @@ Router 接到任务的第一动作不是建任务、派发，而是**拷问式�
   显式标签 > 内置预填 > 默认 medium（身份按「提供方 + 模型」逐字精确，允许正斜杠 id），派发链为：按级别取候选
   → 与宿主可路由目录求交（未安装/隐藏/failures/组内缺失剔除并按 `provider-empty`/`missing` 归因）→ 熔断 →
   额度 → 均匀洗牌取首位。退让链 `[L, 中]`：高级别无可路由候选（或全被额度跳过）退到中档继续派，中档无
-  可路由候选才拒绝；中档是退让终点，中档额度不足时忽略额度照常派。返回 `level` 是嵌套对象
-  `{requested, used, source, fallback, note}`。级别依赖宿主 `sessionController`（模型目录服务，由
+  可路由候选才拒绝；中档是退让终点，中档额度不足时忽略额度照常派。返回顶层 `level` 只有 `{requested, used, source}`；级别退让的归因（`fallback`）放 `diagnostics.levelFallback`。级别依赖宿主 `sessionController`（模型目录服务，由
   `@deepseek-ai/dsh-web-app` 提供、dsh-base 不含），所以按级别派发只在装了 web-app 类宿主的桌面版 / web 版
   可用，没装的宿主里 `router_dispatch` 会被拒绝并点名「需要 web-app 类宿主」。各模型行设置页每行有「能力级别」
   下拉（逐行选择即保存），「模型」页底部有跨提供方的能力级别面板；标签存 `<dataDir>/collaboration/model-levels.json`
@@ -104,8 +107,8 @@ Router 接到任务的第一动作不是建任务、派发，而是**拷问式�
   （含更早的交接单）一次性替换成一份**交接单**（从工作记录生成任务行：状态 / 标题 / taskId / 子会话 /
   最近报告，不复制任务正文；可选的需求背景四点映射到「原始目标 / 后续仍然有效的要求」；模型附的
   notes 进「关键结论 / 已确认的决定 / 未决问题」；另列必要引用与下一步），不花一次模型调用。
-  落地前先估算缩减比例（优先宿主 `tokenMeter`，否则汉字 1 / 其余 4 字 1），不足 50% 返回 `compacted:false`
-  且不写 surface；不自动触发，阶段结束 / 进入新阶段 / 上下文明显变长时再调。交接后同一会话继续
+  落地前先估算缩减比例（优先宿主 `tokenMeter`，否则汉字 1 / 其余 4 字 1），不足 50% 返回 `compacted:false`（`reason` / `estimatedReduction` / `estimate`）
+  且不写 surface；成功返回 `{compacted:true, shadowedCount, taskCount, checkpointSeq, estimate}`，不回交接单正文；不自动触发，阶段结束 / 进入新阶段 / 上下文明显变长时再调。交接后同一会话继续
   （会话 ID、子会话树、工作记录不变）。当前轮不动、工具调用/结果不切开。
 - **规则固定、记录按需**：规则快照会话级固定，历史只追加；工作记录靠工具查，不再每步重渲染任务。
 - **角色是提示规则**：Router 的行事规则在**固定名文件**里
@@ -218,7 +221,7 @@ src/entry.ts              宿主侧入口（装配单 preset + 协作记录服�
 src/tools.ts              十条协作工具行（@goodjin2/dsh-router/tools）→ dist/tools.js
 src/context.ts            规则快照段行（@goodjin2/dsh-router/context；唯一 complete 段 router-rules）→ dist/context.js
 src/client/               浏览器半边（协作工作台面板 + 资料 API + 状态 store + ui-kit 基线）→ lib/client.js
-src/collaboration/        两级协作核心：records/roles 存储与同步角色目录缓存、dispatch（可选 taskId / spawn / continue / 启动前写规则快照）、session-rules、compact、tools/prompt/router-prompt/context/runtime、routes
+src/collaboration/        两级协作核心：records/roles 存储与同步角色目录缓存、dispatch（可选 taskId / spawn / continue / 启动前写规则快照）、session-rules、prefix-stats、compact、tools/prompt/router-prompt/context/runtime、routes
 cordis.patch.yml          装载行（裸包名根服务行 + 一条静态 Router 预设行 + 原生执行/提问/指令/压缩/子会话工具行）
 tests/                    collaboration/* 单元测试 + bundle/entry/tracked-install/preset-rows/validate-row 装载接线
 scripts/                  check-subrows / check-collaboration-host / check-collaboration-client 候选核查

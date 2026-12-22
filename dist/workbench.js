@@ -480,6 +480,8 @@ const COLLABORATION_ROLE_PROBLEMS_PATH = "/router/collaboration/role-problems";
 const COLLABORATION_DISPATCHED_SESSIONS_PATH = "/router/collaboration/dispatched-sessions";
 /** 工作台显式刷新某个会话的规则快照（人管理面；模型没有对应工具）。 */
 const COLLABORATION_SESSION_RULES_REFRESH_PATH = "/router/collaboration/session-rules/refresh";
+/** 前缀一致性与缓存统计（GET ?sessionId=；只返回累计数字与哈希，不返回原文）。 */
+const COLLABORATION_PREFIX_STATS_PATH = "/router/collaboration/prefix-stats";
 /** POST 体上限：1MiB（1024×1024）简单 UI 传输限（非源存储约束）；按累计字节计，非 string 长度。 */
 const BODY_LIMIT = 1024 * 1024;
 /**
@@ -1044,6 +1046,16 @@ function registerCollaborationRoutes(ctx, deps) {
 			})
 		};
 	});
+	/** 前缀一致性与缓存统计累计（GET ?sessionId=）：只返回数字、变化点计数与工具表哈希/字节，不含原文。 */
+	handle(COLLABORATION_PREFIX_STATS_PATH, ["GET"], async (request) => {
+		const sessionId = new URL(request.url ?? "/", "http://localhost").searchParams.get("sessionId") ?? "";
+		if (sessionId.trim() === "" || /[/\\\0]/.test(sessionId)) throw new CollaborationError("INVALID_INPUT", "sessionId 查询参数必填，且不得含路径分隔符或空字节");
+		if (deps.prefixStats === void 0) throw new CollaborationError("IO_ERROR", "前缀统计服务不可用");
+		return {
+			status: 200,
+			body: JSON.stringify(deps.prefixStats.snapshot(sessionId))
+		};
+	});
 	handle(COLLABORATION_ROLE_PROBLEMS_PATH, ["GET"], async () => {
 		const problems = deps.roleProblems === void 0 ? [] : await deps.roleProblems();
 		return {
@@ -1132,6 +1144,7 @@ function apply(ctx) {
 			roles: ctx.routerCollaboration.roles,
 			routerPrompt: ctx.routerCollaboration.routerPrompt,
 			sessionRules: ctx.routerCollaboration.sessionRules,
+			prefixStats: ctx.routerCollaboration.prefixStats,
 			sessionController: () => scFace,
 			llm: () => llmFace,
 			modelLevels: ctx.routerCollaboration.modelLevels,
@@ -1140,7 +1153,7 @@ function apply(ctx) {
 			roleProblems: ctx.routerCollaboration.roleProblems,
 			dispatchedSessions: createDispatchedSessionsSource({ dataDir: ctx.routerCollaboration.dataDir })
 		});
-		console.log("[dsh-router] workbench routes registered: /router/collaboration/records, /router/collaboration/record, /router/collaboration/roles, /router/collaboration/models, /router/collaboration/prompt, /router/collaboration/model-levels, /router/collaboration/model-weights, /router/collaboration/provider-concurrency, /router/collaboration/role-problems, /router/collaboration/dispatched-sessions, /router/collaboration/session-rules/refresh");
+		console.log("[dsh-router] workbench routes registered: /router/collaboration/records, /router/collaboration/record, /router/collaboration/roles, /router/collaboration/models, /router/collaboration/prompt, /router/collaboration/model-levels, /router/collaboration/model-weights, /router/collaboration/provider-concurrency, /router/collaboration/role-problems, /router/collaboration/dispatched-sessions, /router/collaboration/session-rules/refresh, /router/collaboration/prefix-stats");
 	} catch (error) {
 		console.warn("[dsh-router] workbench routes registration failed:", error instanceof Error ? error.message : String(error));
 	}

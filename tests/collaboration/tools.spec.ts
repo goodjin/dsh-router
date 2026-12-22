@@ -250,23 +250,31 @@ describe('buildCollaborationTools — names & schemas', () => {
     expect(read.required).toEqual(['name'])
   })
 
-  it('output schema describes real returned shape (record+path), not invented success flags', () => {
+  it('output schema describes trimmed returned shapes (create/update/role summary); read/list keep full records', () => {
     const create = byName.get('router_record_create')!.output.schema as JsonSchema
-    expect(create.required).toEqual(['record', 'path'])
-    const rec = create.properties!.record as JsonSchema
-    expect(rec.required).toContain('id')
-    expect(rec.required).toContain('taskId')
-    expect(rec.required).toContain('rootSessionId')
-    expect(rec.required).toContain('createdAt')
-    expect(rec.properties!.kind).toBeDefined()
+    expect(create.required).toEqual(['ok', 'id', 'taskId', 'kind', 'title', 'path'])
+    expect(Object.keys(create.properties ?? {})).not.toContain('body')
+    expect(Object.keys(create.properties ?? {})).not.toContain('record')
+    const update = byName.get('router_record_update')!.output.schema as JsonSchema
+    expect(update.required).toEqual(['ok', 'id', 'taskId', 'title', 'updatedAt', 'path'])
+    expect(Object.keys(update.properties ?? {})).not.toContain('body')
+    const read = byName.get('router_record_read')!.output.schema as JsonSchema
+    expect(read.required).toEqual(['record', 'path'])
+    expect((read.properties!.record as JsonSchema).required).toContain('body')
+    const list = byName.get('router_record_list')!.output.schema as JsonSchema
+    expect(list.type).toBe('array')
+    expect((list.items as JsonSchema).required).toContain('body')
+    const roleList = byName.get('router_role_list')!.output.schema as JsonSchema
+    expect(roleList.type).toBe('array')
+    expect((roleList.items as JsonSchema).required).toEqual(['id', 'name', 'summary'])
+    expect(Object.keys((roleList.items as JsonSchema).properties ?? {})).not.toContain('description')
+    const roleSave = byName.get('router_role_save')!.output.schema as JsonSchema
+    expect(roleSave.required).toEqual(['id', 'name', 'summary'])
+    expect(Object.keys(roleSave.properties ?? {})).not.toContain('description')
     // no invented approved/success business flag anywhere
     const json = JSON.stringify(create)
     expect(json).not.toContain('approved')
     expect(json).not.toContain('"success"')
-    const list = byName.get('router_record_list')!.output.schema as JsonSchema
-    expect(list.type).toBe('array')
-    const roleList = byName.get('router_role_list')!.output.schema as JsonSchema
-    expect(roleList.type).toBe('array')
   })
 })
 
@@ -507,6 +515,7 @@ describe('buildCollaborationTools — real owned store roundtrip', () => {
       update: tools.find((t) => t.name === 'router_record_update')!,
       roleSave: tools.find((t) => t.name === 'router_role_save')!,
       roleRead: tools.find((t) => t.name === 'router_role_read')!,
+      roleList: tools.find((t) => t.name === 'router_role_list')!,
     }
   }
 
@@ -515,27 +524,40 @@ describe('buildCollaborationTools — real owned store roundtrip', () => {
   it('record_create → record_read → record_list → record_update roundtrip', async () => {
     const r = await makeReal()
     const created = await r.create.execute(
-      { rootSessionId: ROOT, input: { kind: 'task', title: '任务一', body: '目标' } },
+      { rootSessionId: ROOT, input: { kind: 'task', title: '任务一', body: '目标正文不进首次返回' } },
       {},
     )
-    const createdRec = (created as { record: { id: string; taskId: string } }).record
+    const createdRec = created as { ok: boolean; id: string; taskId: string; kind: string; title: string; path: string }
+    expect(createdRec.ok).toBe(true)
     expect(createdRec.taskId).toBe(createdRec.id) // task record id == taskId
+    expect(createdRec.kind).toBe('task')
+    expect(createdRec.title).toBe('任务一')
+    expect(createdRec.path).toContain('collaboration')
+    expect(JSON.stringify(createdRec)).not.toContain('目标正文不进首次返回')
 
     const readBack = await r.read.execute(
       { rootSessionId: ROOT, taskId: createdRec.id, recordId: createdRec.id },
       {},
     )
-    expect((readBack as { record: { title: string } }).record.title).toBe('任务一')
+    expect((readBack as { record: { title: string; body: string } }).record.title).toBe('任务一')
+    expect((readBack as { record: { body: string } }).record.body).toBe('目标正文不进首次返回')
 
     const listed = await r.list.execute({ rootSessionId: ROOT }, {})
     expect((listed as unknown[]).length).toBeGreaterThanOrEqual(1)
+    expect((listed as Array<{ body?: string }>)[0]?.body).toBe('目标正文不进首次返回')
 
     const updated = await r.update.execute(
-      { rootSessionId: ROOT, taskId: createdRec.id, recordId: createdRec.id, patch: { body: '更新后', workLabel: '进行中' } },
+      { rootSessionId: ROOT, taskId: createdRec.id, recordId: createdRec.id, patch: { body: '更新后正文', workLabel: '进行中' } },
       {},
     )
-    expect((updated as { record: { body: string } }).record.body).toBe('更新后')
-    expect((updated as { record: { workLabel: string } }).record.workLabel).toBe('进行中')
+    const updatedRec = updated as { ok: boolean; id: string; taskId: string; title: string; workLabel?: string; updatedAt: number; path: string }
+    expect(updatedRec.ok).toBe(true)
+    expect(updatedRec.workLabel).toBe('进行中')
+    expect(typeof updatedRec.updatedAt).toBe('number')
+    expect(JSON.stringify(updatedRec)).not.toContain('更新后正文')
+    const afterUpdate = await r.read.execute({ rootSessionId: ROOT, taskId: createdRec.id, recordId: createdRec.id }, {})
+    expect((afterUpdate as { record: { body: string; workLabel: string } }).record.body).toBe('更新后正文')
+    expect((afterUpdate as { record: { workLabel: string } }).record.workLabel).toBe('进行中')
   })
 
   it('role save (manual store) → model tool read; and model tool save → manual store read (shared template store)', async () => {
@@ -547,11 +569,22 @@ describe('buildCollaborationTools — real owned store roundtrip', () => {
     expect((viaTool as { name: string }).name).toBe('调研')
 
     // model tool save next
-    const viaSave = await r.roleSave.execute({ input: { name: '文档', description: '写文档' } }, {})
-    const savedName = (viaSave as { name: string }).name
+    const viaSave = await r.roleSave.execute({ input: { name: '文档', description: '写文档\n\n详细说明' } }, {})
+    const saved = viaSave as { id: string; name: string; summary: string }
+    expect(saved.name).toBe('文档')
+    expect(saved.summary).toBe('写文档')
+    expect(JSON.stringify(saved)).not.toContain('详细说明')
     // manual store read sees it
-    const manualRead = await r.roles.read(savedName)
+    const manualRead = await r.roles.read(saved.id)
     expect(manualRead.name).toBe('文档')
+
+    // role_list 只返回摘要（不回显职责全文）；role_read 保持完整
+    const listedRoles = await r.roleList.execute({}, {}) as Array<{ id: string; name: string; summary: string }>
+    const listedDoc = listedRoles.find((role) => role.name === '文档')
+    expect(listedDoc).toMatchObject({ id: saved.id, name: '文档', summary: '写文档' })
+    expect(JSON.stringify(listedRoles)).not.toContain('详细说明')
+    const fullRead = await r.roleRead.execute({ name: '文档' }, {}) as { description: string }
+    expect(fullRead.description).toContain('详细说明')
   })
 })
 

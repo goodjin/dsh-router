@@ -1,6 +1,6 @@
 # 上下文稳定性（方案 B）最小实施方案
 
-日期：2026-12-22。状态：设计 v2，未改实现。v1 同日初稿，本版按代码评审 `39396dd8` 与找茬复核 `ce21cc45` 落定口径。依据仍是主任务 `9724c016`、调研 `dd50290f` 与 `1d9588c7`，并按已安装宿主 0.3.0-rc.2 源码复核（副本 `/tmp/dsh-nm/@deepseek-ai/`）。官方文档镜像仍是 0.2.2，冲突处以 0.3 源码为准。
+日期：2026-12-22。状态：设计 v2，已按两块实施（第一块 8004721，第二块同分支后续提交）。v1 同日初稿，本版按代码评审 `39396dd8` 与找茬复核 `ce21cc45` 落定口径。依据仍是主任务 `9724c016`、调研 `dd50290f` 与 `1d9588c7`，并按已安装宿主 0.3.0-rc.2 源码复核（副本 `/tmp/dsh-nm/@deepseek-ai/`）。官方文档镜像仍是 0.2.2，冲突处以 0.3 源码为准。
 
 ## v2 修订
 
@@ -253,6 +253,8 @@ v2 做法：插件启动、角色服务建好之后，用 `readdirSync` / `readF
 不把请求正文写入统计文件或上下文。
 
 存放：进程内按 sessionId 记上一次指纹和累计次数。可选追加 `collaboration/prefix-stats/<sha256>.jsonl`，只含时间、比值、用量和变化点名字。`GET /router/collaboration/prefix-stats?sessionId=` 返回累计。变化点只允许：`rules`、`safety`、`tools`、`time-context`、`compaction`、`tail`、`unknown`。
+
+实现口径（2026-12-22 第二块）：`llm/stream` 只统计主对话请求（带 `purpose` 的压缩摘要/标题等辅助调用忽略）；tools 在前、messages 在后按稳定 JSON 字节拼接，追加消息时旧字节是新字节前缀。`GET` 返回 `{sessionId, requests, prefix:{compared, exact, stablePrefixRatio, average, last, normal:{compared, exact, stablePrefixRatio, average}}, usage:{inputTokens, cacheReadTokens, cacheWriteTokens, totalTokens, samples}, compaction:{started, succeeded, failed, notSmaller, selfHandoffRejected, failureRate}, tools:{bytes, sha256, estimatedTokens?}|null, changes:{...}, lastChange}`，不含消息正文或工具 schema 原文。验收读法：相邻请求前缀一致率 = `prefix.stablePrefixRatio`（ratio===1 次数 / 有比值次数；压缩/刷新/安全收紧不计入 `prefix.normal`）；未缓存输入 = `usage.inputTokens`；压缩失败率 = `compaction.failureRate`（宿主 `compaction/end` 带 error 次数 / `compaction/start` 次数）；主动压缩缩减比例按 `estimate`（`meter` / `cjk-4`）分开统计。
 
 验收读法：
 

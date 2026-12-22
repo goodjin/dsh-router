@@ -72,6 +72,8 @@ export const COLLABORATION_ROLE_PROBLEMS_PATH = '/router/collaboration/role-prob
 export const COLLABORATION_DISPATCHED_SESSIONS_PATH = '/router/collaboration/dispatched-sessions'
 /** 工作台显式刷新某个会话的规则快照（人管理面；模型没有对应工具）。 */
 export const COLLABORATION_SESSION_RULES_REFRESH_PATH = '/router/collaboration/session-rules/refresh'
+/** 前缀一致性与缓存统计（GET ?sessionId=；只返回累计数字与哈希，不返回原文）。 */
+export const COLLABORATION_PREFIX_STATS_PATH = '/router/collaboration/prefix-stats'
 
 /** 模型切换（派发时自动选模型）用的 llm 最小面。不要放进 webServer 那组必需 inject。 */
 export interface CollaborationLlm {
@@ -171,6 +173,8 @@ export interface CollaborationRouteDeps {
     refresh(sessionId: string): Promise<SessionRulesRefreshResult>
     refreshRoleCatalog?: () => unknown
   }
+  /** 前缀统计服务（GET prefix-stats 用；可选——缺席时返回 500 明确错误）。 */
+  prefixStats?: { snapshot(sessionId: string): unknown }
 }
 
 /** CollaborationError.code → HTTP 状态。 */
@@ -702,6 +706,19 @@ export function registerCollaborationRoutes(
       status: 200,
       body: JSON.stringify({ ok: true, contentHash: result.contentHash, previousHash: result.previousHash ?? null }),
     }
+  })
+
+  /** 前缀一致性与缓存统计累计（GET ?sessionId=）：只返回数字、变化点计数与工具表哈希/字节，不含原文。 */
+  handle(COLLABORATION_PREFIX_STATS_PATH, ['GET'], async (request) => {
+    const url = new URL(request.url ?? '/', 'http://localhost')
+    const sessionId = url.searchParams.get('sessionId') ?? ''
+    if (sessionId.trim() === '' || /[/\\\0]/.test(sessionId)) {
+      throw new CollaborationError('INVALID_INPUT', 'sessionId 查询参数必填，且不得含路径分隔符或空字节')
+    }
+    if (deps.prefixStats === undefined) {
+      throw new CollaborationError('IO_ERROR', '前缀统计服务不可用')
+    }
+    return { status: 200, body: JSON.stringify(deps.prefixStats.snapshot(sessionId)) }
   })
 
   // 主路径：Router 工作台自己用。

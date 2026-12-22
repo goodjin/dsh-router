@@ -21,6 +21,7 @@ import { personaPrompt } from './prompt.ts'
 import { CollaborationError } from './types.ts'
 import { COLLABORATION_TOOL_NAMES } from './tools.ts'
 import type { RoleDuty, SessionKind } from './role-duty.ts'
+import { roleDutySummary } from './roles.ts'
 
 /** 协作目录名（与 RecordStore/RoleStore 的命名空间一致；只拼一次）。 */
 const COLLABORATION_DIR = 'collaboration'
@@ -213,16 +214,8 @@ function renderRoles(roles: ReadonlyArray<{ name: string; description: string }>
   }
   return [
     header,
-    ...roles.map((role) => `- ${role.name}：${dutySummary(role.description) === '' ? '（无职责说明）' : dutySummary(role.description)}`),
+    ...roles.map((role) => `- ${role.name}：${roleDutySummary(role.description) === '' ? '（无职责说明）' : roleDutySummary(role.description)}`),
     '最新清单与详情用 router_role_list / router_role_read 查询；router_role_save 可新增或修改。',
   ]
 }
 
-/** 职责摘要：取第一个非空行（v2 两层结构的首行）。 */
-function dutySummary(description: string): string {
-  for (const line of description.split('\n')) {
-    const trimmed = line.trim()
-    if (trimmed !== '') return trimmed
-  }
-  return ''
-}

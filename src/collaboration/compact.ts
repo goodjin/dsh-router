@@ -55,6 +55,8 @@ export interface SurfaceOpReplace {
 }
 
 export interface SessionFace {
+  /** 会话 ID（真实宿主 Session 有；测试假对象可省）。 */
+  id?: string
   events: ReadonlyArray<SessionEventLike>
   surface: { nodes: ReadonlyArray<number> }
   append(
@@ -358,6 +360,8 @@ export function buildCompactTool(deps: {
   balancedBefore?: PairingCheck
   /** 宿主 tokenMeter（可选）：缩减估算优先用它；拿不到用 cjk-4。 */
   tokenMeter?: { estimateMessage?: (message: unknown) => number }
+  /** 因缩减 <50% 被拒（前缀统计用；不算失败）。 */
+  onBelowThresholdRejected?: (sessionId: string | undefined) => void
 }): ToolDefinition {
   const uuid = deps.uuid ?? randomUUID
   const balancedBefore = deps.balancedBefore ?? ((session, seq) => toolPairingBalancedBefore(session as never, seq as never))
@@ -405,16 +409,11 @@ export function buildCompactTool(deps: {
         properties: {
           compacted: { type: 'boolean' },
           reason: { type: 'string', description: 'compacted=false 时：为什么没有可压的新内容' },
-          compactionId: { type: 'string' },
           checkpointSeq: { type: 'number', description: '落地的那条交接单消息的 seq' },
-          startSeq: { type: 'number' },
-          endSeq: { type: 'number' },
           shadowedCount: { type: 'number', description: '被遮蔽的 surface 节点数' },
           estimatedReduction: { type: 'number', description: '估算缩减比例（1 - 交接单估算 / 被遮段估算；不足 0.5 不落地）' },
           estimate: { type: 'string', enum: ['meter', 'cjk-4'], description: '缩减估算算法' },
-          sinceCheckpointSeq: { type: 'number', description: '被取代范围里最近一份旧交接单的 seq；缺席 = 范围里没有旧交接单' },
           taskCount: { type: 'number' },
-          checkpoint: { type: 'string', description: '写进去的交接单正文（原样；下一步在被替换的 user/message 里也能看到它）' },
         },
         required: ['compacted'],
       },
@@ -498,6 +497,7 @@ export function buildCompactTool(deps: {
       const reduction = beforeTokens > 0 ? 1 - afterTokens / beforeTokens : 0
       if (reduction < 0.5) {
         const percent = Math.round(reduction * 10000) / 100
+        try { deps.onBelowThresholdRejected?.(session.id) } catch { /* 统计回调失败不影响返回 */ }
         return {
           compacted: false,
           reason: `缩减比例不足 50%（估算 ${String(percent)}%，算法 ${estimator.kind}）：不落地交接单`,
@@ -519,16 +519,10 @@ export function buildCompactTool(deps: {
         session.append('compaction/end', { turn: null, compactionId }, { surfaceOp: 'append' })
         return {
           compacted: true,
-          compactionId,
-          checkpointSeq: landed.seq,
-          startSeq: range.startSeq,
-          endSeq: range.endSeq,
           shadowedCount: range.shadowedSeqs.length,
-          sinceCheckpointSeq: range.sinceCheckpointSeq ?? undefined,
           taskCount: lines.length,
-          estimatedReduction: Math.round(reduction * 10000) / 10000,
+          checkpointSeq: landed.seq,
           estimate: estimator.kind,
-          checkpoint: text,
         }
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error)

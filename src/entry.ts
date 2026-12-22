@@ -28,6 +28,7 @@ import { createRoleCatalogCache, seedPresetRoles } from './collaboration/roles.t
 import { createRoleDutyService, type RoleDutyService } from './collaboration/role-duty.ts'
 import { createRouterPromptService, replaceLegacyFocusSection, replaceLegacyActiveTaskSection, type RouterPromptService } from './collaboration/router-prompt.ts'
 import { createSessionRulesService, type SessionRulesService } from './collaboration/session-rules.ts'
+import { createPrefixStatsService, type PrefixStatsService } from './collaboration/prefix-stats.ts'
 import {
   createModelSwitch,
   type ChildModelRun,
@@ -115,6 +116,11 @@ export interface RouterCollaborationFace {
    * 最终文本；派发 / 分流 / 刷新路由经它写快照（见 session-rules.ts）。
    */
   sessionRules: SessionRulesService
+  /**
+   * 前缀一致性与缓存统计（共享单实例）：监听注册在 context.ts 预设作用域；
+   * 自交接拒绝计数来自 tools 行；工作台 GET /router/collaboration/prefix-stats 读累计。
+   */
+  prefixStats: PrefixStatsService
   /** 本次 apply 的子会话候选游标。不落盘，卸载后不重建。 */
   childModelRuns: Map<string, ChildModelRun>
   /** 派发随机源（共享单实例）：均匀洗牌不需要多熵混合（洗牌本身就分散起点），
@@ -206,8 +212,11 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
   })
   // 同步角色目录缓存：启动时同步读一遍 collaboration/roles/*.md（懒生成快照用），角色保存后再读。
   const roleCatalog = createRoleCatalogCache(runtime.dataDir)
+  // 前缀与缓存统计：进程内累计 + 可选 jsonl；监听由 context 行在预设作用域注册。
+  const prefixStats = createPrefixStatsService({ dataDir: runtime.dataDir })
   // 会话级固定规则快照服务：组装回调同步取最终文本；派发/分流/刷新路由写快照。
   const sessionRules = createSessionRulesService({
+    onRulesTextChanged: (sessionId, change) => prefixStats.noteChange(sessionId, change),
     dataDir: runtime.dataDir,
     handbook: () => routerPrompt.get(),
     refreshHandbook: async () => { await routerPrompt.refresh() },
@@ -250,6 +259,7 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
     roleDuties,
     routerPrompt,
     sessionRules,
+    prefixStats,
     childModelRuns,
     nextDispatchRandom,
     modelBreakers,

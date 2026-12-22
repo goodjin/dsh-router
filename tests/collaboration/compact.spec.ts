@@ -238,15 +238,15 @@ describe('tool_lands_handoff — compactionId / 50% 门槛 / 模板', () => {
     expect(uuid).toHaveBeenCalledTimes(1)
     expect(result).toMatchObject({
       compacted: true,
-      compactionId: '11111111-1111-4111-8111-111111111111',
-      startSeq: 4,
-      endSeq: 8,
       shadowedCount: 3,
       taskCount: 2,
+      checkpointSeq: expect.any(Number),
       estimate: 'cjk-4',
     })
-    expect(result.estimate).toBe('cjk-4')
-    expect(result.estimatedReduction as number).toBeGreaterThanOrEqual(0.5)
+    expect(result).not.toHaveProperty('checkpoint')
+    expect(result).not.toHaveProperty('compactionId')
+    expect(result).not.toHaveProperty('startSeq')
+    expect(result).not.toHaveProperty('endSeq')
     expect(s.appended.map((a) => a.type)).toEqual(['compaction/start', 'user/message', 'compaction/end'])
     expect(s.appended.some((a) => a.type === 'compaction/summary')).toBe(false)
     // 0.3 事件体必带同一个 compactionId
@@ -257,7 +257,6 @@ describe('tool_lands_handoff — compactionId / 50% 门槛 / 模板', () => {
     const data = s.appended[1]!.data as { content: Array<{ text: string }>; source: unknown }
     expect(isCompactCheckpointSource(data.source as Parameters<typeof isCompactCheckpointSource>[0])).toBe(true)
     const text = data.content[0]!.text
-    expect(text).toBe(result.checkpoint)
     expect(text).toContain('# 交接单')
     expect(text).toContain('## 任务（共 2 条）')
     expect(text).toContain('- [进行中] 主任务（taskId：')
@@ -284,11 +283,11 @@ describe('tool_lands_handoff — compactionId / 50% 门槛 / 模板', () => {
       { type: 'turn/start' }, { type: 'user/message' }, { type: 'tool/call' },
     ])
     const tool = buildCompactTool({ records, uuid: () => 'u', balancedBefore: alwaysBalanced })
-    const result = (await tool.execute({
+    await tool.execute({
       rootSessionId: 'root-1',
       brief: { originalRequirement: '原始需求一句话', spec: '规范化说明一句话' },
-    }, EXEC(s))) as Record<string, unknown>
-    const text = result.checkpoint as string
+    }, EXEC(s))
+    const text = ((s.appended[1]!.data as { content: Array<{ text: string }> }).content[0]!.text)
     expect(text).toContain('## 原始目标')
     expect(text).toContain('原始需求一句话')
     expect(text).toContain('## 后续仍然有效的要求')
@@ -331,7 +330,7 @@ describe('tool_lands_handoff — compactionId / 50% 门槛 / 模板', () => {
     const result = (await tool.execute({ rootSessionId: 'root-1' }, EXEC(s))) as Record<string, unknown>
     expect(result.compacted).toBe(true)
     expect(result.estimate).toBe('meter')
-    expect(result.estimatedReduction).toBeCloseTo(0.9, 5)
+    expect(result).not.toHaveProperty('checkpoint')
     expect(estimateMessage).toHaveBeenCalledTimes(3) // 探针 1 次 + 被遮段/交接单各 1 次
   })
 
@@ -344,7 +343,8 @@ describe('tool_lands_handoff — compactionId / 50% 门槛 / 模板', () => {
     ])
     const tool = buildCompactTool({ records, uuid: () => 'u', balancedBefore: alwaysBalanced })
     const result = (await tool.execute({ rootSessionId: 'root-1' }, EXEC(s))) as Record<string, unknown>
-    expect(result).toMatchObject({ compacted: true, startSeq: 2, endSeq: 6, shadowedCount: 4, sinceCheckpointSeq: 3 })
+    expect(result).toMatchObject({ compacted: true, shadowedCount: 4 })
+    expect(s.appended[1]!.opts).toEqual({ surfaceOp: { op: 'replace', startSeq: 2, endSeq: 6 }, sourceEventSeqs: [2, 3, 5, 6] })
   })
 
   it('参数校验：坏参数 → INVALID_INPUT，不写事件', async () => {

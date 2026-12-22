@@ -394,3 +394,34 @@ describe('同步角色目录缓存', () => {
     expect(refreshed.entries.map((entry) => entry.name)).toEqual(['评审员'])
   })
 })
+
+describe('onRulesTextChanged — 刷新 / 安全收紧通知前缀统计', () => {
+  it('刷新改变最终文本 → rules；安全收紧采纳 → safety；未改变不通知', async () => {
+    const dir = await tempDir('router-rules-change-')
+    let handbook = '## Router 手册\n手册 A'
+    const changes: Array<{ sessionId: string; change: string }> = []
+    const service = createSessionRulesService({
+      dataDir: dir,
+      handbook: () => handbook,
+      roleCatalog: createRoleCatalogCache(dir),
+      kindOf: () => 'root',
+      onRulesTextChanged: (sessionId, change) => { changes.push({ sessionId, change }) },
+    })
+    service.textFor('root-1')
+    await service.flush()
+    handbook = '## Router 手册\n手册 B'
+    expect((await service.refresh('root-1')).ok).toBe(true)
+    expect(changes).toEqual([{ sessionId: 'root-1', change: 'rules' }])
+    // 同内容再刷新：不通知
+    expect((await service.refresh('root-1')).ok).toBe(true)
+    expect(changes).toHaveLength(1)
+    // 安全收紧：只在真正改变最终文本时通知 safety
+    await writeSecurity(dir, { revokedToolNames: ['tool-a'], notices: [] })
+    service.textFor('root-1')
+    expect(changes).toEqual([{ sessionId: 'root-1', change: 'rules' }, { sessionId: 'root-1', change: 'safety' }])
+    // 改松不通知
+    await writeSecurity(dir, { revokedToolNames: [], notices: [] })
+    service.textFor('root-1')
+    expect(changes).toHaveLength(2)
+  })
+})

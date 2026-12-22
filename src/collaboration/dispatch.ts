@@ -380,28 +380,12 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         type: 'object',
         additionalProperties: false,
         properties: {
+          ok: { type: 'boolean' },
           childId: { type: 'string' },
           taskId: { type: 'string', description: '本次派发归属（或自动新建）的任务 ID' },
           createdTask: { type: 'boolean', description: '本次是否自动新建了任务' },
-          record: {
-            type: 'object',
-            additionalProperties: false,
-            properties: { taskId: { type: 'string' }, recordId: { type: 'string' }, path: { type: 'string' } },
-          },
+          recordId: { type: 'string', description: '分工记录的记录编号（登记失败时不出现在顶层，见 diagnostics.recordError）' },
           messageId: { type: 'string', description: 'continue：追加要求已投递到既有子会话的宿主回执' },
-          recordError: { type: 'string' },
-          titleStatus: {
-            type: 'object',
-            additionalProperties: false,
-            description: '请求了 title 时才出现：子会话标题是否已固定；失败只说明原因，不影响派发',
-            properties: {
-              requested: { type: 'string', description: '去首尾空白后的请求标题' },
-              applied: { type: 'boolean', description: '是否已设置为固定标题' },
-              title: { type: 'string', description: '宿主实际保存的标题（设置成功时）' },
-              reason: { type: 'string', description: '标题未设置的原因（设置失败时）' },
-            },
-            required: ['requested', 'applied'],
-          },
           model: {
             type: 'object',
             additionalProperties: false,
@@ -412,57 +396,51 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
             },
             required: ['provider', 'model'],
           },
-          explicitModel: {
-            type: 'object',
-            additionalProperties: false,
-            description: '显式指定的模型（传了 provider + model 或 models 时才出现）：单模型时为首项，回退链去重续接按 level 选出的候选；列表时为列表加权后的实际首项',
-            properties: {
-              provider: { type: 'string' },
-              model: { type: 'string' },
-            },
-            required: ['provider', 'model'],
-          },
-          explicitModels: {
-            type: 'array',
-            description: '显式模型列表（传了 models 时才出现）：按配置权重排定的完整顺序，首项即本次派出的模型，其余依次为失败回退链（仅限列表内）',
-            items: {
-              type: 'object',
-              additionalProperties: false,
-              properties: {
-                provider: { type: 'string' },
-                model: { type: 'string' },
-              },
-              required: ['provider', 'model'],
-            },
-          },
           level: {
             type: 'object',
             additionalProperties: false,
-            description: '能力级别结果：请求的级别与实际派出的级别（退让时不同，fallback 写明原因与被放弃级的归因）',
+            description: '能力级别结果：请求的级别、实际派出的级别与生效来源（退让等异常明细放 diagnostics）',
             properties: {
               requested: { type: 'string', enum: [...DISPATCH_LEVELS], description: '请求级别' },
               used: { type: 'string', enum: [...DISPATCH_LEVELS], description: '实际派出的级别' },
               source: { type: 'string', enum: ['explicit', 'preset', 'default'], description: '派出模型生效级别的来源' },
-              explicit: {
+            },
+            required: ['requested', 'used', 'source'],
+          },
+          diagnostics: {
+            type: 'object',
+            additionalProperties: false,
+            description: '只有异常才出现：分工记录没写上、级别退让、熔断/目录/额度跳过、标题没改成、绑定回退等',
+            properties: {
+              recordError: { type: 'string' },
+              dutyBinding: {
                 type: 'object',
                 additionalProperties: false,
-                description: '显式指定的模型（传了 provider + model 或 models 时才出现）：标识本次使用了指定模型，列表时为首项',
                 properties: {
-                  provider: { type: 'string' },
-                  model: { type: 'string' },
+                  timing: { type: 'string' },
+                  note: { type: 'string' },
                 },
-                required: ['provider', 'model'],
+                required: ['timing', 'note'],
               },
-              fallback: {
+              titleStatus: {
                 type: 'object',
                 additionalProperties: false,
-                description: '退到「中」时才有：被放弃那一级（请求级）的原因',
+                properties: {
+                  requested: { type: 'string' },
+                  applied: { type: 'boolean' },
+                  title: { type: 'string' },
+                  reason: { type: 'string' },
+                },
+                required: ['requested', 'applied'],
+              },
+              levelFallback: {
+                type: 'object',
+                additionalProperties: false,
                 properties: {
                   from: { type: 'string', enum: [...DISPATCH_LEVELS], description: '被放弃的级别' },
                   reason: { type: 'string', enum: ['no-routable', 'no-quota-sufficient'] },
                   skipped: {
                     type: 'array',
-                    description: '被放弃级的不可用清单（与顶层 catalog.skipped / quota.skipped 同形状）',
                     items: {
                       type: 'object',
                       additionalProperties: false,
@@ -476,82 +454,74 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
                       required: ['provider', 'model', 'cause', 'reason'],
                     },
                   },
-                  note: { type: 'string', description: '人可读的一句话说明' },
+                  note: { type: 'string' },
                 },
                 required: ['from', 'reason', 'note'],
               },
-              note: { type: 'string', description: '人可读的一句话说明（没有退让时只描述实际派出的那一档）' },
-            },
-            required: ['requested', 'used', 'source'],
-          },
-          breaker: {
-            type: 'object',
-            additionalProperties: false,
-            description: '本次派发的熔断情况（没有候选被跳过时不出现）：被跳过的候选、是否全部候选都在熔断中',
-            properties: {
-              skipped: {
-                type: 'array',
-                description: '因熔断被跳过的候选',
-                items: {
-                  type: 'object',
-                  additionalProperties: false,
-                  properties: { provider: { type: 'string' }, model: { type: 'string' } },
-                  required: ['provider', 'model'],
-                },
-              },
-              allTripped: { type: 'boolean', description: '全部候选都在熔断中（仍按轮转派出）' },
-              note: { type: 'string', description: '人可读的一句话说明' },
-            },
-          },
-          catalog: {
-            type: 'object',
-            additionalProperties: false,
-            description: '本次派发的目录过滤情况（没有候选被跳过时不出现）：被跳过的「不在模型目录里」的候选',
-            properties: {
-              skipped: {
-                type: 'array',
-                description: '因不在宿主模型目录里被跳过的候选（不作为起点、不进回退链）；provider-empty=该提供方当前无可用模型（可能已被隐藏），missing=模型不在清单',
-                items: {
-                  type: 'object',
-                  additionalProperties: false,
-                  properties: {
-                    provider: { type: 'string' },
-                    model: { type: 'string' },
-                    reason: { type: 'string', enum: ['missing', 'provider-empty'] },
+              breaker: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  skipped: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      additionalProperties: false,
+                      properties: { provider: { type: 'string' }, model: { type: 'string' } },
+                      required: ['provider', 'model'],
+                    },
                   },
-                  required: ['provider', 'model', 'reason'],
+                  allTripped: { type: 'boolean' },
+                  note: { type: 'string' },
                 },
               },
-              allHidden: { type: 'boolean', description: '全部被跳过的候选都因提供方无可用模型（可能已被隐藏）' },
-              note: { type: 'string', description: '人可读的一句话说明' },
-            },
-          },
-          quota: {
-            type: 'object',
-            additionalProperties: false,
-            description: '本次派发的额度预判情况（没有候选被额度跳过、也未降级时不出现）',
-            properties: {
-              skipped: {
-                type: 'array',
-                description: '因额度不足被跳过的候选（不作为起点、不进回退链）；reason 是哪一项不够，observed 是读到的观测值',
-                items: {
-                  type: 'object',
-                  additionalProperties: false,
-                  properties: {
-                    provider: { type: 'string' },
-                    model: { type: 'string' },
-                    reason: { type: 'string', enum: ['ratio', 'balance', 'uses'] },
-                    observed: { type: 'number', description: '观测值：ratio=剩余比例 0..1，balance=credit 余额，uses=剩余次数' },
+              catalog: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  skipped: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      additionalProperties: false,
+                      properties: {
+                        provider: { type: 'string' },
+                        model: { type: 'string' },
+                        reason: { type: 'string', enum: ['missing', 'provider-empty'] },
+                      },
+                      required: ['provider', 'model', 'reason'],
+                    },
                   },
-                  required: ['provider', 'model', 'reason', 'observed'],
+                  allHidden: { type: 'boolean' },
+                  note: { type: 'string' },
                 },
               },
-              allSkipped: { type: 'boolean', description: '请求级别的全部候选（含退让链上的「中」）额度不足：已忽略额度预判、照常派' },
-              note: { type: 'string', description: '人可读的一句话说明' },
+              quota: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  skipped: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      additionalProperties: false,
+                      properties: {
+                        provider: { type: 'string' },
+                        model: { type: 'string' },
+                        reason: { type: 'string', enum: ['ratio', 'balance', 'uses'] },
+                        observed: { type: 'number' },
+                      },
+                      required: ['provider', 'model', 'reason', 'observed'],
+                    },
+                  },
+                  allSkipped: { type: 'boolean' },
+                  note: { type: 'string' },
+                },
+              },
             },
           },
         },
-        required: ['childId'],
+        required: ['ok'],
       },
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
     },
@@ -624,7 +594,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           // 给它发消息也算一次活动：名额看护据此判断「这个子会话还在动」。
           deps.slotKeeper?.markActive(childId)
           if (typeof messageId !== 'string' || !messageId.trim()) throw new Error('宿主未返回消息编号')
-          return { childId, taskId, messageId }
+          return { ok: true, childId, taskId, messageId }
         } catch (error) {
           throw new CollaborationError('IO_ERROR', `向子会话 ${childId} 投递未获回执：${String(error)}。核对状态，确实无法继续时请用户确认交接。`)
         }
@@ -1040,7 +1010,6 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           titleStatus = { requested: requestedTitle, applied: false, reason: error instanceof Error ? error.message : String(error) }
         }
       }
-      const titleInfo = titleStatus === undefined ? {} : { titleStatus }
       if (release !== undefined) {
         const pending = startedActivation.result
         let released = false
@@ -1079,49 +1048,13 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         // 绑定（会话 → 根会话/任务）同时是「这个会话是子会话」的判据（见 role-duty.ts 的 kind()）。
         await bindRoleDuty(deps, childId, rootSessionId, taskId)
       }
-      const sentModel = first === undefined ? {} : { model: { provider: first.provider, model: first.model } }
-      // 熔断情况随返回值带出去：跳过了哪些、是不是全部熔断（全部熔断也照常派，别让人以为没派）。
-      const breakerInfo = breakerView.skipped.length === 0 ? {} : {
-        breaker: {
-          skipped: breakerView.skipped.map((row) => ({ provider: row.provider, model: row.model })),
-          allTripped: breakerView.allTripped,
-          note: breakerView.allTripped
-            ? '全部候选处于熔断中，仍按回退链派出'
-            : `跳过了 ${breakerView.skipped.length} 个熔断中的候选`,
-        },
-      }
-      // 目录过滤情况随返回值带出去：跳过了哪些、归因（provider-empty = 提供方当前无可用
-      // 模型，可能已被隐藏 / missing = 模型不在目录里）。没剔任何候选时不出现。
-      const catalogInfo = catalogView.skipped.length === 0 ? {} : {
-        catalog: {
-          skipped: catalogView.skipped,
-          ...(catalogView.allHidden ? { allHidden: true } : {}),
-          note: catalogFilterNote(catalogView),
-        },
-      }
-      // 额度预判情况随返回值带出去：额度不足被跳过（带是哪一项不够、观测值）/ 全被额度跳过
-      // 回退为照常派。三项都没有时不出现（行为与没有额度预判时完全一致）。
-      const quotaInfo = quotaView.skipped.length === 0 && !quotaView.allSkipped ? {} : {
-        quota: {
-          ...(quotaView.skipped.length > 0 ? { skipped: quotaView.skipped } : {}),
-          ...(quotaView.allSkipped ? { allSkipped: true } : {}),
-          note: quotaView.allSkipped
-            ? '全部候选额度不足，已忽略额度预判、照常派'
-            : `额度预判跳过了 ${quotaView.skipped.length} 个额度不足的候选`,
-        },
-      }
-      // 级别结果：跨级退让时顶层说明块只描述实际派出那一级；被放弃那一级的原因
-      // （含隐藏提供方归因）结构化放进 level.fallback。分工记录正文首行同样写明。
+      // 级别结果：跨级退让时顶层只给 requested/used/source；被放弃级的归因放 diagnostics.levelFallback。
       const fallbackView = explicitFirst === undefined && used !== level ? views[0] : undefined
       const levelInfo = buildLevelInfo(level, picked, views, fallbackView, ignoreQuota, explicitLevels, finalSequence, explicitFirst)
       if (explicitModelList !== undefined && explicitFirst !== undefined) {
         levelInfo.note = `使用显式模型列表派发，首项 ${explicitFirst.provider}/${explicitFirst.model}（失败回退仅限列表内）`
       }
-      // 显式指定模型的标识（返回值与分工记录正文）：回退链长度决定文案。
-      const explicitModelInfo = explicitFirst !== undefined ? { explicitModel: { provider: explicitFirst.provider, model: explicitFirst.model } } : {}
-      const explicitModelsInfo = explicitModelList !== undefined && explicitListSequence !== undefined
-        ? { explicitModels: explicitListSequence.map((candidate) => ({ provider: candidate.provider, model: candidate.model })) }
-        : {}
+      // 显式模型写进分工记录正文（记录是用户真正读的地方）。
       const explicitNote = explicitFirst !== undefined
         ? (explicitModelList !== undefined && explicitListSequence !== undefined
           ? `【显式模型列表】${explicitListSequence.map((candidate) => `${candidate.provider}/${candidate.model}`).join('、')}；本次首项 ${explicitFirst.provider}/${explicitFirst.model}；失败回退仅限列表内（按上述顺序依次切换）。\n\n`
@@ -1129,7 +1062,46 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
             ? `【显式指定模型】派发使用 ${explicitFirst.provider}/${explicitFirst.model}，失败后回退到按级别选出的候选。`
             : `【显式指定模型】派发使用 ${explicitFirst.provider}/${explicitFirst.model}（无其他回退候选）。`))
         : ''
-      // 登记分工记录；失败不丢 childId（返回 recordError，让模型补记）。
+      const sentModel = first === undefined ? {} : { model: { provider: first.provider, model: first.model } }
+      // 首次返回收短：正常派发只给核心字段；异常明细统一放进 diagnostics（没有异常就不带这个键）。
+      const diagnostics: Record<string, unknown> = {}
+      if (breakerView.skipped.length > 0) {
+        diagnostics.breaker = {
+          skipped: breakerView.skipped.map((row) => ({ provider: row.provider, model: row.model })),
+          allTripped: breakerView.allTripped,
+          note: breakerView.allTripped
+            ? '全部候选处于熔断中，仍按回退链派出'
+            : `跳过了 ${breakerView.skipped.length} 个熔断中的候选`,
+        }
+      }
+      if (catalogView.skipped.length > 0) {
+        diagnostics.catalog = {
+          skipped: catalogView.skipped,
+          ...(catalogView.allHidden ? { allHidden: true } : {}),
+          note: catalogFilterNote(catalogView),
+        }
+      }
+      if (quotaView.skipped.length > 0 || quotaView.allSkipped) {
+        diagnostics.quota = {
+          ...(quotaView.skipped.length > 0 ? { skipped: quotaView.skipped } : {}),
+          ...(quotaView.allSkipped ? { allSkipped: true } : {}),
+          note: quotaView.allSkipped
+            ? '全部候选额度不足，已忽略额度预判、照常派'
+            : `额度预判跳过了 ${quotaView.skipped.length} 个额度不足的候选`,
+        }
+      }
+      if (levelInfo.fallback !== undefined) diagnostics.levelFallback = levelInfo.fallback
+      if (titleStatus !== undefined && titleStatus.applied !== true) diagnostics.titleStatus = titleStatus
+      if (reservedChildId === undefined && duties !== undefined) {
+        diagnostics.dutyBinding = {
+          timing: 'after-start',
+          note: '未预分配子会话 ID：职责预热与会话绑定在子会话启动后写入（旧装配回退路径）。',
+        }
+      }
+      const levelSummary = { requested: levelInfo.requested, used: levelInfo.used, source: levelInfo.source }
+      const baseReturn = { ok: true as const, childId, taskId, createdTask, ...sentModel, level: levelSummary }
+
+      // 登记分工记录；失败不丢 childId（ok:true + diagnostics.recordError，让模型补记）。
       // 级别退让时正文首行写明（记录是用户真正读的地方，不能只靠返回值转述）。
       // 降级派发时正文首行写明（记录是用户真正读的地方，不能只靠返回值转述）。
       try {
@@ -1146,22 +1118,19 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
             ...(parentSessionId === '' ? {} : { parentSessionId }),
           }],
         })
-        return { childId, taskId, createdTask, record: { taskId: saved.record.taskId, recordId: saved.record.id, path: saved.path }, ...sentModel, ...explicitModelInfo, ...explicitModelsInfo, level: levelInfo, ...breakerInfo, ...catalogInfo, ...quotaInfo, ...titleInfo }
+        return {
+          ...baseReturn,
+          recordId: saved.record.id,
+          ...(Object.keys(diagnostics).length === 0 ? {} : { diagnostics }),
+        }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         return {
-          childId,
-          taskId,
-          createdTask,
-          recordError: `子会话已创建（${childId}），但分工记录登记失败：${message}——请用 router_record_create 补记并关联该子会话`,
-          ...sentModel,
-          ...explicitModelInfo,
-          ...explicitModelsInfo,
-          level: levelInfo,
-          ...breakerInfo,
-          ...catalogInfo,
-          ...quotaInfo,
-          ...titleInfo,
+          ...baseReturn,
+          diagnostics: {
+            ...diagnostics,
+            recordError: `子会话已创建（${childId}），但分工记录登记失败：${message}——请用 router_record_create 补记并关联该子会话`,
+          },
         }
       }
     },

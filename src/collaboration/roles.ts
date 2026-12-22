@@ -484,7 +484,8 @@ export interface RoleCatalogCache {
   refresh(): RoleCatalogSnapshot
 }
 
-function firstNonEmptyLine(description: string): string {
+/** 职责首行摘要（取第一个非空行；router_role_list / 角色目录 / 快照共用同一口径）。 */
+export function roleDutySummary(description: string): string {
   for (const line of description.split('\n')) {
     const trimmed = line.trim()
     if (trimmed !== '') return trimmed
@@ -529,7 +530,7 @@ export function readRoleCatalogSync(dataDir: string): RoleCatalogSnapshot {
         const text = readFileSync(path, 'utf8')
         const parsed = parseRoleDocument(stem, text)
         const name = parsed.id !== undefined && parsed.name !== undefined ? parsed.name : stem
-        entries.push({ name, description: parsed.description, summary: firstNonEmptyLine(parsed.description) })
+        entries.push({ name, description: parsed.description, summary: roleDutySummary(parsed.description) })
       } catch {
         // 单个坏文件跳过，不拖垮整份清单（与异步 readAll 同款）。
       }

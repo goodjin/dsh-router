@@ -102,6 +102,7 @@ function harness(opts: {
   roleProblems?: () => Promise<RoleProblem[]>
   dispatchedSessions?: DispatchedSessionsSource
   sessionRules?: { refresh(sessionId: string): Promise<{ ok: boolean; contentHash?: string; previousHash?: string; code?: string; message?: string }>; refreshRoleCatalog?: () => unknown }
+  prefixStats?: { snapshot(sessionId: string): unknown }
   /** 已先被别的插件占用的 exact 路径：让假 webServer 按宿主的规则抛重复路由错误。 */
   takenPaths?: string[]
 }): {
@@ -126,7 +127,7 @@ function harness(opts: {
       admit: (request) => opts.admit?.(request) ?? { peer: {} },
     },
   }
-  registerCollaborationRoutes(ctx, { records: opts.records, roles: opts.roles, routerPrompt: opts.routerPrompt, sessionController: opts.sessionController, llm: opts.llm, modelLevels: opts.modelLevels, roleProblems: opts.roleProblems, dispatchedSessions: opts.dispatchedSessions, sessionRules: opts.sessionRules })
+  registerCollaborationRoutes(ctx, { records: opts.records, roles: opts.roles, routerPrompt: opts.routerPrompt, sessionController: opts.sessionController, llm: opts.llm, modelLevels: opts.modelLevels, roleProblems: opts.roleProblems, dispatchedSessions: opts.dispatchedSessions, sessionRules: opts.sessionRules, prefixStats: opts.prefixStats })
   const invoke = async (method: string, pathAndQuery: string, body?: string | Buffer[], headers?: Record<string, string>) => {
     const [path, query] = pathAndQuery.split('?')
     const route = routes.find((r) => r.path === path)
@@ -147,7 +148,7 @@ describe('routes_reuse_store — UI 模板保存与模型工具共享同一 Role
     const dataDir = await freshDir()
     const { routes } = harness({ records: createRecordStore(dataDir), roles: createRoleStore(dataDir) })
     const paths = routes.map((r) => r.path).sort()
-    expect(paths).toEqual([COLLABORATION_RECORDS_PATH, COLLABORATION_RECORD_PATH, COLLABORATION_ROLES_PATH, COLLABORATION_MODELS_PATH, COLLABORATION_PROMPT_PATH, COLLABORATION_MODEL_LEVELS_PATH, COLLABORATION_ROLE_PROBLEMS_PATH, COLLABORATION_DISPATCHED_SESSIONS_PATH, '/router/collaboration/session-rules/refresh', '/model-levels/levels', '/router/collaboration/model-weights', '/router/collaboration/provider-concurrency'].sort())
+    expect(paths).toEqual([COLLABORATION_RECORDS_PATH, COLLABORATION_RECORD_PATH, COLLABORATION_ROLES_PATH, COLLABORATION_MODELS_PATH, COLLABORATION_PROMPT_PATH, COLLABORATION_MODEL_LEVELS_PATH, COLLABORATION_ROLE_PROBLEMS_PATH, COLLABORATION_DISPATCHED_SESSIONS_PATH, '/router/collaboration/session-rules/refresh', '/router/collaboration/prefix-stats', '/model-levels/levels', '/router/collaboration/model-weights', '/router/collaboration/provider-concurrency'].sort())
     // 旧事务协议控制路由一概不挂（首版工作台只读，记录修改由工具负责）。
     for (const legacy of ['/router/tasks/control', '/router/breaker/unfreeze', '/router/emergency-pause', '/router/state']) {
       expect(paths).not.toContain(legacy)
@@ -1209,6 +1210,83 @@ describe('session-rules refresh — 工作台显式刷新路由', () => {
     expect(secondBody.ok).toBe(true)
     expect(secondBody.previousHash).toBe(firstBody.contentHash)
     expect(secondBody.contentHash).not.toBe(firstBody.contentHash)
+  })
+})
+
+describe('prefix-stats GET — 前缀与缓存统计累计', () => {
+  const PATH = '/router/collaboration/prefix-stats'
+
+  it('GET ?sessionId= → 200 累计对象（只返回数字/哈希，不返回原文）', async () => {
+    const dataDir = await freshDir()
+    const snapshot = {
+      sessionId: 'session-1',
+      requests: 3,
+      prefix: { compared: 2, exact: 1, stablePrefixRatio: 0.5, average: 0.75, last: 0.5, normal: { compared: 1, exact: 1, stablePrefixRatio: 1, average: 1 } },
+      usage: { inputTokens: 10, cacheReadTokens: 20, cacheWriteTokens: 30, totalTokens: 60, samples: 1 },
+      compaction: { started: 1, succeeded: 1, failed: 0, notSmaller: 0, selfHandoffRejected: 0, failureRate: 0 },
+      tools: { bytes: 100, sha256: 'abc' },
+      changes: { rules: 0, safety: 0, tools: 0, 'time-context': 0, compaction: 0, tail: 2, unknown: 0 },
+      lastChange: 'tail',
+    }
+    const calls: string[] = []
+    const { invoke } = harness({
+      records: createRecordStore(dataDir),
+      roles: createRoleStore(dataDir),
+      prefixStats: { snapshot: (sessionId) => { calls.push(sessionId); return snapshot } },
+    })
+    const res = await invoke('GET', `${PATH}?sessionId=session-1`)
+    expect(res.status).toBe(200)
+    expect(JSON.parse(res.body)).toEqual(snapshot)
+    expect(calls).toEqual(['session-1'])
+  })
+
+  it('sessionId 缺失或含路径分隔符 → 400；服务缺席 → 500；登录拒绝 → 403 零调用', async () => {
+    const dataDir = await freshDir()
+    let calls = 0
+    const withService = harness({
+      records: createRecordStore(dataDir),
+      roles: createRoleStore(dataDir),
+      prefixStats: { snapshot: () => { calls += 1; return {} } },
+    })
+    expect((await withService.invoke('GET', PATH)).status).toBe(400)
+    expect((await withService.invoke('GET', `${PATH}?sessionId=a/b`)).status).toBe(400)
+    expect((await withService.invoke('GET', `${PATH}?sessionId=a%5Cb`)).status).toBe(400)
+    expect(calls).toBe(0)
+
+    const noService = harness({ records: createRecordStore(dataDir), roles: createRoleStore(dataDir) })
+    expect((await noService.invoke('GET', `${PATH}?sessionId=s1`)).status).toBe(500)
+
+    const denied = harness({
+      records: createRecordStore(dataDir),
+      roles: createRoleStore(dataDir),
+      prefixStats: { snapshot: () => { calls += 1; return {} } },
+      admit: () => ({ rejection: 403 }),
+    })
+    expect((await denied.invoke('GET', `${PATH}?sessionId=s1`)).status).toBe(403)
+    expect(calls).toBe(0)
+  })
+
+  it('真实统计服务：观察一次请求与 usage 后 GET 返回累计，响应不含消息正文', async () => {
+    const dataDir = await freshDir()
+    const { createPrefixStatsService } = await import('../../src/collaboration/prefix-stats.ts')
+    const service = createPrefixStatsService({ dataDir })
+    service.observeRequest({ sessionId: 's1', messages: [{ role: 'user', content: [{ type: 'text', text: 'SECRET_BODY' }] }], tools: [] })
+    service.observeRequest({ sessionId: 's1', messages: [{ role: 'user', content: [{ type: 'text', text: 'SECRET_BODY' }] }, { role: 'assistant', content: [{ type: 'text', text: 'ok' }] }], tools: [] })
+    service.observeSessionEvent({ id: 's1' }, { type: 'assistant/message', data: { usage: { inputTokens: 7, cacheReadTokens: 3, cacheWriteTokens: 2 } } })
+    const { invoke } = harness({
+      records: createRecordStore(dataDir),
+      roles: createRoleStore(dataDir),
+      prefixStats: service,
+    })
+    const res = await invoke('GET', `${PATH}?sessionId=s1`)
+    expect(res.status).toBe(200)
+    expect(res.body).not.toContain('SECRET_BODY')
+    const body = JSON.parse(res.body) as { requests: number; prefix: { exact: number; compared: number; stablePrefixRatio: number }; usage: { inputTokens: number; cacheReadTokens: number; cacheWriteTokens: number } }
+    expect(body.requests).toBe(2)
+    expect(body.prefix.compared).toBe(1)
+    expect(body.prefix.exact).toBe(1)
+    expect(body.prefix.stablePrefixRatio).toBe(1)
+    expect(body.usage).toMatchObject({ inputTokens: 7, cacheReadTokens: 3, cacheWriteTokens: 2 })
   })
 })
 

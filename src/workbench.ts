@@ -25,6 +25,7 @@ import {
 import type { RecordStore, RoleStore } from './collaboration/types.ts'
 import type { RouterPromptService } from './collaboration/router-prompt.ts'
 import type { SessionRulesService } from './collaboration/session-rules.ts'
+import type { PrefixStatsService } from './collaboration/prefix-stats.ts'
 import { createModelLevelsStore } from './collaboration/model-levels.ts'
 import { createDispatchedSessionsSource } from './collaboration/dispatched-sessions.ts'
 
@@ -47,6 +48,7 @@ interface WorkbenchContext {
     roles: RoleStore
     routerPrompt: RouterPromptService
     sessionRules?: Pick<SessionRulesService, 'refresh' | 'refreshRoleCatalog'>
+    prefixStats?: Pick<PrefixStatsService, 'snapshot'>
     dataDir: string
     /** 模型能力级别存储（GET/PUT model-levels 用）。 */
     modelLevels: ReturnType<typeof createModelLevelsStore>
@@ -119,6 +121,7 @@ export function apply(ctx: WorkbenchContext): () => void {
       roles: ctx.routerCollaboration.roles,
       routerPrompt: ctx.routerCollaboration.routerPrompt,
       sessionRules: ctx.routerCollaboration.sessionRules,
+      prefixStats: ctx.routerCollaboration.prefixStats,
       sessionController: () => scFace,
       llm: () => llmFace,
       modelLevels: ctx.routerCollaboration.modelLevels,
@@ -129,7 +132,7 @@ export function apply(ctx: WorkbenchContext): () => void {
       dispatchedSessions: createDispatchedSessionsSource({ dataDir: ctx.routerCollaboration.dataDir }),
     })
     console.log(
-      '[dsh-router] workbench routes registered: /router/collaboration/records, /router/collaboration/record, /router/collaboration/roles, /router/collaboration/models, /router/collaboration/prompt, /router/collaboration/model-levels, /router/collaboration/model-weights, /router/collaboration/provider-concurrency, /router/collaboration/role-problems, /router/collaboration/dispatched-sessions, /router/collaboration/session-rules/refresh',
+      '[dsh-router] workbench routes registered: /router/collaboration/records, /router/collaboration/record, /router/collaboration/roles, /router/collaboration/models, /router/collaboration/prompt, /router/collaboration/model-levels, /router/collaboration/model-weights, /router/collaboration/provider-concurrency, /router/collaboration/role-problems, /router/collaboration/dispatched-sessions, /router/collaboration/session-rules/refresh, /router/collaboration/prefix-stats',
     )
   } catch (error) {
     console.warn(

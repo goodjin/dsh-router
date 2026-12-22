@@ -63,6 +63,14 @@ interface RouterCollaborationFace {
   dataDir: string
   /** 会话级规则快照服务（共享单实例）：textFor 同步返回最终文本。缺席时降级为固定常量。 */
   sessionRules?: SessionRulesFace
+  /** 前缀与缓存统计服务（共享单实例）；监听只在本预设作用域注册，不挂根服务。 */
+  prefixStats?: PrefixStatsFace
+}
+
+/** prefix-stats 的窄面（测试可注入同形状假对象）。 */
+interface PrefixStatsFace {
+  observeRequest(options: unknown): void
+  observeSessionEvent(session: unknown, event: unknown): void
 }
 
 /** session-rules 的窄面（测试可注入同形状假对象）。 */
@@ -79,11 +87,28 @@ function currentSessionId(assembly: unknown): string | undefined {
   return typeof id === 'string' && id !== '' ? id : undefined
 }
 
-/** 注册固定规则段；返回注销器交给宿主 effect 生命周期。 */
+/** 注册固定规则段 + 预设作用域的前缀统计监听；返回注销器交给宿主 effect 生命周期。 */
 export function apply(ctx: ContextHost, config: RouterContextConfig): () => void {
   const order = typeof config.order === 'number' && Number.isFinite(config.order) ? config.order : 100
   const dataDir = ctx.routerCollaboration.dataDir
   const fallback = unavailableRulesText(dataDir)
+  const listenerOffs: Array<() => void> = []
+  const stats = ctx.routerCollaboration.prefixStats
+  if (stats !== undefined && typeof ctx.on === 'function') {
+    try {
+      const offStream = ctx.on('llm/stream', (options: unknown, next: () => unknown) => {
+        try { stats.observeRequest(options) } catch { /* 统计失败不影响模型调用 */ }
+        return next()
+      })
+      if (typeof offStream === 'function') listenerOffs.push(offStream as () => void)
+    } catch { /* 宿主不支持该事件：跳过统计监听，不影响规则段 */ }
+    try {
+      const offEvent = ctx.on('session/event', (session: unknown, event: unknown) => {
+        try { stats.observeSessionEvent(session, event) } catch { /* 统计失败不影响会话事件 */ }
+      })
+      if (typeof offEvent === 'function') listenerOffs.push(offEvent as () => void)
+    } catch { /* 同上 */ }
+  }
 
   const dispose = ctx.systemPrompt.section({
     name: 'router-rules',
@@ -101,6 +126,9 @@ export function apply(ctx: ContextHost, config: RouterContextConfig): () => void
     },
   })
   return () => {
+    for (const off of listenerOffs) {
+      try { off() } catch { /* 注销失败不影响其余清理 */ }
+    }
     (dispose as (() => void) | undefined)?.()
   }
 }
@@ -108,5 +136,7 @@ export function apply(ctx: ContextHost, config: RouterContextConfig): () => void
 interface ContextHost {
   systemPrompt: SystemPromptFace
   routerCollaboration: RouterCollaborationFace
+  /** Cordis 事件订阅（预设作用域）：llm/stream 与 session/event。缺席时跳过统计监听。 */
+  on?(event: string, listener: (...args: any[]) => unknown, options?: unknown): unknown
 }
 

@@ -146,6 +146,8 @@ export interface SessionRulesDeps {
   /** 刷新子会话时异步解析完整快照输入（绑定 + 职责 + 父会话）。 */
   resolveChildForRefresh?: (sessionId: string) => Promise<ChildSnapshotInput | undefined>
   now?: () => number
+  /** 规则快照 / 安全收紧导致最终文本变化（前缀统计用来把变化点归到 rules / safety）。 */
+  onRulesTextChanged?: (sessionId: string, change: 'rules' | 'safety') => void
   /** 测试钩子：写入前的机会（便于模拟在途懒写）。 */
   hooks?: { beforeWrite?: (target: string, kind: 'lazy' | 'refresh' | 'freeze') => Promise<void> | void }
 }
@@ -499,8 +501,12 @@ export function createSessionRulesService(deps: SessionRulesDeps): SessionRulesS
     if (state.securityHash === security.hash) return state.finalText
     if (isProperSuperset(security.ids, state.safety.adoptedIds)) {
       const safetyText = buildSafetyText(security)
+      const previous = state.finalText
       state.safety = { adoptedIds: [...security.ids], text: safetyText }
       state.finalText = combineText(state.snap.text, safetyText)
+      if (state.finalText !== previous) {
+        try { deps.onRulesTextChanged?.(sessionId, 'safety') } catch { /* 统计回调失败不影响组装 */ }
+      }
       try {
         writeSafetyFileSync(deps.dataDir, sessionId, state.safety)
       } catch (error) {
@@ -576,6 +582,7 @@ export function createSessionRulesService(deps: SessionRulesDeps): SessionRulesS
         const pending = lazyWrites.get(sessionId)
         if (pending !== undefined) await pending.catch(() => {})
         const previousHash = readRulesFileSync(deps.dataDir, sessionId)?.contentHash
+        const previousFinal = states.get(sessionId)?.finalText
         const kind = deps.kindOf?.(sessionId) ?? 'unknown'
         let file: SessionRulesFile
         if (kind === 'child') {
@@ -609,6 +616,10 @@ export function createSessionRulesService(deps: SessionRulesDeps): SessionRulesS
         }
         const safety = states.get(sessionId)?.safety ?? readSafetyFileSync(deps.dataDir, sessionId)
         states.set(sessionId, stateFromSnapshot(file, safety))
+        const nextFinal = states.get(sessionId)!.finalText
+        if (previousFinal !== undefined && previousFinal !== nextFinal) {
+          try { deps.onRulesTextChanged?.(sessionId, 'rules') } catch { /* 统计回调失败不影响刷新结果 */ }
+        }
         return {
           ok: true,
           contentHash: file.contentHash,
