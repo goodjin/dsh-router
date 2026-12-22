@@ -76,6 +76,56 @@ describe('buildCollaborationContext — pure deterministic text', () => {
     expect(b).toMatch(/上级/)
   })
 
+  it('child（sessionKind=child）不渲染活跃任务段与角色清单段（连标题/提示行/空段都不要）', () => {
+    const out = buildCollaborationContext({
+      sessionId: 'child-sess', dataDir: '/data/plugin',
+      sessionKind: 'child',
+      roles: [
+        { name: '执行者', description: '按分工完成改动并自检。' },
+        { name: '测试工程师', description: '' },
+      ],
+      tasks: [
+        { taskId: 't-1', title: '改造登录', body: '目标：改造登录', workLabel: '进行中', sessions: [{ sessionId: 'c-1', label: '执行者' }] },
+      ],
+    })
+    // 两节整段都不出现（含标题与提示行）
+    expect(out).not.toContain('## 活跃任务')
+    expect(out).not.toContain('活跃任务视图加载中')
+    expect(out).not.toContain('当前没有活跃任务')
+    expect(out).not.toContain('改造登录')
+    expect(out).not.toContain('角色模板（专业类型）')
+    expect(out).not.toContain('执行者：按分工完成改动并自检。')
+    // 注意：router_role_list 是工具名，在「可用的协作工具」段里，子会话仍能看到
+    // 这里只检查角色清单段（## 角色模板（专业类型）那节）不出现
+    expect(out).not.toMatch(/角色模板（专业类型）[\s\S]*最新清单与详情/)
+  })
+
+  it('root 仍渲染活跃任务段与角色清单段', () => {
+    const out = buildCollaborationContext({
+      sessionId: 'root-sess', dataDir: '/data/plugin',
+      sessionKind: 'root',
+      roles: [{ name: '执行者', description: '按分工完成改动并自检。' }],
+      tasks: [{ taskId: 't-1', title: '改造登录', body: '目标：改造登录', workLabel: '进行中', sessions: [] }],
+    })
+    expect(out).toContain('## 活跃任务')
+    expect(out).toContain('改造登录')
+    expect(out).toContain('角色模板（专业类型）')
+    expect(out).toContain('执行者：按分工完成改动并自检。')
+  })
+
+  it('unknown 仍渲染活跃任务段与角色清单段（保持现状，不被误当作 child）', () => {
+    const out = buildCollaborationContext({
+      sessionId: 'sid', dataDir: '/data/plugin',
+      sessionKind: 'unknown',
+      roles: [{ name: '执行者', description: '按分工完成改动并自检。' }],
+      tasks: [{ taskId: 't-1', title: '改造登录', body: '目标：改造登录', workLabel: '进行中', sessions: [] }],
+    })
+    expect(out).toContain('## 活跃任务')
+    expect(out).toContain('改造登录')
+    expect(out).toContain('角色模板（专业类型）')
+    expect(out).toContain('执行者：按分工完成改动并自检。')
+  })
+
   it('rejects invalid input (missing/non-string sessionId or dataDir)', () => {
     expect(() => buildCollaborationContext({ sessionId: '', dataDir: '/data' })).toThrow()
     expect(() => buildCollaborationContext({ sessionId: 'sid', dataDir: '' })).toThrow()
@@ -323,6 +373,58 @@ describe('context row apply — 活跃任务视图缓存接线', () => {
     expect(captured!.text({ agent: { id: 'sid' } })).toContain('加载中')
     dispose()
   })
+
+  it('根会话（kind=root）：activeTasks.get 被调用、任务段正常渲染', async () => {
+    const get = vi.fn(() => [{ taskId: 't-1', title: '改造登录', body: '目标', workLabel: '进行中' as const, sessions: [] }])
+    const refresh = vi.fn(async () => [])
+    let captured: CapturedEntry | undefined
+    const dispose = contextApply(
+      {
+        systemPrompt: { context: (e: CapturedEntry) => { captured = e } },
+        routerCollaboration: {
+          dataDir: '/tmp/x',
+          roles: { list: async () => [] },
+          activeTasks: { get, refresh },
+        } as never,
+      },
+      { order: 100 } as never,
+    )
+    const text = captured!.text({ agent: { id: 'root-session' } })
+    // 根会话：查缓存、渲染任务段
+    expect(get).toHaveBeenCalledWith('root-session')
+    expect(text).toContain('## 活跃任务')
+    expect(text).toContain('改造登录')
+    dispose()
+  })
+
+  it('子会话（kind=child）：不为 child 调 activeTasks.get / 触发 refresh', async () => {
+    const get = vi.fn(() => undefined)
+    const refresh = vi.fn(async () => [])
+    let captured: CapturedEntry | undefined
+    const dispose = contextApply(
+      {
+        systemPrompt: { context: (e: CapturedEntry) => { captured = e } },
+        routerCollaboration: {
+          dataDir: '/tmp/x',
+          roles: { list: async () => [] },
+          activeTasks: { get, refresh },
+          roleDuties: {
+            get: () => undefined,
+            refresh: async () => undefined,
+            kind: () => 'child' as const,
+          },
+        } as never,
+      },
+      { order: 100 } as never,
+    )
+    const text = captured!.text({ agent: { id: 'child-session' } })
+    // 子会话不渲染任务段：不查缓存、不触发 refresh
+    expect(get).not.toHaveBeenCalled()
+    expect(refresh).not.toHaveBeenCalled()
+    expect(text).not.toContain('## 活跃任务')
+    expect(text).not.toContain('加载中')
+    dispose()
+  })
 })
 
 describe('buildCollaborationContext — 按会话种类注入角色段（判据＝绑定，不是职责缓存）', () => {
@@ -355,6 +457,29 @@ describe('buildCollaborationContext — 按会话种类注入角色段（判据�
     expect(out).not.toContain(MANUAL)
     expect(out).not.toContain('你是 Router 主会话')
     expect(out).not.toContain('router.md')
+  })
+
+  it('child + 有 tasks/roles 入参：也不渲染两节（连标题/提示行/空段都不要）', () => {
+    const out = buildCollaborationContext({
+      sessionId: 'child', dataDir: '/data/plugin',
+      sessionKind: 'child',
+      duty: { roleName: '执行者', description: '按分工完成改动并自检。' },
+      roles: [{ name: '主管', description: '拆解任务并派发汇总' }],
+      tasks: [{ taskId: 't-1', title: '改造登录', body: '目标：改造登录', workLabel: '进行中', sessions: [] }],
+      routerPrompt: MANUAL,
+    })
+    // 任务段与角色清单段整段都不出现（含标题与提示行）
+    expect(out).not.toContain('## 活跃任务')
+    expect(out).not.toContain('改造登录')
+    expect(out).not.toContain('角色模板（专业类型）')
+    expect(out).not.toContain('主管')
+    // 目录/工具/会话号/职责段仍在
+    expect(out).toContain('协作记录目录')
+    expect(out).toContain('router_dispatch')
+    expect(out).toContain('当前会话 ID：child')
+    expect(out).toContain('## 你的角色与职责')
+    // 不用空段占位
+    expect(out).not.toMatch(/\n\n\n/)
   })
 
   it('child + 职责未解析（缓存过期/角色缺失）：两段都不渲染，不漏手册', () => {
@@ -425,10 +550,10 @@ describe('context row apply — 根会话拿 Router 手册、子会话只拿职�
     expect(text).toContain('collaboration/prompts/router.md')
   })
 
-  it('子会话（kind=child 且职责已解析）：只有自己的职责，没有 Router 手册', () => {
+  it('子会话（kind=child 且职责已解析）：只有自己的职责，没有 Router 手册，也没有任务段与角色清单', () => {
     const entry = registerRow({
       dataDir: '/tmp/router-manual-child',
-      roles: { list: async () => [] },
+      roles: { list: async () => [{ name: '主管', description: '拆解任务并派发汇总' }] },
       roleDuties: {
         get: () => ({ roleName: '调研员', description: '只读调查并给证据位置。' }),
         refresh: async () => ({ roleName: '调研员', description: '只读调查并给证据位置。' }),
@@ -439,12 +564,16 @@ describe('context row apply — 根会话拿 Router 手册、子会话只拿职�
     expect(text).toContain('你的角色：调研员。')
     expect(text).toContain('只读调查并给证据位置。')
     expect(text).not.toContain('你是 Router 主会话')
+    // 子会话不渲染任务段与角色清单段（即便 roles 缓存里有值）
+    expect(text).not.toContain('## 活跃任务')
+    expect(text).not.toContain('角色模板（专业类型）')
+    expect(text).not.toContain('主管')
   })
 
-  it('子会话（kind=child 但职责缓存未命中）：两段都不渲染，不漏手册', () => {
+  it('子会话（kind=child 但职责缓存未命中）：两段都不渲染，不漏手册，也没有任务段与角色清单', () => {
     const entry = registerRow({
       dataDir: '/tmp/router-manual-child-cold',
-      roles: { list: async () => [] },
+      roles: { list: async () => [{ name: '主管', description: '拆解任务并派发汇总' }] },
       roleDuties: {
         get: () => undefined,
         refresh: async () => undefined,
@@ -454,6 +583,8 @@ describe('context row apply — 根会话拿 Router 手册、子会话只拿职�
     const text = entry.text({ agent: { id: 'child-session' } })
     expect(text).not.toContain('## 你的角色与职责')
     expect(text).not.toContain('## Router 手册')
+    expect(text).not.toContain('## 活跃任务')
+    expect(text).not.toContain('角色模板（专业类型）')
   })
 
   it('会话种类判据缺席（无 roleDuties 面）：两段都不渲染，不漏手册', () => {

@@ -194,7 +194,7 @@ describe('共享任务背景 — 同一任务树的成员拿到同一段文字',
   })
 })
 
-describe('子会话的活跃任务 — 按 rootSessionId 查同一份视图', () => {
+describe('子会话的活跃任务 — 子会话不渲染任务段（2026-12-22 起）', () => {
   interface CapturedEntry { name: string; order: number; text(assembly?: unknown): string }
 
   function registerRow(face: Record<string, unknown>): CapturedEntry {
@@ -206,7 +206,7 @@ describe('子会话的活跃任务 — 按 rootSessionId 查同一份视图', ()
     return captured!
   }
 
-  it('子会话：活跃任务视图按根会话 ID 取，拿到与 Router 同一份（完整描述可见）', () => {
+  it('子会话：不查 activeTasks、不渲染任务段', () => {
     const asked: string[] = []
     const entry = registerRow({
       dataDir: '/tmp/router-bg-child',
@@ -229,10 +229,12 @@ describe('子会话的活跃任务 — 按 rootSessionId 查同一份视图', ()
       },
     })
     const text = entry.text({ agent: { id: 'child-1' } })
-    expect(asked).toContain('root-1')
-    expect(asked).not.toContain('child-1')
-    expect(text).toContain('### [进行中] 改造登录（taskId：t-1）')
-    expect(text).toContain('验收：三条用例全过')
+    // 子会话不查 activeTasks（因为不渲染任务段）
+    expect(asked).toHaveLength(0)
+    // 子会话不渲染任务段
+    expect(text).not.toContain('### [进行中] 改造登录（taskId：t-1）')
+    expect(text).not.toContain('验收：三条用例全过')
+    expect(text).not.toContain('## 活跃任务')
   })
 
   it('根会话：仍按本会话 ID 取（根会话 ID 就是它的会话 ID，行为不变）', () => {
@@ -263,7 +265,27 @@ describe('子会话的活跃任务 — 按 rootSessionId 查同一份视图', ()
 })
 
 describe('上下文快照顺序 — 共享内容在前、个体内容在后', () => {
-  it('协作目录/工具/活跃任务/角色清单在前；会话 ID、根会话信息、职责段在后', () => {
+  it('root 会话：协作目录/工具/活跃任务/角色清单在前；会话 ID、根会话信息、手册在后', () => {
+    const text = buildCollaborationContext({
+      sessionId: 'root-1',
+      dataDir: '/data/plugin',
+      sessionKind: 'root',
+      routerPrompt: '你是 Router 主会话。',
+      routerPromptPath: '/data/plugin/collaboration/prompts/router.md',
+      tasks: [{ taskId: 't-1', title: '改造登录', body: '目标', workLabel: '进行中', sessions: [] }],
+      roles: [{ name: '测试工程师', description: '写用例并跑回归。' }],
+    })
+    const at = (needle: string): number => text.indexOf(needle)
+    expect(at('协作记录目录')).toBeLessThan(at('可用的协作工具'))
+    expect(at('可用的协作工具')).toBeLessThan(at('## 活跃任务'))
+    expect(at('## 活跃任务')).toBeLessThan(at('角色模板（专业类型）'))
+    // 个体内容（按会话/角色不同）一律在后。
+    expect(at('角色模板（专业类型）')).toBeLessThan(at('当前会话 ID：root-1'))
+    expect(at('当前会话 ID：root-1')).toBeLessThan(at('你是本任务树的根会话'))
+    expect(at('你是本任务树的根会话')).toBeLessThan(at('## Router 手册'))
+  })
+
+  it('子会话：协作目录/工具在前；会话 ID、根会话信息、职责段在后（无任务段与角色清单）', () => {
     const text = buildCollaborationContext({
       sessionId: 'child-1',
       dataDir: '/data/plugin',
@@ -275,11 +297,11 @@ describe('上下文快照顺序 — 共享内容在前、个体内容在后', ()
     })
     const at = (needle: string): number => text.indexOf(needle)
     expect(at('协作记录目录')).toBeLessThan(at('可用的协作工具'))
-    expect(at('可用的协作工具')).toBeLessThan(at('## 活跃任务'))
-    expect(at('## 活跃任务')).toBeLessThan(at('角色模板（专业类型）'))
-    // 个体内容（按会话/角色不同）一律在后。
-    expect(at('角色模板（专业类型）')).toBeLessThan(at('当前会话 ID：child-1'))
+    expect(at('可用的协作工具')).toBeLessThan(at('当前会话 ID：child-1'))
     expect(at('当前会话 ID：child-1')).toBeLessThan(at('根会话（rootSessionId）：root-1'))
     expect(at('根会话（rootSessionId）：root-1')).toBeLessThan(at('## 你的角色与职责'))
+    // 子会话不渲染任务段与角色清单
+    expect(text).not.toContain('## 活跃任务')
+    expect(text).not.toContain('角色模板（专业类型）')
   })
 })

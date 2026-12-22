@@ -15,9 +15,10 @@
  * 子会话注入真值（「你的根；本会话 ID」），根会话注入「rootSessionId = 本会话 ID」，
  * 取不到宁缺勿错——交给纯构建器按会话种类渲染（见 collaboration/context.ts）。
  *
- * 活跃任务视图按**根会话 ID**取：视图缓存以根会话 ID 为键，子会话与 Router 查的是同一份
- * （子会话按自己的会话 ID 查不到，会显示「没有活跃任务」）。根会话的本会话 ID 就是根会话 ID，
- * 行为不变；会话种类还没查清时按本会话 ID 查（宁缺勿错）。
+ * 活跃任务视图按**根会话 ID**取：视图缓存以根会话 ID 为键，根会话的本会话 ID 就是根会话 ID，
+ * 行为不变；会话种类还没查清时按本会话 ID 查（宁缺勿错）。**子会话不渲染活跃任务段**
+ * （见 collaboration/context.ts），所以不为 child 调 activeTasks.get / 触发 refresh——省下
+ * 不必要的缓存读取。
  *
  * 没有职责段的会话（根会话 / Router 会话）拿的是 **Router 手册**：内容来自固定名文件
  * `<dataDir>/collaboration/prompts/router.md`（用户可改，改完 TTL 内或重启后生效），
@@ -222,22 +223,20 @@ export function apply(ctx: ContextHost, config: RouterContextConfig): () => void
         rootSessionId = undefined
       }
       // 活跃任务视图：同步读缓存；写操作后由 tools/dispatch 行刷新过，通常已是最新。
-      // **子会话按 rootSessionId 查**（视图缓存以根会话 ID 为键，与 Router 查的是同一份，
-      // 否则子会话按自己的会话 ID 查不到、只能显示「没有活跃任务」）；根会话与还没查清的
-      // 仍按本会话 ID 查（根会话的本会话 ID 就是根会话 ID，行为不变）。
-      // 缓存没有（刚启动/首次装配）就后台刷一次（fire-and-forget 就地兜底），本轮渲染「加载中」。
-      const taskKey =
-        kind === 'child' && typeof rootSessionId === 'string' && rootSessionId !== ''
-          ? rootSessionId
-          : sessionId
+      // **子会话不渲染活跃任务段**（协作上下文行对 child 直接跳过这两节），所以不为 child
+      // 调 activeTasks.get / 触发 refresh——省下不必要的缓存读取。根会话与还没查清的仍按本
+      // 会话 ID 查（根会话的本会话 ID 就是根会话 ID，行为不变）。缓存没有（刚启动/首次装配）
+      // 就后台刷一次（fire-and-forget 就地兜底），本轮渲染「加载中」。
       let tasks: readonly ActiveTaskView[] | undefined
-      try {
-        tasks = ctx.routerCollaboration.activeTasks?.get(taskKey)
-        if (tasks === undefined && ctx.routerCollaboration.activeTasks !== undefined) {
-          ctx.routerCollaboration.activeTasks.refresh(taskKey).catch(() => {})
+      if (kind !== 'child') {
+        try {
+          tasks = ctx.routerCollaboration.activeTasks?.get(sessionId)
+          if (tasks === undefined && ctx.routerCollaboration.activeTasks !== undefined) {
+            ctx.routerCollaboration.activeTasks.refresh(sessionId).catch(() => {})
+          }
+        } catch {
+          tasks = undefined // 读缓存失败按「加载中」渲染，绝不穿透组装路径
         }
-      } catch {
-        tasks = undefined // 读缓存失败按「加载中」渲染，绝不穿透组装路径
       }
       const isRoot = kind === 'root'
       return buildCollaborationContext({

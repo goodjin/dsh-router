@@ -350,25 +350,32 @@ function requireNonEmptyString(value, what) {
 /**
 * 构建协作上下文文本。纯函数：相同入参恒等输出，可安全在渲染期重复调用。
 *
-* **段落顺序按「共享在前、个体在后」排**（2026-12-17 起）：协作目录 / 工具清单 / 活跃任务 /
-* 角色清单在同一任务树的各个会话里逐字节相同（子会话的活跃任务按根会话 ID 取，与 Router 同份），
-* 放在前面就是所有成员共享的那段前缀；按会话/角色不同的内容（当前会话 ID、根会话信息、
-* 你的角色与职责 / Router 手册）放在后面，不提前打断前缀。
+* **段落顺序按「共享在前、个体在后」排**（2026-12-17 起）：协作目录 / 工具清单在同一任务树的
+* 各个会话里逐字节相同（放在前面就是所有成员共享的那段前缀）；活跃任务与角色清单只给 root
+* （子会话不渲染这两节，见下）；按会话/角色不同的内容（当前会话 ID、根会话信息、你的角色与职责
+* / Router 手册）放在后面，不提前打断前缀。
+*
+* **子会话（sessionKind === 'child'）不渲染「活跃任务」与「角色模板（专业类型）」两节**：
+* 这两节是 Router 挑人、对账用的总览，子会话的活由派发时的任务说明与初始指令承载，不需要
+* 再注入这两节占上下文。root 与 unknown 保持原样（unknown 还没查到种类，宁可都渲染也不漏）。
 */
 function buildCollaborationContext(input) {
 	if (typeof input !== "object" || input === null || Array.isArray(input)) throw new CollaborationError("INVALID_INPUT", "input 必须是对象");
 	const sessionId = requireNonEmptyString(input.sessionId, "sessionId");
 	const collaborationDir = join(requireNonEmptyString(input.dataDir, "dataDir"), COLLABORATION_DIR);
 	const toolList = COLLABORATION_TOOL_NAMES.join(", ");
+	const isChild = input.sessionKind === "child";
 	return [
 		"协作记录目录：" + collaborationDir,
 		"所有工作记录与角色模板都存在该目录下的 JSON 文件里，文件是唯一事实源。",
 		"",
 		"可用的协作工具（共 " + String(COLLABORATION_TOOL_NAMES.length) + " 个）：" + toolList,
 		"记录种类：task（任务说明）、assignment（分工记录）、report（工作报告）、summary（汇总报告）。",
-		"",
-		...renderTasks(input.tasks),
-		...renderRoles(input.roles),
+		...isChild ? [] : [
+			"",
+			...renderTasks(input.tasks),
+			...renderRoles(input.roles)
+		],
 		"",
 		"当前会话 ID：" + sessionId,
 		...renderRootSessionInfo(input),
@@ -926,11 +933,10 @@ function apply(ctx, config) {
 			} catch {
 				rootSessionId = void 0;
 			}
-			const taskKey = kind === "child" && typeof rootSessionId === "string" && rootSessionId !== "" ? rootSessionId : sessionId;
 			let tasks;
-			try {
-				tasks = ctx.routerCollaboration.activeTasks?.get(taskKey);
-				if (tasks === void 0 && ctx.routerCollaboration.activeTasks !== void 0) ctx.routerCollaboration.activeTasks.refresh(taskKey).catch(() => {});
+			if (kind !== "child") try {
+				tasks = ctx.routerCollaboration.activeTasks?.get(sessionId);
+				if (tasks === void 0 && ctx.routerCollaboration.activeTasks !== void 0) ctx.routerCollaboration.activeTasks.refresh(sessionId).catch(() => {});
 			} catch {
 				tasks = void 0;
 			}

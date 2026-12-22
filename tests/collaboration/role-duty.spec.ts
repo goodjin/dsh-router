@@ -94,6 +94,9 @@ describe('角色职责进系统提示词', () => {
     expect(text).toContain('你的角色与职责')
     expect(text).toContain('执行者')
     expect(text).toContain('接受分工后独立完成具体工作。')
+    // 子会话不渲染活跃任务段与角色清单段（即便根会话有任务/角色）。
+    expect(text).not.toContain('## 活跃任务')
+    expect(text).not.toContain('角色模板（专业类型）')
     // 非派发会话（根会话）没有职责段。
     const rootText = row.entry.text({ agent: { id: 'root-session' } })
     expect(rootText).not.toContain('你的角色与职责')
