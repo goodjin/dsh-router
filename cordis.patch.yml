@@ -55,9 +55,12 @@
             name: '@deepseek-ai/dsh-agent-instructions'
             config:
               maxBytes: 65536
-          # 报时上下文（无歧义时把浏览器时区交给模型，与 standard 预设同款）。
+          # 报时上下文（无歧义时把浏览器时区交给模型；同一会话内持久注入最小间隔改为 1 小时，
+          # refreshIntervalMs: 3600000，不再与 standard 预设的 10 分钟同款）。
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'
+            config:
+              refreshIntervalMs: 3600000
           # 原生执行工具。
           - id: tool-bash
             name: '@deepseek-ai/dsh-tool-bash'
