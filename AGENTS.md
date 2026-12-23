@@ -96,6 +96,26 @@ node scripts/check-collaboration-host.mjs --profile-patch ~/.dsh/profiles/deskto
 该预设下所有会话每轮失败（2026-12-23 桌面重启后四个会话同时复现，即此因）。校验器对「会炸的」报
 error 挡门禁（挂规则行的预设内出现第二条 complete 段、重述缺规则行、重复预设行），对漂移
 （缺 persona / 文本与仓库不一致 / 残留已删的 tool-result-pruner）只报 warning。
+**2026-12-23 起 profile 已不再重述本预设**（预设定义单源在本仓，bundle 层直接生效；
+模型切换护栏行随定义走，见下），该预检现在也用来确认「未重述」状态；若有人把重述加回来，
+先跑它再合。
+
+**模型切换护栏行（2026-12-23 收编）**：压缩组内的 `model-switch-guard` 行
+（`@goodjin2/dsh-router/model-switch-guard`）把「切换模型时压缩失败」从拒绝整个切换降级为
+「告警 + 会话内通知 + 继续切换」（修 2026-11-11 MiniMax 429 卡死现场）。实现单源自
+`@goodjin2/dsh-superpowers/model-switch-guard`（`file:` 构建期依赖，tsdown 内联进
+`dist/model-switch-guard.js`，运行时零依赖；superpowers 仓不发布类型，类型窄声明在
+`src/dsh-superpowers.d.ts`）。这行必须住在压缩组 config 列表内 + `inject: ['compaction']`
+（与压缩引擎同隔离域、钩子先装好）——所以只能由预设定义者挂，profile 手抄正是它当初
+进重述的原因。事故史与排序原理详见容器 `docs/EXPERIENCE.md` 与模块头注释。
+
+**worktree 里 `file:` 依赖的坑（2026-12-23 现场）**：worktree 下 `npm install` 会把
+`file:../<pkg>` 的软链建成 `../../../<pkg>`，从 worktree 的 node_modules 出发指向
+`.worktrees/<pkg>`（不存在）——rolldown 解析失败会把依赖原样外置，产物退回转发桩
+（本该自包含）。症状：构建时 `UNRESOLVED_IMPORT` 警告、产物只有几百字节。
+处理：装完手动把 `node_modules/@goodjin2/*` 的软链改成容器绝对路径
+（`ln -sfn /Users/good/github/dsh-plugins/<pkg> <软链名>`）再构建；主干不受影响
+（`../` 从仓根出发正好是容器）。
 
 patch 现含：裸包名根服务行（`@goodjin2/dsh-router`）+ 独立工作台行（`@goodjin2/dsh-router/workbench`，
 模块级必需 inject ['webServer','connection','routerCollaboration'] 挂协作 HTTP 路由
