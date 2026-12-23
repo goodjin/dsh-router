@@ -128,4 +128,13 @@
                   auto: true
               - id: command-compact
                 name: '@deepseek-ai/dsh-command-compact'
-
+              # 模型切换护栏（2026-12-23 从 profile 重述收编进本预设）：宿主压缩引擎在
+              # 「切换模型」时先压缩再切，压缩失败（如压缩请求模型配额耗尽，11-11 现场）
+              # 会拒绝整个切换且换模型重试同样失败；本行把它降级为「告警 + 会话内可见
+              # 通知 + 按目标模型继续切换」，与步骤压力/溢出恢复两类触发器的降级拉齐。
+              # 必须住在压缩组 config 列表内（与压缩引擎同隔离域、同一 compaction 服务
+              # 实例），inject 保证压缩钩子先装好。实现单源自
+              # @goodjin2/dsh-superpowers/model-switch-guard（tsdown 构建期内联，运行时零依赖）。
+              - id: model-switch-guard
+                name: '@goodjin2/dsh-router/model-switch-guard'
+                inject: ['compaction']

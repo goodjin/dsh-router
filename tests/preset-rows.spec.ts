@@ -101,6 +101,8 @@ export const REQUIRED_ROW_CONFIG: Record<string, Record<string, unknown>> = {
   'compaction': {},
   'compaction-basic': { thresholdRatio: 0.92, retainRatio: 0.16, auto: true },
   'command-compact': {},
+  /* 模型切换护栏（2026-12-23 从 profile 重述收编）：无 config（行为由代码注册，不读行 config） */
+  'model-switch-guard': {},
 }
 
 /* ────────────────────────── 断言 ────────────────────────── */
