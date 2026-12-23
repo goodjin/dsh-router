@@ -38,6 +38,7 @@ const BUNDLE_PATH = fileURLToPath(new URL('../lib/client.js', import.meta.url))
 const ENTRY_PATH = fileURLToPath(new URL('../dist/entry.js', import.meta.url))
 const TOOLS_PATH = fileURLToPath(new URL('../dist/tools.js', import.meta.url))
 const CONTEXT_PATH = fileURLToPath(new URL('../dist/context.js', import.meta.url))
+const GUARD_PATH = fileURLToPath(new URL('../dist/model-switch-guard.js', import.meta.url))
 const WORKBENCH_PATH = fileURLToPath(new URL('../dist/workbench.js', import.meta.url))
 
 type Factory = (require: (specifier: string) => unknown) => Record<string, unknown>
@@ -111,6 +112,22 @@ describe('package.json 满足浏览器半边的接线条件', () => {
   })
 })
 
+describe('模型切换护栏子路径导出（2026-12-23 从 profile 重述收编）', () => {
+  it('exports["./model-switch-guard"] 指向构建产物；产物有 name/inject/apply，刻意无 Config（无 config 行）', async () => {
+    const exportEntry = PKG.exports['./model-switch-guard'] as { types?: string; default?: string } | undefined
+    expect(exportEntry, './model-switch-guard 导出缺失：patch 里的护栏行会 never started → 整预设回滚').toBeDefined()
+    expect(exportEntry?.default).toBe('./dist/model-switch-guard.js')
+    expect(existsSync(GUARD_PATH), '护栏构建产物不存在——先 npm run build').toBe(true)
+    const mod = (await import(pathToFileURL(GUARD_PATH).href)) as Record<string, unknown>
+    expect(typeof mod.name).toBe('string')
+    expect(mod.inject).toEqual(['compaction'])
+    expect(typeof mod.apply).toBe('function')
+    // 无 config 行：模块刻意不导出 Config（行为由代码注册，不读行 config）；
+    // validate-row 与 check-host-rows 对缺 Config 的行跳过包校验，不为凑统一补一个。
+    expect(mod.Config, '护栏是无 config 行，不该有 Config').toBeUndefined()
+  })
+})
+
 describe('宿主产物的官方包装载必须经宿主基座解析', () => {
   it('dist 产物不得再出现裸 @deepseek-ai/ 动态导入（宿主基座解析语义看守）', () => {
     const violations: string[] = []
@@ -127,11 +144,11 @@ describe('宿主产物的官方包装载必须经宿主基座解析', () => {
 })
 
 describe('cordis.patch.yml 的装载行', () => {
-  it('有一条 name 为裸包名的装载行；子路径行只许宿主侧 ./tools、./context、./workbench（压缩工具住在 tools 行，无独立行）', () => {
+  it('有一条 name 为裸包名的装载行；子路径行只许宿主侧 ./tools、./context、./workbench、./model-switch-guard（压缩工具住在 tools 行，无独立行）', () => {
     expect(PATCH_TEXT).toMatch(/-\s+id:\s*dsh-router-client\b/)
     expect(PATCH_TEXT).toMatch(/name:\s*['"]@goodjin2\/dsh-router['"]\s*$/m)
     const subpathRows = [...PATCH_TEXT.matchAll(/name:\s*['"]@goodjin2\/dsh-router\/([^'"]+)['"]/g)].map((m) => m[1])
-    expect(subpathRows.sort()).toEqual(['context', 'tools', 'workbench'])
+    expect(subpathRows.sort()).toEqual(['context', 'model-switch-guard', 'tools', 'workbench'])
     // 2026-11-24 退役：自动压缩触发器行已删，压缩改由模型主动调 router_compact。
     expect(PATCH_TEXT).not.toMatch(/compaction-trigger/)
   })

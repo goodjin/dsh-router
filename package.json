@@ -18,6 +18,10 @@
       "types": "./src/context.ts",
       "default": "./dist/context.js"
     },
+    "./model-switch-guard": {
+      "types": "./src/model-switch-guard.ts",
+      "default": "./dist/model-switch-guard.js"
+    },
     "./workbench": {
       "types": "./src/workbench.ts",
       "default": "./dist/workbench.js"
@@ -69,6 +73,7 @@
     "@deepseek-ai/schemastery": "^3.18.1",
     "@goodjin2/dsh-model-quota": "file:../dsh-model-quota",
     "@goodjin2/dsh-model-settings-ui": "file:../dsh-model-settings-ui",
+    "@goodjin2/dsh-superpowers": "file:../dsh-superpowers",
     "@types/node": "^24.0.0",
     "@types/react": "^18.2.0",
     "@types/react-dom": "18.3.1",

@@ -42,6 +42,9 @@ const hostEntries = {
   entry: 'src/entry.ts',
   tools: 'src/tools.ts',
   context: 'src/context.ts',
+  // 模型切换护栏行（2026-12-23 从 profile 重述收编；实现单源自 @goodjin2/dsh-superpowers，
+  // file: 构建期依赖在此处内联，运行时零依赖）。key 即产物文件名，不许改名。
+  'model-switch-guard': 'src/model-switch-guard.ts',
   workbench: 'src/workbench.ts',
 } as const
 
@@ -79,8 +82,11 @@ const hostConfigs = Object.entries(hostEntries).map(([name, input]) =>
     sourcemap: true,
     minify: false,
     clean: false,
-    // node 内建与宿主侧 @deepseek-ai/* 由宿主进程提供，保持外置。
+    // node 内建与宿主侧 @deepseek-ai/* 由宿主进程提供，保持外置；
+    // @goodjin2/*（共享包：quota、superpowers 护栏）必须内联——dist 入口自包含，
+    // GitHub 安装只有跟踪文件，留转发导入会在真机上加载失败（2026-12-23 现场修）。
     external: [/^node:/, /^@deepseek-ai\//],
+    noExternal: [/^@goodjin2\//],
     outputOptions: {
       // 源码里的相对动态导入（adjudicator 的 memory/adapter 等）全部内联：
       // 不产 chunk 文件——chunk 名带哈希既不可复现也不入库，破坏自包含。
