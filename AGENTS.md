@@ -84,6 +84,19 @@ node scripts/check-collaboration-client.mjs "$(pwd)"  # 候选浏览器半边激
 node /Users/good/github/dsh-plugins/scripts/check-host-rows.mjs dsh-router   # 容器：声明行 × 宿主版本
 ```
 
+**桌面 profile 重述了本预设的，改动 persona / complete 段 / 规则行后必须加跑**（2026-12-23 事故固化）：
+
+```sh
+node scripts/check-collaboration-host.mjs --profile-patch ~/.dsh/profiles/desktop/cordis.patch.yml
+```
+
+桌面 profile 补丁里同 id 的预设行会**整行替换**插件自带定义。方案 B 起 `router-rules` 是唯一
+`complete: true` 段（context 行代码行为，不随配置走）——重述若残留 persona `complete: true`，
+宿主装配抛 `multiple complete prompt sections are active: "deployment:persona-prefix", "router-rules"`，
+该预设下所有会话每轮失败（2026-12-23 桌面重启后四个会话同时复现，即此因）。校验器对「会炸的」报
+error 挡门禁（挂规则行的预设内出现第二条 complete 段、重述缺规则行、重复预设行），对漂移
+（缺 persona / 文本与仓库不一致 / 残留已删的 tool-result-pruner）只报 warning。
+
 patch 现含：裸包名根服务行（`@goodjin2/dsh-router`）+ 独立工作台行（`@goodjin2/dsh-router/workbench`，
 模块级必需 inject ['webServer','connection','routerCollaboration'] 挂协作 HTTP 路由
 （/router/collaboration/{records,record,roles,models}，以及能力级别读写与角色坏文件清单
