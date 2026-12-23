@@ -20,6 +20,10 @@
  *
  * 用法：node scripts/check-collaboration-host.mjs [候选工作区绝对路径]
  *       缺省候选 = 本仓库工作区根（scripts/ 的上一级）。
+ *       node scripts/check-collaboration-host.mjs --profile-patch <profile 的 cordis.patch.yml>
+ *       校验 profile 重述的 dsh-router 预设与仓库方案 B 契约是否一致（2026-12-23 事故：
+ *       重述残留 persona complete:true，与新代码 router-rules 段撞成两条 complete 段，
+ *       预设下所有会话每轮失败）。error 挡门禁（exit 1），warning 只提示。
  * 判据：每个宿主下所有候选行 validated 且 problems 为空；组合继承断言全绿；exit 0。
  */
 
@@ -33,6 +37,55 @@ const SELF = fileURLToPath(import.meta.url)
 const REPO_ROOT = resolve(dirname(SELF), '..')
 const DESKTOP_ASAR = '/Applications/DeepSeek Harness.app/Contents/Resources/app.asar'
 const DESKTOP_APP_BIN = '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness'
+
+/* ─────────────── profile 重述校验（--profile-patch 模式） ─────────────── */
+
+/** 从仓库 cordis.patch.yml 读 persona 兜底身份文本，供重述文本漂移比对。 */
+function repoPersonaPrefix(candidate) {
+  const req = createRequire(join(candidate, 'package.json'))
+  const YAML = req('yaml')
+  const doc = YAML.parse(readFileSync(join(candidate, 'cordis.patch.yml'), 'utf8'), { logLevel: 'silent' })
+  const rows = []
+  ;(function collect(node) {
+    if (Array.isArray(node)) { for (const n of node) collect(n); return }
+    if (!node || typeof node !== 'object') return
+    if (typeof node.name === 'string' && typeof node.id === 'string') rows.push(node)
+    for (const key of ['insert', 'config', 'plugins']) {
+      const v = node[key]
+      if (Array.isArray(v)) collect(v)
+    }
+    if (node.config && typeof node.config === 'object' && !Array.isArray(node.config)) collect(node.config.plugins)
+  })(doc)
+  const preset = rows.find(
+    (r) => r.name === '@deepseek-ai/dsh-agent-preset' && r.config?.id === 'dsh-router',
+  )
+  const persona = preset?.config?.plugins?.find?.((p) => p.id === 'persona')
+  const prefix = persona?.config?.prefix
+  return typeof prefix === 'string' ? prefix : undefined
+}
+
+/** --profile-patch 模式：只校验重述文件，不跑宿主行校验。 */
+async function profilePatchMode(profilePatchPath, candidate) {
+  const req = createRequire(join(candidate, 'package.json'))
+  const YAML = req('yaml')
+  const { checkProfileRestatement } = await import(
+    pathToFileURL(join(REPO_ROOT, 'src', 'host', 'presets', 'profile-restatement.ts')).href
+  )
+  const doc = YAML.parse(readFileSync(profilePatchPath, 'utf8'), { logLevel: 'silent' })
+  const findings = checkProfileRestatement(doc, { repoPersonaPrefix: repoPersonaPrefix(candidate) })
+  const errors = findings.filter((f) => f.severity === 'error')
+  const warnings = findings.filter((f) => f.severity === 'warning')
+  console.log(`\nprofile 重述校验（dsh-router 预设 × 仓库方案 B 契约）`)
+  console.log(`重述文件 ${profilePatchPath}\n`)
+  if (errors.length === 0 && warnings.length === 0) {
+    console.log('  ✓ 重述与仓库契约一致（或未重述 dsh-router 预设，由插件自带定义生效）。\n')
+  } else {
+    for (const f of errors) console.log(`  ✗ ${f.message}`)
+    for (const f of warnings) console.log(`  ⚠ ${f.message}`)
+    console.log('')
+  }
+  process.exit(errors.length > 0 ? 1 : 0)
+}
 
 /* ─────────────── 组合继承断言（只读候选 patch，不驱动 Agent） ─────────────── */
 
@@ -181,6 +234,19 @@ async function childMode(base, patchPath) {
 
 async function main() {
   const argv = process.argv.slice(2)
+  const profilePatchIdx = argv.indexOf('--profile-patch')
+  if (profilePatchIdx !== -1) {
+    const profilePatchPath = resolve(argv[profilePatchIdx + 1])
+    if (!existsSync(profilePatchPath)) {
+      console.error(`profile 补丁文件不存在：${profilePatchPath}`)
+      process.exit(2)
+    }
+    const candidateArg = argv.find(
+      (a, i) => i !== profilePatchIdx && i !== profilePatchIdx + 1 && !a.startsWith('--'),
+    )
+    await profilePatchMode(profilePatchPath, resolve(candidateArg ?? REPO_ROOT))
+    return
+  }
   const baseIdx = argv.indexOf('--base')
   if (baseIdx !== -1) {
     const patchIdx = argv.indexOf('--patch')
