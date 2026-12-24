@@ -500,13 +500,142 @@ function isTripped(table, provider, model, now = Date.now()) {
 }
 
 //#endregion
+//#region src/collaboration/active-descendants.ts
+const DEFAULT_MAX_ACTIVE_DESCENDANTS = 10;
+const MIN_MAX_ACTIVE_DESCENDANTS = 1;
+function isHostLimit(value) {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+}
+function isHostRunning(value) {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+/** 判定用的活跃数：插件占额与宿主观察到的在跑数取较大值（后者覆盖 continue 唤醒的既有子会话）。 */
+function activeCountOf(rootSessionId, limits, own) {
+	return isHostRunning(limits.hostRunning) ? Math.max(own, limits.hostRunning) : own;
+}
+/** 校验插件配置的并发上限；undefined 取默认 10，非法值拒绝。 */
+function normalizeMaxActiveDescendants(value) {
+	if (value === void 0) return DEFAULT_MAX_ACTIVE_DESCENDANTS;
+	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < MIN_MAX_ACTIVE_DESCENDANTS) throw new CollaborationError("INVALID_INPUT", `maxActiveDescendants 必须是 ≥ ${MIN_MAX_ACTIVE_DESCENDANTS} 的整数（当前 ${String(value)}）`);
+	return value;
+}
+/**
+* 实际生效上限：插件配置与宿主单树容量硬上限取更小值；宿主上限读不到时按插件配置
+* （宿主仍会在启动时按自己的硬上限拒绝，插件不绕过、也不擅自调高宿主设置）。
+*/
+function effectiveActiveDescendantsLimit(limits) {
+	const configured = normalizeMaxActiveDescendants(limits.configured);
+	return isHostLimit(limits.hostLimit) ? Math.min(configured, limits.hostLimit) : configured;
+}
+/** 并发满时的拒绝说明（点明插件配置、宿主硬上限与实际生效值，不静默截低）。 */
+function activeDescendantLimitMessage(input) {
+	const configured = normalizeMaxActiveDescendants(input.limits.configured);
+	const effective = effectiveActiveDescendantsLimit(input.limits);
+	const hostNote = isHostLimit(input.limits.hostLimit) && input.limits.hostLimit < configured ? `；宿主单树容量硬上限为 ${input.limits.hostLimit}，低于 Router 配置的 ${configured}，实际生效上限为 ${effective}（未改宿主全局设置）` : `（Router 配置上限 ${configured}）`;
+	return `派发已拒绝：同一根任务树（${input.rootSessionId}）当前已有 ${input.active} 个活跃下属，已达并发上限 ${effective}${hostNote}。请等已有子会话结束或名额回收后重试。`;
+}
+function activeDescendantDiagnostic(limits) {
+	const configured = normalizeMaxActiveDescendants(limits.configured);
+	const effective = effectiveActiveDescendantsLimit(limits);
+	if (!isHostLimit(limits.hostLimit) || effective >= configured) return void 0;
+	return {
+		configured,
+		hostLimit: limits.hostLimit,
+		effective
+	};
+}
+function createActiveDescendantGate() {
+	const rootSlots = /* @__PURE__ */ new Map();
+	const byChild = /* @__PURE__ */ new Map();
+	const activeOf = (rootSessionId) => rootSlots.get(rootSessionId)?.size ?? 0;
+	const releaseSlot = (slot) => {
+		if (slot.released) return;
+		slot.released = true;
+		const set = rootSlots.get(slot.rootSessionId);
+		if (set !== void 0) {
+			set.delete(slot);
+			if (set.size === 0) rootSlots.delete(slot.rootSessionId);
+		}
+		if (slot.childId !== void 0 && byChild.get(slot.childId) === slot) byChild.delete(slot.childId);
+	};
+	const bind = (slot, rawChildId) => {
+		if (slot.released || typeof rawChildId !== "string" || rawChildId.trim() === "") return;
+		const existing = byChild.get(rawChildId);
+		if (existing !== void 0 && existing !== slot && !existing.released) return;
+		slot.childId = rawChildId;
+		byChild.set(rawChildId, slot);
+	};
+	const toSlot = (slot) => ({
+		rootSessionId: slot.rootSessionId,
+		get childId() {
+			return slot.childId;
+		},
+		bindChild(childId) {
+			bind(slot, childId);
+		},
+		release() {
+			releaseSlot(slot);
+		}
+	});
+	return {
+		activeOf,
+		activeCount(rootSessionId, limits) {
+			return activeCountOf(rootSessionId, limits, activeOf(rootSessionId));
+		},
+		hasRoom(rootSessionId, limits) {
+			return activeCountOf(rootSessionId, limits, activeOf(rootSessionId)) < effectiveActiveDescendantsLimit(limits);
+		},
+		isActive(rootSessionId, childId) {
+			const slot = byChild.get(childId);
+			return slot !== void 0 && !slot.released && slot.rootSessionId === rootSessionId;
+		},
+		acquire(rootSessionId, limits, childId) {
+			const current = activeCountOf(rootSessionId, limits, activeOf(rootSessionId));
+			if (current >= effectiveActiveDescendantsLimit(limits)) throw new CollaborationError("INVALID_INPUT", activeDescendantLimitMessage({
+				rootSessionId,
+				active: current,
+				limits
+			}));
+			const slot = {
+				rootSessionId,
+				released: false
+			};
+			let set = rootSlots.get(rootSessionId);
+			if (set === void 0) {
+				set = /* @__PURE__ */ new Set();
+				rootSlots.set(rootSessionId, set);
+			}
+			set.add(slot);
+			if (childId !== void 0) bind(slot, childId);
+			return toSlot(slot);
+		},
+		snapshot() {
+			return Object.fromEntries([...rootSlots.entries()].map(([root, set]) => [root, set.size]));
+		},
+		clear() {
+			rootSlots.clear();
+			byChild.clear();
+		}
+	};
+}
+
+//#endregion
 //#region src/collaboration/dispatch.ts
 /**
-* 派发子会话的默认深度上限（宿主 resolveMaxDepth 缺席时的安全回退）：两层委托
-* （Router→成员），宿主默认配置（maxDepth=1）之上留一档余量，宿主实际配置以它为准。
-* 保留上限防护、不放开无限制——读不到宿主配置时绝不比这更宽。
+* Router 插件自管的派发深度上限（工具行 config.maxDepth，默认 3）：三层委托
+* （Router→成员→成员的下属→再下一层，子会话深度 1..3；深度 4 由宿主按传入的 maxDepth 拒绝）。
+* 宿主 dsh-subagent 的全局 maxDepth（默认 1）只是「没有显式上限的委派工具」的默认值，不是硬上限：
+* 当前宿主（0.3.0-rc.5 / 0.2.1-rc.2）的 resolveMaxDepth(configured) 对显式传入值原样返回，不读全局
+* maxDepth 设置；Router 固定显式传 3，因此深度 3 生效（用户要求的插件自管，不改宿主全局设置）。
+* 仍把 configured 交给 resolveMaxDepth 并校验其返回值：宿主若（其他/未来实现）返回非安全值则拒绝派发，
+* 绝不把 undefined 透传给本地 spawn。非安全数值与 -0 一律拒绝。
 */
-const DEFAULT_SUBAGENT_MAX_DEPTH = 2;
+const DEFAULT_MAX_DEPTH = 3;
+function normalizeMaxDepth(value) {
+	if (value === void 0) return DEFAULT_MAX_DEPTH;
+	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || Object.is(value, -0)) throw new CollaborationError("INVALID_INPUT", `maxDepth 必须是非负整数（当前 ${String(value)}）`);
+	return value;
+}
 /** 派发方式：spawn 轻装自足新建 / continue 向既有子会话追加。
 *  子会话的背景由任务说明、交接单与工作记录传递（子会话自己读记录），不靠继承对话历史。 */
 const DISPATCH_MODES = ["spawn", "continue"];
@@ -620,6 +749,8 @@ function composeContinueMessage(input) {
 }
 /** 构造 router_dispatch 工具定义。 */
 function buildDispatchTool(deps) {
+	const maxDepthLimit = normalizeMaxDepth(deps.maxDepth);
+	const maxActiveLimit = normalizeMaxActiveDescendants(deps.maxActiveDescendants);
 	return {
 		name: "router_dispatch",
 		description: "按角色派发子会话（职责由代码注入子会话的系统提示词；初始指令最前面还有一段所有成员共享的「任务背景」）。传入角色名（须已存在于角色库）、任务内容与派发方式；创建成功自动登记一条分工记录（关联子会话、待处理标签）。归属任务两种给法：给 taskId → 在该任务下派发；省略 taskId → 自动新建一条任务（taskTitle 必填；parentTaskId 可选，新任务作为它的子任务，通常传主任务）。spawn=轻装新建（默认，材料自足，子会话不继承你的对话历史；子会话的背景由任务说明、交接单与工作记录传递，子会话自己读记录）；continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述，消息末尾附一行职责要点）。子会话模型可按能力级别自动选（level 参数，高/中/低，不传默认中），或显式指定 provider + model（必须成对提供），或用 models 传入显式模型列表（provider+model 对象数组）；自动选：从宿主可路由目录里该级别的模型（显式标签 > 内置预填 > 默认中）均匀随机选一个，排成回退链；熔断中的模型会被跳过（按提供方+模型逐个记，出错后一段时间内不参与回退），全部熔断时仍照常派；目录里已不存在的模型与额度不足的模型自动跳过（都不作为起点、不进回退链，目录/额度说明块写明）；所选级别没有可路由模型时退到「中」再派（level.fallback 写明原因）；「中」也没有可路由模型时拒绝派发并说明（建任务前拒绝，不留孤儿任务）。显式指定：传 provider + model（提供方 id + 模型 id，取值来自宿主模型目录），校验目录可路由后作为派发首项；失败后回退链去重续接既有按 level 得到的候选；不传则完全按 level 自动选。显式模型列表（models）：provider+model 对象数组，至少 1 项、无上限；与 provider/model 互斥，只在 spawn 生效；列表内按配置权重选首项，其余按同一顺序作为回退链；失败只在列表内回退，不从全局按 level 选候选。推理强度按换过去那个模型自己的中间档给：目录能查到它声明的档位时取中间一档，查不到就不带这一项（按模型/通道自己的默认）。rootSessionId 必须显式传入。",
@@ -777,6 +908,29 @@ function buildDispatchTool(deps) {
 							levelNote: {
 								type: "string",
 								description: "级别退让 / 忽略额度时的简短说明（正常成功不带）"
+							},
+							limits: {
+								type: "object",
+								additionalProperties: false,
+								description: "宿主单树并发硬上限低于 Router 配置时的实际生效边界（正常不被截低时不带）",
+								properties: {
+									maxDepth: { type: "number" },
+									maxActiveDescendants: {
+										type: "object",
+										additionalProperties: false,
+										properties: {
+											configured: { type: "number" },
+											hostLimit: { type: "number" },
+											effective: { type: "number" }
+										},
+										required: [
+											"configured",
+											"hostLimit",
+											"effective"
+										]
+									}
+								},
+								required: ["maxDepth", "maxActiveDescendants"]
 							},
 							dutyBinding: {
 								type: "object",
@@ -960,6 +1114,8 @@ function buildDispatchTool(deps) {
 			const parentSessionId = agentId(parent);
 			const execSignal = exec?.signal;
 			const signal = execSignal instanceof AbortSignal ? execSignal : dispatchLifetime.signal;
+			const treeGate = deps.activeDescendants;
+			const treeRootId = resolveTreeRootId(deps, parent, parentSessionId, rootSessionId);
 			if (mode === "continue") {
 				const childId$1 = nonEmpty(a.expectedChildId, "expectedChildId");
 				const owners = (await deps.records.list(rootSessionId, { kind: "assignment" })).filter((row) => (row.sessions ?? []).some((link) => link.sessionId === childId$1));
@@ -967,33 +1123,54 @@ function buildDispatchTool(deps) {
 				if (owners.length > 1) throw new CollaborationError("INVALID_INPUT", `子会话 ${childId$1} 登记在多个分工下（${owners.map((r) => r.taskId).join("、")}），归属不唯一，已停止；请先核对并消除冲突。`);
 				const owner = owners[0];
 				const taskId$1 = owner.taskId;
-				const owned = await deps.records.read(rootSessionId, taskId$1, taskId$1);
-				const appended = `${owned.record.body}\n\n${APPEND_MARKER}\n${task}`;
-				await deps.records.update(rootSessionId, taskId$1, taskId$1, { body: appended });
-				const roleLabel = (owner.sessions ?? []).find((link) => link.sessionId === childId$1)?.label;
-				let duty$1;
-				if (roleLabel !== void 0) try {
-					duty$1 = {
-						roleName: roleLabel,
-						description: (await deps.roles.read(roleLabel)).description.trim()
-					};
-				} catch (error) {
-					console.warn("[dsh-router] continue: role duty lookup failed, message sent without duty gist:", error instanceof Error ? error.message : String(error));
+				let continueSlot;
+				if (treeGate !== void 0 && !treeGate.isActive(treeRootId, childId$1)) {
+					const limits = readActiveLimits(deps.subagents, parent, maxActiveLimit);
+					if (!treeGate.hasRoom(treeRootId, limits)) throw new CollaborationError("INVALID_INPUT", activeDescendantLimitMessage({
+						rootSessionId: treeRootId,
+						active: treeGate.activeCount(treeRootId, limits),
+						limits
+					}));
+					continueSlot = treeGate.acquire(treeRootId, limits, childId$1);
 				}
-				const text = composeContinueMessage({
-					task,
-					taskId: taskId$1,
-					taskTitle: owned.record.title,
-					duty: duty$1
-				});
 				try {
-					if (!deps.subagents.sendMessage) throw new Error("宿主缺少向子会话投递的能力");
-					const messageId = await deps.subagents.sendMessage(parent, childId$1, [{
-						type: "text",
-						text
-					}], { signal });
+					const owned = await deps.records.read(rootSessionId, taskId$1, taskId$1);
+					const appended = `${owned.record.body}\n\n${APPEND_MARKER}\n${task}`;
+					await deps.records.update(rootSessionId, taskId$1, taskId$1, { body: appended });
+					const roleLabel = (owner.sessions ?? []).find((link) => link.sessionId === childId$1)?.label;
+					let duty$1;
+					if (roleLabel !== void 0) try {
+						duty$1 = {
+							roleName: roleLabel,
+							description: (await deps.roles.read(roleLabel)).description.trim()
+						};
+					} catch (error) {
+						console.warn("[dsh-router] continue: role duty lookup failed, message sent without duty gist:", error instanceof Error ? error.message : String(error));
+					}
+					const text = composeContinueMessage({
+						task,
+						taskId: taskId$1,
+						taskTitle: owned.record.title,
+						duty: duty$1
+					});
+					let messageId;
+					try {
+						if (!deps.subagents.sendMessage) throw new Error("宿主缺少向子会话投递的能力");
+						messageId = await deps.subagents.sendMessage(parent, childId$1, [{
+							type: "text",
+							text
+						}], { signal });
+						if (typeof messageId !== "string" || !messageId.trim()) throw new Error("宿主未返回消息编号");
+					} catch (error) {
+						throw new CollaborationError("IO_ERROR", `向子会话 ${childId$1} 投递未获回执：${String(error)}。核对状态，确实无法继续时请用户确认交接。`);
+					}
+					if (continueSlot !== void 0) deps.slotKeeper?.track({
+						childId: childId$1,
+						provider: roleLabel ?? "continue",
+						model: "continue",
+						release: () => continueSlot?.release()
+					});
 					deps.slotKeeper?.markActive(childId$1);
-					if (typeof messageId !== "string" || !messageId.trim()) throw new Error("宿主未返回消息编号");
 					return {
 						ok: true,
 						childId: childId$1,
@@ -1001,12 +1178,19 @@ function buildDispatchTool(deps) {
 						messageId
 					};
 				} catch (error) {
-					throw new CollaborationError("IO_ERROR", `向子会话 ${childId$1} 投递未获回执：${String(error)}。核对状态，确实无法继续时请用户确认交接。`);
+					continueSlot?.release();
+					throw error;
 				}
 			}
 			const level = a.level === void 0 ? "medium" : a.level;
 			if (level !== "high" && level !== "medium" && level !== "low") throw new CollaborationError("INVALID_INPUT", `level 必须是 ${DISPATCH_LEVELS.join(" / ")}`);
 			if (deps.sessionRules !== void 0 && (deps.childIds === void 0 || deps.roleDuties === void 0)) throw new CollaborationError("IO_ERROR", "派发已拒绝：会话规则快照依赖缺失（childIds / roleDuties / sessionRules 未装配）");
+			let activeLimits = readActiveLimits(deps.subagents, parent, maxActiveLimit);
+			if (treeGate !== void 0 && !treeGate.hasRoom(treeRootId, activeLimits)) throw new CollaborationError("INVALID_INPUT", activeDescendantLimitMessage({
+				rootSessionId: treeRootId,
+				active: treeGate.activeCount(treeRootId, activeLimits),
+				limits: activeLimits
+			}));
 			let catalog;
 			let role;
 			let explicitFirst;
@@ -1263,7 +1447,7 @@ function buildDispatchTool(deps) {
 					})
 				}],
 				parent,
-				maxDepth: DEFAULT_SUBAGENT_MAX_DEPTH
+				maxDepth: maxDepthLimit
 			};
 			const first = finalSequence[0];
 			if (first !== void 0) {
@@ -1276,6 +1460,22 @@ function buildDispatchTool(deps) {
 				};
 			}
 			const release = first === void 0 ? void 0 : gate?.acquire(first.provider);
+			let treeSlot;
+			if (treeGate !== void 0) {
+				activeLimits = readActiveLimits(deps.subagents, parent, maxActiveLimit);
+				try {
+					treeSlot = treeGate.acquire(treeRootId, activeLimits);
+				} catch (error) {
+					release?.();
+					const cleanup = createdTask ? await discardCreatedTask(deps, rootSessionId, taskId) : "";
+					if (error instanceof CollaborationError) throw new CollaborationError(error.code, `${error.message}${cleanup}`, { cause: error });
+					throw error;
+				}
+			}
+			const releaseAll = () => {
+				release?.();
+				treeSlot?.release();
+			};
 			let reservedChildId;
 			if (deps.childIds !== void 0 && duties !== void 0) try {
 				reservedChildId = await deps.childIds.reserve({
@@ -1283,7 +1483,7 @@ function buildDispatchTool(deps) {
 					roleName: role.name
 				});
 			} catch (error) {
-				release?.();
+				releaseAll();
 				throw new CollaborationError("IO_ERROR", `子会话 ID 预分配失败，已拒绝派发（未创建子会话${createdTask ? await discardCreatedTask(deps, rootSessionId, taskId) : ""}）：${error instanceof Error ? error.message : String(error)}`, { cause: error });
 			}
 			if (reservedChildId !== void 0 && duties !== void 0) {
@@ -1295,7 +1495,7 @@ function buildDispatchTool(deps) {
 						taskId
 					});
 				} catch (error) {
-					release?.();
+					releaseAll();
 					await revokeReservedChild(deps, reservedChildId);
 					throw new CollaborationError("IO_ERROR", `会话绑定写入失败，已拒绝派发（未创建子会话${createdTask ? await discardCreatedTask(deps, rootSessionId, taskId) : ""}）：${error instanceof Error ? error.message : String(error)}`, { cause: error });
 				}
@@ -1309,7 +1509,7 @@ function buildDispatchTool(deps) {
 						description: duty.description
 					});
 					if (!frozen.ok) {
-						release?.();
+						releaseAll();
 						await revokeReservedChild(deps, reservedChildId);
 						throw new CollaborationError("IO_ERROR", `会话规则快照写入失败，已拒绝派发（未创建子会话${createdTask ? await discardCreatedTask(deps, rootSessionId, taskId) : ""}）：${frozen.message ?? "未知原因"}`);
 					}
@@ -1317,7 +1517,7 @@ function buildDispatchTool(deps) {
 			}
 			let startedActivation;
 			try {
-				request.maxDepth = resolveDispatchMaxDepth(deps.subagents);
+				request.maxDepth = resolveDispatchMaxDepth(deps.subagents, maxDepthLimit);
 				startedActivation = await deps.subagents.startActivation({
 					provider: "spawn",
 					label: `${role.name}·${taskId}`,
@@ -1331,19 +1531,20 @@ function buildDispatchTool(deps) {
 					request
 				});
 			} catch (error) {
-				release?.();
+				releaseAll();
 				if (reservedChildId !== void 0) await revokeReservedChild(deps, reservedChildId);
 				if (createdTask) await discardCreatedTask(deps, rootSessionId, taskId);
 				throw error;
 			}
 			const childId = startedActivation.childId;
 			if (reservedChildId !== void 0 && childId !== reservedChildId) {
-				release?.();
+				releaseAll();
 				if (startedActivation.result !== void 0 && typeof startedActivation.result.catch === "function") startedActivation.result.catch(() => {});
 				await revokeReservedChild(deps, reservedChildId);
 				const cleanup = createdTask ? await discardCreatedTask(deps, rootSessionId, taskId) : "";
 				throw new CollaborationError("IO_ERROR", `子会话 ID 不一致，本次派发已作废：预留 ${reservedChildId}，宿主返回 ${childId}。该会话已启动但本次派发作废，不要把它当成员使用${cleanup}。`);
 			}
+			treeSlot?.bindChild(childId);
 			let titleStatus;
 			if (requestedTitle !== void 0) try {
 				if (deps.renameChildTitle === void 0) titleStatus = {
@@ -1370,21 +1571,21 @@ function buildDispatchTool(deps) {
 					reason: error instanceof Error ? error.message : String(error)
 				};
 			}
-			if (release !== void 0) {
+			if (release !== void 0 || treeSlot !== void 0) {
 				const pending = startedActivation.result;
 				let released = false;
 				const releaseOnce = () => {
 					if (released) return;
 					released = true;
 					deps.slotKeeper?.forget(childId);
-					release();
+					releaseAll();
 				};
 				if (pending !== void 0 && typeof pending.then === "function") {
 					pending.then(releaseOnce, releaseOnce);
 					deps.slotKeeper?.track({
 						childId,
-						provider: first.provider,
-						model: first.model,
+						provider: first?.provider ?? "unknown",
+						model: first?.model ?? "unknown",
 						release: releaseOnce
 					});
 				} else releaseOnce();
@@ -1432,6 +1633,11 @@ function buildDispatchTool(deps) {
 			};
 			if (levelInfo.fallback !== void 0) diagnostics.levelFallback = levelInfo.fallback;
 			if (levelInfo.fallback !== void 0 || ignoreQuota) diagnostics.levelNote = levelInfo.note;
+			const activeLimitInfo = treeGate === void 0 ? void 0 : activeDescendantDiagnostic(activeLimits);
+			if (activeLimitInfo !== void 0) diagnostics.limits = {
+				maxDepth: request.maxDepth,
+				maxActiveDescendants: activeLimitInfo
+			};
 			if (titleStatus !== void 0 && titleStatus.applied !== true) diagnostics.titleStatus = titleStatus;
 			if (reservedChildId === void 0 && duties !== void 0) diagnostics.dutyBinding = {
 				timing: "after-start",
@@ -1487,19 +1693,52 @@ function nonEmpty(value, what) {
 }
 /**
 * 求派发时传给宿主 startActivation 的 maxDepth（在 startActivation 的 try 内临调用）：
-* - 宿主没有 resolveMaxDepth 方法（旧接口缺席）→ 返回安全上限 DEFAULT_SUBAGENT_MAX_DEPTH，
-*   保留上限防护、不放开无限制（旧宿主没有深度策略可读，只能给默认两层）。
-* - 宿主有 resolveMaxDepth（新接口）→ 必须返回**安全数值**：非负安全整数才透传（对齐宿主
-*   实际配置，可能是 0/1 等严格值）；返回 undefined（宿主自管深度）或非安全数值 → 抛
-*   INVALID_INPUT 拒绝派发，绝不退回 2——避免绕开宿主可能配置的 0/1 严格深度。
+* - 把 Router 自管的 configured（工具行 config.maxDepth，默认 3）交给宿主 resolveMaxDepth(configured)；
+*   当前宿主（0.3.0-rc.5 / 0.2.1-rc.2）对显式传入值原样返回 configured，不读全局 maxDepth 默认值（默认 1
+*   只是未显式指定上限时的默认，不是硬限制）。仍校验返回值：必须是**安全数值**（非负安全整数，-0 也拒绝，
+*   宿主 assertSubagentMaxDepth 同样拒绝）；返回 undefined（宿主自管深度）或非安全数值 → 抛 INVALID_INPUT
+*   拒绝派发，绝不透传 undefined。若其他/未来宿主返回不同于 configured 的合法值，按宿主返回值传（防御）。
+* - 宿主没有 resolveMaxDepth 方法（旧接口缺席）→ 返回 configured（仍显式传给 startActivation，
+*   宿主 resolveChildDepth 按传入值强制，上限防护仍在）。
 * - 调用本身抛错 → 上抛（由 startActivation 既有 catch 走既有回滚路径），不静默回退。
-* 返回类型恒为 number（缺席分支兜底为 DEFAULT，present 分支已校验为安全数值）。
+* 返回类型恒为 number。
 */
-function resolveDispatchMaxDepth(face) {
-	if (face === void 0 || typeof face.resolveMaxDepth !== "function") return DEFAULT_SUBAGENT_MAX_DEPTH;
-	const depth = face.resolveMaxDepth();
-	if (typeof depth !== "number" || !Number.isSafeInteger(depth) || depth < 0) throw new CollaborationError("INVALID_INPUT", `宿主 resolveMaxDepth 返回非安全深度上限（${String(depth)}）：拒绝派发，避免绕开宿主深度配置。`);
+function resolveDispatchMaxDepth(face, configured) {
+	if (face === void 0 || typeof face.resolveMaxDepth !== "function") return configured;
+	const depth = face.resolveMaxDepth(configured);
+	if (typeof depth !== "number" || !Number.isSafeInteger(depth) || depth < 0 || Object.is(depth, -0)) throw new CollaborationError("INVALID_INPUT", `宿主 resolveMaxDepth 返回非安全深度上限（${String(depth)}）：拒绝派发，避免绕开宿主深度配置。`);
 	return depth;
+}
+/**
+* 解析可信根树标识（并发桶键）：
+* 1. 宿主 rootOf(parent) 返回的根 Agent.id（0.3.0-rc.5 起；最权威，等于真实树根会话 id）；
+* 2. 会话绑定表：子会话读绑定 rootSessionId，确认根会话返回自身 id（旧宿主没有 rootOf 时用它，
+*    模型传错/自造 rootSessionId 不会拆桶）；会话种类 unknown/读不到时跳过；
+* 3. 调用方传入的 rootSessionId（两者都缺席的旧宿主/单测兜底，宿主硬上限仍兜底）。
+*/
+function resolveTreeRootId(deps, parent, parentSessionId, requestedRootSessionId) {
+	const face = deps.subagents;
+	if (face !== void 0 && typeof face.rootOf === "function") try {
+		const root = face.rootOf(parent);
+		const id = typeof root === "string" ? root : root?.id;
+		if (typeof id === "string" && id.trim() !== "") return id;
+	} catch {}
+	if (parentSessionId !== "" && typeof deps.roleDuties?.rootOf === "function") try {
+		const bound = deps.roleDuties.rootOf(parentSessionId);
+		if (typeof bound === "string" && bound.trim() !== "") return bound;
+	} catch {}
+	return requestedRootSessionId;
+}
+/** 组装并发判定输入：插件配置上限 + 宿主 capacityOf(caller) 的当前上限与在跑数（缺席/抛错忽略，仍由宿主强制）。 */
+function readActiveLimits(face, parent, configured) {
+	const limits = { configured };
+	if (face === void 0 || typeof face.capacityOf !== "function") return limits;
+	try {
+		const capacity = face.capacityOf(parent);
+		if (typeof capacity?.limit === "number" && Number.isSafeInteger(capacity.limit) && capacity.limit >= 1) limits.hostLimit = capacity.limit;
+		if (typeof capacity?.running === "number" && Number.isSafeInteger(capacity.running) && capacity.running >= 0) limits.hostRunning = capacity.running;
+	} catch {}
+	return limits;
 }
 /**
 * 熔断过滤：仍在熔断期的候选从本次序列里剔掉（不作为起点，也不进本次回退链）。
@@ -4072,6 +4311,9 @@ function buildCollaborationTools(deps) {
 			modelLevels: deps.modelLevels,
 			modelWeights: deps.modelWeights,
 			concurrency: deps.concurrency,
+			maxDepth: deps.maxDepth,
+			activeDescendants: deps.activeDescendants,
+			maxActiveDescendants: deps.maxActiveDescendants,
 			slotKeeper: deps.slotKeeper,
 			modelQuotas: deps.modelQuotas
 		})),
@@ -4563,14 +4805,34 @@ const inject = [
 	"subagents"
 ];
 /**
-* 行配置：无。保留 Config（空对象）以与宿主行校验一致（check-host-rows 对无 config 行
-* 按「跳过校验」处理，但导出 Config 让形状显式、可测）。
+* 工具行配置（Router 自管的委托边界，写在本仓 cordis.patch.yml 的 tools 行 config 里）：
+* - maxDepth：传给宿主 startActivation 的绝对深度上限（默认 3；0 禁止再委托）；
+* - maxActiveDescendants：同一根任务树活跃下属总并发上限（默认 10；不按每层相乘）。
+* 宿主单树容量硬上限（dsh-subagent maxActiveSubagents，默认 8）另由宿主强制，插件实际按
+* min(配置, 宿主播报上限) 生效并明确告知，不修改宿主全局设置。
 */
-const Config = Schema.object({});
+const Config = Schema.object({
+	maxDepth: Schema.number().min(0).step(1).default(DEFAULT_MAX_DEPTH),
+	maxActiveDescendants: Schema.number().min(MIN_MAX_ACTIVE_DESCENDANTS).step(1).default(DEFAULT_MAX_ACTIVE_DESCENDANTS)
+});
+/** 解析工具行配置（宿主装载已过 Config 校验；这里再兜底默认值，非法值显式报错不静默）。 */
+function readToolLimits(rawConfig) {
+	const raw = rawConfig ?? {};
+	const maxDepth = raw.maxDepth === void 0 ? DEFAULT_MAX_DEPTH : raw.maxDepth;
+	if (typeof maxDepth !== "number" || !Number.isSafeInteger(maxDepth) || maxDepth < 0 || Object.is(maxDepth, -0)) throw new Error(`[dsh-router] tools 行 config.maxDepth 必须是非负整数（当前 ${String(maxDepth)}）`);
+	const maxActiveDescendants = raw.maxActiveDescendants === void 0 ? DEFAULT_MAX_ACTIVE_DESCENDANTS : raw.maxActiveDescendants;
+	if (typeof maxActiveDescendants !== "number" || !Number.isSafeInteger(maxActiveDescendants) || maxActiveDescendants < MIN_MAX_ACTIVE_DESCENDANTS) throw new Error(`[dsh-router] tools 行 config.maxActiveDescendants 必须是 ≥ ${MIN_MAX_ACTIVE_DESCENDANTS} 的整数（当前 ${String(maxActiveDescendants)}）`);
+	return {
+		maxDepth,
+		maxActiveDescendants
+	};
+}
 /** dataDir 缺失的告警只出一次（进程内）：配置级问题用启动级告警，不在每次派发时刷屏。 */
 let warnedMissingDataDir = false;
 /** 注册十条协作工具（含 router_open_session）；返回联合注销器交给宿主 effect 生命周期。disposal 干净。 */
-function apply(ctx) {
+function apply(ctx, rawConfig) {
+	const limits = readToolLimits(rawConfig);
+	const activeDescendants = ctx.routerCollaboration.activeDescendants ?? createActiveDescendantGate();
 	const dataDir = ctx.routerCollaboration.dataDir;
 	if (typeof dataDir !== "string" || dataDir === "") {
 		if (!warnedMissingDataDir) {
@@ -4629,7 +4891,12 @@ function apply(ctx) {
 			return {
 				prime: duties.prime.bind(duties),
 				bind: duties.bind.bind(duties),
-				unbind: duties.unbind?.bind(duties)
+				unbind: duties.unbind?.bind(duties),
+				rootOf: (sessionId) => {
+					const bound = duties.rootSessionId?.(sessionId);
+					if (bound !== void 0 && bound.trim() !== "") return bound;
+					return duties.kind(sessionId) === "root" ? sessionId : void 0;
+				}
 			};
 		})(),
 		renameChildTitle: ctx.routerCollaboration.renameChildTitle,
@@ -4640,6 +4907,9 @@ function apply(ctx) {
 		modelLevels: ctx.routerCollaboration.modelLevels,
 		modelWeights: ctx.routerCollaboration.modelWeights,
 		concurrency: ctx.routerCollaboration.providerConcurrency?.gate,
+		maxDepth: limits.maxDepth,
+		activeDescendants,
+		maxActiveDescendants: limits.maxActiveDescendants,
 		slotKeeper: ctx.routerCollaboration.slotKeeper,
 		modelQuotas: ctx.routerCollaboration.modelQuotas,
 		random: ctx.routerCollaboration.nextDispatchRandom,

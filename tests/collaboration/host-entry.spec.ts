@@ -65,6 +65,10 @@ describe('ten_tool_registration — tools row registers exactly the ten Layer2 t
     expect([...toolsInject]).toEqual(['tools', 'routerCollaboration', 'subagents'])
     expect(typeof toolsConfig).toBe('function')
     expect(() => toolsConfig({})).not.toThrow()
+    expect(toolsConfig({})).toMatchObject({ maxDepth: 3, maxActiveDescendants: 10 })
+    expect(toolsConfig({ maxDepth: 0, maxActiveDescendants: 1 })).toMatchObject({ maxDepth: 0, maxActiveDescendants: 1 })
+    expect(() => toolsConfig({ maxDepth: -1 })).toThrow()
+    expect(() => toolsConfig({ maxActiveDescendants: 0 })).toThrow()
   })
 
   it('registers exactly ten tools in fixed order via routerCollaboration stores', () => {
@@ -328,6 +332,35 @@ describe('routerCollaboration 重挂', () => {
     expect(second!.childModelRuns.has('child-old')).toBe(false)
     expect(first!.childModelRuns.get('child-old')?.index).toBe(0)
     secondDispose()
+  })
+
+  it('entry：根服务暴露 activeDescendants；agent/status idle → slotKeeper.forget 释放该子会话占的并发名额', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'router-idle-release-'))
+    seededRoots.push(dir)
+    const host = rootHost()
+    const dispose = entryApply(host.ctx as never, { dataDir: dir })
+    const face = host.registry.get('routerCollaboration') as unknown as {
+      roles: { list(): Promise<Array<{ name: string }>> }
+      activeDescendants: {
+        activeOf(root: string): number
+        isActive(root: string, childId: string): boolean
+        acquire(root: string, limits: { configured: number }, childId?: string): { release(): void }
+      }
+      slotKeeper: {
+        track(slot: { childId: string; provider: string; model: string; release(): void }): void
+      }
+    }
+    expect(face.activeDescendants).toBeTruthy()
+    const slot = face.activeDescendants.acquire('root-1', { configured: 10 }, 'child-idle-1')
+    face.slotKeeper.track({ childId: 'child-idle-1', provider: 'continue', model: 'continue', release: () => slot.release() })
+    expect(face.activeDescendants.activeOf('root-1')).toBe(1)
+    expect(face.activeDescendants.isActive('root-1', 'child-idle-1')).toBe(true)
+    // 模拟宿主派发的 agent/status 事件：子会话转 idle → slotKeeper.forget 调用 release，名额释放。
+    for (const listener of host.listeners.get('agent/status') ?? []) listener({ agent: { id: 'child-idle-1', status: 'idle' } })
+    expect(face.activeDescendants.activeOf('root-1')).toBe(0)
+    expect(face.activeDescendants.isActive('root-1', 'child-idle-1')).toBe(false)
+    await waitUntil(async () => (await face.roles.list()).length >= PRESET_ROLE_TEMPLATES.length)
+    dispose()
   })
 
   it('不调用注销函数就第二次 apply 必须抛服务已在 root 注册', () => {

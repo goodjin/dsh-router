@@ -63,7 +63,8 @@ function patchRows(): Record<string, unknown>[] {
  *   config 键（与宿主 standard 预设同款）。
  * - tool-subagent：宿主 schema 唯一硬性必填键 `provider`（r6 §0.4 实测缺它 FAIL）；
  *   spawn + toolName subagent + maxDepth 2（maxDepth 允许二级派发）。
- * - tools：本包自己的行 Task 2B 起无 config（不再要求 role，角色闸退役）。
+ * - tools：本包自己的行带 Router 自管委托边界 config（maxDepth 3 / maxActiveDescendants 10），
+ *   不再要求 role（角色闸退役）。
  * - 其余行（persona/agent-instructions/ask-user/tool-bash/delegation 组及其
  *   control 子行/compaction 组及其子行/dsh-router-client/dsh-router-preset）：
  *   双版本宿主 standard 预设均无必填 config（control 包两版本都不导出 Config；
@@ -79,8 +80,8 @@ export const REQUIRED_ROW_CONFIG: Record<string, Record<string, unknown>> = {
   'tool-todo': { allowParallelInProgress: true },
   'tool-fs': { applyPatch: false },
   /* 宿主 schema 必填（r6 实测）；spawn + toolName subagent + maxDepth 2 */
-  /* 本包自己的行：Task 2B 起 tools 行无 config（角色闸退役） */
-  'tools': {},
+  /* 本包自己的行：Router 自管委托边界（深度 3、同一根任务树活跃下属总并发 10）；无 role（角色闸退役） */
+  'tools': { maxDepth: 3, maxActiveDescendants: 10 },
   'router-context': { order: 100 },
   /* 独立工作台行（2026-11-26）：无 config（路由由代码注册，不读行 config） */
   'dsh-router-workbench': {},

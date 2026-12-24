@@ -85,7 +85,27 @@ Router 接到任务的第一动作不是建任务、派发，而是**拷问式�
 - **先对齐再分派**：Router 收到任务先做拷问式对齐（决策树 + 按轮前沿问题 + 推荐答案 + 事实自己查、
   决策留给用户），对齐到位才建主任务、才派发。
 - **模型决策，DSH 通信**：创建/查询/发送消息/继续/停止直接用 DSH 原生子会话能力（`spawn`，
-  `maxDepth=2`）。插件不建第二套通信系统、不做投递队列、不做业务授权矩阵。
+  Router 自管 `maxDepth=3`）。插件不建第二套通信系统、不做投递队列、不做业务授权矩阵。
+- **Router 自管委托边界（2026-12-24）**：写在本仓 `cordis.patch.yml` 的 `tools` 行 config
+  （`maxDepth: 3`、`maxActiveDescendants: 10`，代码默认值相同；桌面 profile 不重述本预设，改这里即生效）：
+  - **深度 3（插件显式）**：派发时把 `maxDepth: 3` 交给宿主 `resolveMaxDepth(3)` 并随 `startActivation`
+    显式传入。当前宿主（桌面 0.3.0-rc.5 / CLI 0.2.1-rc.2）对显式传入值原样返回，不读全局 `maxDepth`
+    设置；宿主全局 `dsh-subagent.maxDepth` 默认 1 只是「没有显式上限的委派工具」的默认值，**不是硬限制**，
+    Router 不改它，深度 3 因此生效（子会话深度 1..3，第 4 层由宿主按传入的 `maxDepth` 拒绝）。
+    防御校验：宿主解析器返回 `undefined`/非安全数值则拒绝派发，绝不透传 `undefined`；若其他/未来宿主
+    返回不同的合法值，按返回的实际值传并在 `diagnostics.limits.maxDepth` 报实际值。
+  - **同一根任务树活跃下属总并发 10**：根服务挂共享计数门，按**可信根树标识**计数（优先宿主
+    `rootOf(parent)` 返回的根会话 id，其次会话绑定表，最后才退回调用方传入的 `rootSessionId`；不按每层相乘）。
+    `spawn` 占一个名额并在启动成功后绑定 childId；`continue` 给已活跃成员发消息不重复占额，唤醒非活跃成员
+    同样检查上限并占额。名额在宿主 `activation.result` 结算、`agent/status` 转 idle（entry 经 slotKeeper
+    释放）或名额看护回收时释放。活跃数取插件占额与宿主 `capacityOf(caller).running` 的较大值（不重复相加，
+    覆盖 continue 唤醒的既有子会话）。宿主 `dsh-subagent` 的全局 `maxActiveSubagents`（桌面 0.3.0-rc.5 默认 8）
+    是单树共享池硬上限，插件不改全局设置，实际按 `min(10, 宿主 capacityOf(caller).limit)` 生效；被宿主截低时
+    在 `diagnostics.limits` 与拒绝信息里写明配置值、宿主上限与实际生效值（当前桌面宿主实际生效为 8）。
+  - **旧宿主降级**：无 `capacityOf` → 插件只按配置上限与本插件占额计数，诊断没有宿主截低值，实际并发由宿主
+    自身硬上限兜底；无 `activation.result` → 派发成功即释放名额（与 provider 并发门同口径，宁可少限流也不漏回），
+    在途期间插件树上限无法约束，仍由宿主硬上限兜底；无 `rootOf` → 桶键退回会话绑定表，再缺席才用传入的
+    `rootSessionId`。
 - **每次派发可建任务并挂子会话**：`router_dispatch` 的 `taskId` 可选——给了在该任务下派发，省略则自动
   建任务（挂主任务下）；分工记录把子会话挂到任务上，追加需求时 `router_record_list` 查得到该发给谁，
   `mode=continue` 只投递并把追加要求拼进任务描述。派发只有两种：`spawn`（轻装新建，子会话不继承

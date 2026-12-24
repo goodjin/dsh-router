@@ -79,9 +79,13 @@ const yml = `# @goodjin2/dsh-router 的挂载配置（轻量协作版，计划 T
 ${personaBlock}
               complete: true
 
-          # 八条协作工具（派发 router_dispatch + 记录 CRUD + 角色模板）；无 role 配置，角色闸已退役。
+          # 十条协作工具（派发 router_dispatch + 记录 CRUD + 角色模板 + 无关新任务分流 router_open_session）；
+          # 无 role 配置，角色闸已退役。Router 自管委托边界：深度 3、同一根任务树活跃下属总并发 10。
           - id: tools
             name: '@goodjin2/dsh-router/tools'
+            config:
+              maxDepth: 3
+              maxActiveDescendants: 10
           # 协作上下文行（官方 systemPrompt.context：当前会话 ID + 协作目录 + 工具清单）。
           - id: router-context
             name: '@goodjin2/dsh-router/context'

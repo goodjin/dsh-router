@@ -3846,6 +3846,116 @@ function formatBreakerLine(provider, model, state) {
 }
 
 //#endregion
+//#region src/collaboration/active-descendants.ts
+const DEFAULT_MAX_ACTIVE_DESCENDANTS = 10;
+const MIN_MAX_ACTIVE_DESCENDANTS = 1;
+function isHostLimit(value) {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+}
+function isHostRunning(value) {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+/** 判定用的活跃数：插件占额与宿主观察到的在跑数取较大值（后者覆盖 continue 唤醒的既有子会话）。 */
+function activeCountOf(rootSessionId, limits, own) {
+	return isHostRunning(limits.hostRunning) ? Math.max(own, limits.hostRunning) : own;
+}
+/** 校验插件配置的并发上限；undefined 取默认 10，非法值拒绝。 */
+function normalizeMaxActiveDescendants(value) {
+	if (value === void 0) return DEFAULT_MAX_ACTIVE_DESCENDANTS;
+	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < MIN_MAX_ACTIVE_DESCENDANTS) throw new CollaborationError("INVALID_INPUT", `maxActiveDescendants 必须是 ≥ ${MIN_MAX_ACTIVE_DESCENDANTS} 的整数（当前 ${String(value)}）`);
+	return value;
+}
+/**
+* 实际生效上限：插件配置与宿主单树容量硬上限取更小值；宿主上限读不到时按插件配置
+* （宿主仍会在启动时按自己的硬上限拒绝，插件不绕过、也不擅自调高宿主设置）。
+*/
+function effectiveActiveDescendantsLimit(limits) {
+	const configured = normalizeMaxActiveDescendants(limits.configured);
+	return isHostLimit(limits.hostLimit) ? Math.min(configured, limits.hostLimit) : configured;
+}
+/** 并发满时的拒绝说明（点明插件配置、宿主硬上限与实际生效值，不静默截低）。 */
+function activeDescendantLimitMessage(input) {
+	const configured = normalizeMaxActiveDescendants(input.limits.configured);
+	const effective = effectiveActiveDescendantsLimit(input.limits);
+	const hostNote = isHostLimit(input.limits.hostLimit) && input.limits.hostLimit < configured ? `；宿主单树容量硬上限为 ${input.limits.hostLimit}，低于 Router 配置的 ${configured}，实际生效上限为 ${effective}（未改宿主全局设置）` : `（Router 配置上限 ${configured}）`;
+	return `派发已拒绝：同一根任务树（${input.rootSessionId}）当前已有 ${input.active} 个活跃下属，已达并发上限 ${effective}${hostNote}。请等已有子会话结束或名额回收后重试。`;
+}
+function createActiveDescendantGate() {
+	const rootSlots = /* @__PURE__ */ new Map();
+	const byChild = /* @__PURE__ */ new Map();
+	const activeOf = (rootSessionId) => rootSlots.get(rootSessionId)?.size ?? 0;
+	const releaseSlot = (slot) => {
+		if (slot.released) return;
+		slot.released = true;
+		const set = rootSlots.get(slot.rootSessionId);
+		if (set !== void 0) {
+			set.delete(slot);
+			if (set.size === 0) rootSlots.delete(slot.rootSessionId);
+		}
+		if (slot.childId !== void 0 && byChild.get(slot.childId) === slot) byChild.delete(slot.childId);
+	};
+	const bind = (slot, rawChildId) => {
+		if (slot.released || typeof rawChildId !== "string" || rawChildId.trim() === "") return;
+		const existing = byChild.get(rawChildId);
+		if (existing !== void 0 && existing !== slot && !existing.released) return;
+		slot.childId = rawChildId;
+		byChild.set(rawChildId, slot);
+	};
+	const toSlot = (slot) => ({
+		rootSessionId: slot.rootSessionId,
+		get childId() {
+			return slot.childId;
+		},
+		bindChild(childId) {
+			bind(slot, childId);
+		},
+		release() {
+			releaseSlot(slot);
+		}
+	});
+	return {
+		activeOf,
+		activeCount(rootSessionId, limits) {
+			return activeCountOf(rootSessionId, limits, activeOf(rootSessionId));
+		},
+		hasRoom(rootSessionId, limits) {
+			return activeCountOf(rootSessionId, limits, activeOf(rootSessionId)) < effectiveActiveDescendantsLimit(limits);
+		},
+		isActive(rootSessionId, childId) {
+			const slot = byChild.get(childId);
+			return slot !== void 0 && !slot.released && slot.rootSessionId === rootSessionId;
+		},
+		acquire(rootSessionId, limits, childId) {
+			const current = activeCountOf(rootSessionId, limits, activeOf(rootSessionId));
+			if (current >= effectiveActiveDescendantsLimit(limits)) throw new CollaborationError("INVALID_INPUT", activeDescendantLimitMessage({
+				rootSessionId,
+				active: current,
+				limits
+			}));
+			const slot = {
+				rootSessionId,
+				released: false
+			};
+			let set = rootSlots.get(rootSessionId);
+			if (set === void 0) {
+				set = /* @__PURE__ */ new Set();
+				rootSlots.set(rootSessionId, set);
+			}
+			set.add(slot);
+			if (childId !== void 0) bind(slot, childId);
+			return toSlot(slot);
+		},
+		snapshot() {
+			return Object.fromEntries([...rootSlots.entries()].map(([root, set]) => [root, set.size]));
+		},
+		clear() {
+			rootSlots.clear();
+			byChild.clear();
+		}
+	};
+}
+
+//#endregion
 //#region src/collaboration/dispatch.ts
 /** 宿主 dsh-subagent.startActivation 内部第一行就 spec.signal.throwIfAborted()（非可选，
 *  0.2.1 与 0.2.2 皆然），缺 signal 直接 TypeError。优先用调用方 turn 的 exec.signal；
@@ -6636,6 +6746,7 @@ function apply(ctx, rawConfig) {
 		}
 	}, SLOT_SWEEP_INTERVAL_MS);
 	if (typeof slotSweepTimer.unref === "function") slotSweepTimer.unref();
+	const activeDescendants = createActiveDescendantGate();
 	const roleDuties = createRoleDutyService({
 		dataDir: runtime.dataDir,
 		records: runtime.records,
@@ -6767,7 +6878,8 @@ function apply(ctx, rawConfig) {
 				gate
 			};
 		})(),
-		slotKeeper
+		slotKeeper,
+		activeDescendants
 	};
 	const ctxAny = ctx;
 	const globalRoot = ctxAny[Symbol.for("cordis.root")];
@@ -6891,6 +7003,7 @@ function apply(ctx, rawConfig) {
 		const offStatus = host.on("agent/status", (payload) => {
 			const record = payload;
 			if (record?.agent?.status === "running" && typeof record.agent.id === "string") slotKeeper.markActive(record.agent.id);
+			if (record?.agent?.status === "idle" && typeof record.agent.id === "string") slotKeeper.forget(record.agent.id);
 			switcher.onAgentStatus(payload).catch(warnSwitch);
 		});
 		if (typeof offEvent === "function") offs.push(() => {
@@ -6911,6 +7024,7 @@ function apply(ctx, rawConfig) {
 		agentsFace = void 0;
 		clearInterval(slotSweepTimer);
 		slotKeeper.dispose();
+		activeDescendants.clear();
 		for (const off of offs) try {
 			off();
 		} catch (error) {

@@ -56,25 +56,58 @@ import type { ProviderConcurrencyGate } from './provider-concurrency.ts'
 import { shuffleCandidates, weightedOrder } from './role-models.ts'
 import { isTripped, type BreakerTable } from './circuit-breaker.ts'
 import type { SessionRulesService } from './session-rules.ts'
+import {
+  activeDescendantDiagnostic,
+  activeDescendantLimitMessage,
+  normalizeMaxActiveDescendants,
+  type ActiveDescendantGate,
+  type ActiveDescendantLimits,
+  type ActiveDescendantSlot,
+} from './active-descendants.ts'
 
 /**
- * 派发子会话的默认深度上限（宿主 resolveMaxDepth 缺席时的安全回退）：两层委托
- * （Router→成员），宿主默认配置（maxDepth=1）之上留一档余量，宿主实际配置以它为准。
- * 保留上限防护、不放开无限制——读不到宿主配置时绝不比这更宽。
+ * Router 插件自管的派发深度上限（工具行 config.maxDepth，默认 3）：三层委托
+ * （Router→成员→成员的下属→再下一层，子会话深度 1..3；深度 4 由宿主按传入的 maxDepth 拒绝）。
+ * 宿主 dsh-subagent 的全局 maxDepth（默认 1）只是「没有显式上限的委派工具」的默认值，不是硬上限：
+ * 当前宿主（0.3.0-rc.5 / 0.2.1-rc.2）的 resolveMaxDepth(configured) 对显式传入值原样返回，不读全局
+ * maxDepth 设置；Router 固定显式传 3，因此深度 3 生效（用户要求的插件自管，不改宿主全局设置）。
+ * 仍把 configured 交给 resolveMaxDepth 并校验其返回值：宿主若（其他/未来实现）返回非安全值则拒绝派发，
+ * 绝不把 undefined 透传给本地 spawn。非安全数值与 -0 一律拒绝。
  */
-const DEFAULT_SUBAGENT_MAX_DEPTH = 2
+export const DEFAULT_MAX_DEPTH = 3
+
+function normalizeMaxDepth(value: unknown): number {
+  if (value === undefined) return DEFAULT_MAX_DEPTH
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || Object.is(value, -0)) {
+    throw new CollaborationError('INVALID_INPUT', `maxDepth 必须是非负整数（当前 ${String(value)}）`)
+  }
+  return value
+}
 
 /** 宿主 subagents 服务的最小面（真实服务由 dsh-subagent 提供，base 全局挂载）。 */
 export interface SubagentsFace {
   sendMessage?(sender: unknown, targetId: string, content: Array<{type: 'text'; text: string}>, options: {signal: AbortSignal}): Promise<string>
   /**
-   * 深度上限解析（宿主 SubagentRuntime.resolveMaxDepth 的最小面）：宿主拿它对当前用户设置
-   * （dsh-subagent 的 maxDepth 配置，默认 1）求值，返回派发时传给 startActivation 的 maxDepth。
-   * 省略参数 = 本层不指定显式上限，交宿主按自身默认决定；返回数值即上限，返回 undefined 表示宿主
-   * 自行掌握深度（不设上限）。缺席的旧宿主没有这个方法——派发侧退回安全上限，不放开无限制。
+   * 深度上限解析（宿主 SubagentRuntime.resolveMaxDepth 的最小面）：传入 Router 自管的显式上限
+   * configured 时按宿主契约返回该上限（宿主可返回更严格的值）；省略参数走宿主全局默认
+   * （dsh-subagent 的 maxDepth 配置，默认 1）。返回 undefined（宿主自管深度）或非安全数值 →
+   * 派发侧拒绝，不退回默认值；缺席的旧宿主没有这个方法 → 返回 Router 配置的上限，仍显式传给
+   * startActivation（宿主 resolveChildDepth 按传入值强制，不放开无限制）。
    * 与宿主契约一致（docs/official/reference/subsystems/subagent.md 的 SubagentRuntime）。
    */
   resolveMaxDepth?(configured?: number | 'provider-managed'): number | undefined
+  /**
+   * 宿主单树并发容量观察（0.3.0-rc.5 起 SubagentRuntime.capacityOf(caller)）：
+   * 返回该调用方所在子会话树的 {running, limit}。limit 是宿主全局 maxActiveSubagents
+   * （默认 8）的当前值，按单棵树共享池硬限制。缺席的旧宿主不读，宿主仍会按自己的硬上限拒绝。
+   */
+  capacityOf?(caller: unknown): { running?: number; limit?: number } | undefined
+  /**
+   * 宿主的实际子树根（0.3.0-rc.5 起 SubagentRuntime.rootOf(caller)）：返回调用方所在树的根 Agent
+   * （带 id）。可信并发桶键优先用它，避免模型传入的 rootSessionId 拆桶/记错根；缺席或抛错时退回
+   * 会话绑定表，再退回调用方传入的 rootSessionId。
+   */
+  rootOf?(caller: unknown): unknown
   /**
    * 宿主的 startActivation 接受两种形状：
    * - rc.5 起是**扁平**的（parent/prompt/signal/maxDepth/agentOptions 都在顶层）；
@@ -154,6 +187,12 @@ export interface DispatchDeps {
   modelWeights?: { read(): Promise<{ entries: ReadonlyArray<{ provider: string; model: string; weight: number }> }> }
   /** 每家 provider 的并发门（可选）：某家跑满就跳过它换别家；缺席不做并发限制。 */
   concurrency?: ProviderConcurrencyGate
+  /** Router 自管的派发深度上限（工具行 config.maxDepth，缺省 3）；传给宿主 startActivation/resolveMaxDepth。 */
+  maxDepth?: number
+  /** 同一根任务树活跃下属总并发门（共享单实例，可选）：缺席不做插件侧并发限制。 */
+  activeDescendants?: ActiveDescendantGate
+  /** 同一根任务树活跃下属总并发上限（工具行 config.maxActiveDescendants，缺省 10）。 */
+  maxActiveDescendants?: number
   /** 名额看护（可选）：登记名额并在子会话消失/长时间空闲时回收（每 30 分钟扫一次、闲 5 分钟即回收）。 */
   slotKeeper?: { track(slot: { childId: string; provider: string; model: string; release(): void }): void; markActive(childId: string): void; forget(childId: string): void }
   /**
@@ -171,6 +210,11 @@ export interface RoleDutyBinder {
   bind(input: { sessionId: string; rootSessionId: string; taskId: string }): Promise<void>
   /** 撤销本进程为该会话写下的绑定与预热（预分配 ID 启动失败时用）；没实现就只告警。 */
   unbind?(sessionId: string): Promise<void>
+  /**
+   * 可信根树标识：子会话读绑定表的 rootSessionId，确认是根会话则返回它自己，读不到/unknown 返回 undefined。
+   * 旧宿主没有 rootOf 时用它防止模型传入的 rootSessionId 拆桶；缺席则退回调用方传入的 rootSessionId。
+   */
+  rootOf?(sessionId: string): string | undefined
 }
 
 /** 子会话标题设置结果：失败只随结果说明，不拦派发。 */
@@ -331,6 +375,8 @@ export function composeContinueMessage(input: {
 
 /** 构造 router_dispatch 工具定义。 */
 export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
+  const maxDepthLimit = normalizeMaxDepth(deps.maxDepth)
+  const maxActiveLimit = normalizeMaxActiveDescendants(deps.maxActiveDescendants)
   return {
     name: 'router_dispatch',
     description:
@@ -429,6 +475,25 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
             properties: {
               recordError: { type: 'string' },
               levelNote: { type: 'string', description: '级别退让 / 忽略额度时的简短说明（正常成功不带）' },
+              limits: {
+                type: 'object',
+                additionalProperties: false,
+                description: '宿主单树并发硬上限低于 Router 配置时的实际生效边界（正常不被截低时不带）',
+                properties: {
+                  maxDepth: { type: 'number' },
+                  maxActiveDescendants: {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      configured: { type: 'number' },
+                      hostLimit: { type: 'number' },
+                      effective: { type: 'number' },
+                    },
+                    required: ['configured', 'hostLimit', 'effective'],
+                  },
+                },
+                required: ['maxDepth', 'maxActiveDescendants'],
+              },
               dutyBinding: {
                 type: 'object',
                 additionalProperties: false,
@@ -574,6 +639,10 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       const parentSessionId = agentId(parent)
       const execSignal = (exec as DispatchExec | undefined)?.signal
       const signal = execSignal instanceof AbortSignal ? execSignal : dispatchLifetime.signal
+      // 并发桶键用可信根树标识：宿主 rootOf(parent) 的根会话 id → 会话绑定表 → 调用方传入的
+      // rootSessionId（旧宿主/单测无前两者时）。避免成员传错或自造 rootSessionId 拆桶绕开上限。
+      const treeGate = deps.activeDescendants
+      const treeRootId = resolveTreeRootId(deps, parent, parentSessionId, rootSessionId)
       // ── continue：向既有子会话追加要求 ───────────────────────────────────────
       if (mode === 'continue') {
         const childId = nonEmpty(a.expectedChildId, 'expectedChildId')
@@ -588,31 +657,61 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         }
         const owner = owners[0]!
         const taskId = owner.taskId
-        // 把追加要求拼进归属任务的描述：任务描述始终是「现在要做什么」的权威来源。
-        const owned = await deps.records.read(rootSessionId, taskId, taskId)
-        const appended = `${owned.record.body}\n\n${APPEND_MARKER}\n${task}`
-        await deps.records.update(rootSessionId, taskId, taskId, { body: appended })
-        // 职责要点行（B1 双轨装配）：角色名从分工记录反查（不信调用方传的 role），职责正文读
-        // 同一份角色模板。读不到角色（已删/改名）照常投递、只告警——追加要求本身不被这一行挡住。
-        const roleLabel = (owner.sessions ?? []).find((link) => link.sessionId === childId)?.label
-        let duty: { roleName: string; description: string } | undefined
-        if (roleLabel !== undefined) {
-          try {
-            duty = { roleName: roleLabel, description: (await deps.roles.read(roleLabel)).description.trim() }
-          } catch (error) {
-            console.warn('[dsh-router] continue: role duty lookup failed, message sent without duty gist:', error instanceof Error ? error.message : String(error))
+        // 活跃下属并发：给**已活跃**成员发消息不重复占名额；对**非活跃**成员的 continue 会冷恢复
+        // 唤醒它、占用宿主活跃池，因此同样检查上限并占一个名额（失败则整段不投递、不改任务）。
+        let continueSlot: ActiveDescendantSlot | undefined
+        if (treeGate !== undefined && !treeGate.isActive(treeRootId, childId)) {
+          const limits = readActiveLimits(deps.subagents, parent, maxActiveLimit)
+          if (!treeGate.hasRoom(treeRootId, limits)) {
+            throw new CollaborationError('INVALID_INPUT', activeDescendantLimitMessage({
+              rootSessionId: treeRootId,
+              active: treeGate.activeCount(treeRootId, limits),
+              limits,
+            }))
           }
+          continueSlot = treeGate.acquire(treeRootId, limits, childId)
         }
-        const text = composeContinueMessage({ task, taskId, taskTitle: owned.record.title, duty })
         try {
-          if (!deps.subagents.sendMessage) throw new Error('宿主缺少向子会话投递的能力')
-          const messageId = await deps.subagents.sendMessage(parent, childId, [{ type: 'text', text }], { signal })
+          // 把追加要求拼进归属任务的描述：任务描述始终是「现在要做什么」的权威来源。
+          const owned = await deps.records.read(rootSessionId, taskId, taskId)
+          const appended = `${owned.record.body}\n\n${APPEND_MARKER}\n${task}`
+          await deps.records.update(rootSessionId, taskId, taskId, { body: appended })
+          // 职责要点行（B1 双轨装配）：角色名从分工记录反查（不信调用方传的 role），职责正文读
+          // 同一份角色模板。读不到角色（已删/改名）照常投递、只告警——追加要求本身不被这一行挡住。
+          const roleLabel = (owner.sessions ?? []).find((link) => link.sessionId === childId)?.label
+          let duty: { roleName: string; description: string } | undefined
+          if (roleLabel !== undefined) {
+            try {
+              duty = { roleName: roleLabel, description: (await deps.roles.read(roleLabel)).description.trim() }
+            } catch (error) {
+              console.warn('[dsh-router] continue: role duty lookup failed, message sent without duty gist:', error instanceof Error ? error.message : String(error))
+            }
+          }
+          const text = composeContinueMessage({ task, taskId, taskTitle: owned.record.title, duty })
+          let messageId: string
+          try {
+            if (!deps.subagents.sendMessage) throw new Error('宿主缺少向子会话投递的能力')
+            messageId = await deps.subagents.sendMessage(parent, childId, [{ type: 'text', text }], { signal })
+            if (typeof messageId !== 'string' || !messageId.trim()) throw new Error('宿主未返回消息编号')
+          } catch (error) {
+            throw new CollaborationError('IO_ERROR', `向子会话 ${childId} 投递未获回执：${String(error)}。核对状态，确实无法继续时请用户确认交接。`)
+          }
+          // 唤醒成功的非活跃成员：名额交由 slotKeeper 看护（entry 收到 agent/status idle 时 forget 释放；
+          // 子会话消失或空闲超阈值也会回收）。给已活跃成员发消息没有新名额，不重复登记。
+          if (continueSlot !== undefined) {
+            deps.slotKeeper?.track({
+              childId,
+              provider: roleLabel ?? 'continue',
+              model: 'continue',
+              release: () => continueSlot?.release(),
+            })
+          }
           // 给它发消息也算一次活动：名额看护据此判断「这个子会话还在动」。
           deps.slotKeeper?.markActive(childId)
-          if (typeof messageId !== 'string' || !messageId.trim()) throw new Error('宿主未返回消息编号')
           return { ok: true, childId, taskId, messageId }
         } catch (error) {
-          throw new CollaborationError('IO_ERROR', `向子会话 ${childId} 投递未获回执：${String(error)}。核对状态，确实无法继续时请用户确认交接。`)
+          continueSlot?.release()
+          throw error
         }
       }
 
@@ -627,6 +726,17 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       // 预分配器或职责服务缺失就拒绝派发（不留孤儿任务）。未提供 sessionRules 的单测旧装配保持原路径。
       if (deps.sessionRules !== undefined && (deps.childIds === undefined || deps.roleDuties === undefined)) {
         throw new CollaborationError('IO_ERROR', '派发已拒绝：会话规则快照依赖缺失（childIds / roleDuties / sessionRules 未装配）')
+      }
+      // 同一根任务树活跃下属总并发：在任何副作用（建任务/占 ID）之前先看名额。
+      // 实际生效上限 = min(Router 配置 10, 宿主单树容量上限)；宿主上限读不到时按配置，
+      // 宿主仍会按自己的硬上限拒绝（不绕过、不改宿主全局设置）。桶键用可信根树标识 treeRootId。
+      let activeLimits = readActiveLimits(deps.subagents, parent, maxActiveLimit)
+      if (treeGate !== undefined && !treeGate.hasRoom(treeRootId, activeLimits)) {
+        throw new CollaborationError('INVALID_INPUT', activeDescendantLimitMessage({
+          rootSessionId: treeRootId,
+          active: treeGate.activeCount(treeRootId, activeLimits),
+          limits: activeLimits,
+        }))
       }
       // 读角色（无副作用）：角色不存在就什么都不写，不会留下自动建的孤儿任务。
       // S5 的顺序要求：**不传模型时先读角色再读目录**（避免角色不存在时先白等目录读取 5s），
@@ -896,7 +1006,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         parent: unknown
         maxDepth: number
         agentOptions?: { provider: string; model: string; reasoningEffort?: ChildReasoningEffort }
-      } = { prompt: [{ type: 'text', text: instruction }], parent, maxDepth: DEFAULT_SUBAGENT_MAX_DEPTH }
+      } = { prompt: [{ type: 'text', text: instruction }], parent, maxDepth: maxDepthLimit }
       const first = finalSequence[0]
       // 推理强度：换过去的候选取它自己声明的中间档；目录读不到就不出现该键——硬传一档
       // 模型不认的强度会让子会话第一轮就死（UNSUPPORTED_REASONING_EFFORT）。没候选时不补强度。
@@ -913,9 +1023,25 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           ...(effort === undefined ? {} : { reasoningEffort: effort }),
         }
       }
-      // 并发名额：在这家 provider 上占一个；子会话结束（activation.result 落定）即释放。
-      // 拿不到 result 的老宿主按「启动即释放」——宁可少限流，也不让名额漏不回来。
+      // 并发名额：provider 名额 + 同一根任务树的活跃下属名额；子会话结束（activation.result 落定）
+      // 即释放。拿不到 result 的老宿主按「启动即释放」——宁可少限流，也不让名额漏不回来。
       const release = first === undefined ? undefined : gate?.acquire(first.provider)
+      let treeSlot: ActiveDescendantSlot | undefined
+      if (treeGate !== undefined) {
+        // 临占用前重读一次宿主容量（准备期间可能有子会话结算、被 continue 唤醒或并行派发）。
+        activeLimits = readActiveLimits(deps.subagents, parent, maxActiveLimit)
+        try {
+          treeSlot = treeGate.acquire(treeRootId, activeLimits)
+        } catch (error) {
+          release?.()
+          const cleanup = createdTask ? await discardCreatedTask(deps, rootSessionId, taskId) : ''
+          if (error instanceof CollaborationError) {
+            throw new CollaborationError(error.code, `${error.message}${cleanup}`, { cause: error })
+          }
+          throw error
+        }
+      }
+      const releaseAll = (): void => { release?.(); treeSlot?.release() }
       // 预分配子会话 ID：职责预热 + 会话绑定 + 规则快照都写在启动之前——子会话第一轮组装
       // 系统提示词时，绑定、职责与规则文件必须已经在。预分配失败直接拒绝派发（不留孤儿任务）。
       let reservedChildId: string | undefined
@@ -923,7 +1049,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         try {
           reservedChildId = await deps.childIds.reserve({ taskId, roleName: role.name })
         } catch (error) {
-          release?.()
+          releaseAll()
           const cleanup = createdTask ? await discardCreatedTask(deps, rootSessionId, taskId) : ''
           throw new CollaborationError(
             'IO_ERROR',
@@ -939,7 +1065,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         } catch (error) {
           // 绑定没落盘就不启动：启动了子会话也认不出自己是子会话（会被当成根会话）。
           // 撤销本次预留后拒绝派发——未创建子会话、不落记录；本次自动新建的任务记录也一并清理。
-          release?.()
+          releaseAll()
           await revokeReservedChild(deps, reservedChildId)
           const cleanup = createdTask ? await discardCreatedTask(deps, rootSessionId, taskId) : ''
           throw new CollaborationError(
@@ -958,7 +1084,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
             description: duty.description,
           })
           if (!frozen.ok) {
-            release?.()
+            releaseAll()
             await revokeReservedChild(deps, reservedChildId)
             const cleanup = createdTask ? await discardCreatedTask(deps, rootSessionId, taskId) : ''
             throw new CollaborationError(
@@ -970,10 +1096,10 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       }
       let startedActivation: { childId: string; result?: Promise<unknown> }
       try {
-        // 深度上限临调用时读取（复用本 try 的既有回滚）：宿主缺席 resolveMaxDepth → 安全上限 2；
-        // 宿主有该方法但返回 undefined/非安全数值 → INVALID_INPUT 拒绝；调用抛错 → 上抛走既有回滚。
-        // 绝不把 undefined 透传给本地 spawn（会移除宿主旧版 2 层上限）。
-        request.maxDepth = resolveDispatchMaxDepth(deps.subagents)
+        // 深度上限临调用时读取（复用本 try 的既有回滚）：把 Router 配置的上限（默认 3）交给
+        // 宿主 resolveMaxDepth(configured)；返回 undefined/非安全数值 → INVALID_INPUT 拒绝；
+        // 调用抛错 → 上抛走既有回滚；绝不把 undefined 透传给本地 spawn。
+        request.maxDepth = resolveDispatchMaxDepth(deps.subagents, maxDepthLimit)
         startedActivation = await deps.subagents.startActivation({
         // 新建只走 spawn 提供方；背景靠任务说明、交接单与工作记录传递（子会话自己读记录）。
         provider: 'spawn',
@@ -992,7 +1118,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           request,
         })
       } catch (error) {
-        release?.()
+        releaseAll()
         // 启动失败（含 DUPLICATE_CHILD）：只撤销本次预留的这一个 ID，序号不回退，错误原样上抛。
         if (reservedChildId !== undefined) await revokeReservedChild(deps, reservedChildId)
         if (createdTask) await discardCreatedTask(deps, rootSessionId, taskId)
@@ -1002,7 +1128,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       // 预分配 ID 必须与实际返回的 childId 一致；不一致就撤销这次派发（不补绑定、不写规则、
       // 不登记 childModelRuns、不改标题），并返回失败——子会话已启动但本次派发作废。
       if (reservedChildId !== undefined && childId !== reservedChildId) {
-        release?.()
+        releaseAll()
         // 实际会话已启动但本次派发作废：吞掉它的 result（若宿主给了 Promise），避免悬空 rejection。
         if (startedActivation.result !== undefined && typeof startedActivation.result.catch === 'function') {
           void startedActivation.result.catch(() => {})
@@ -1014,6 +1140,8 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           `子会话 ID 不一致，本次派发已作废：预留 ${reservedChildId}，宿主返回 ${childId}。该会话已启动但本次派发作废，不要把它当成员使用${cleanup}。`,
         )
       }
+      // 子会话已确认启动：把 childId 绑到并发名额上，后续 continue 据此识别「已活跃，不重复占用」。
+      treeSlot?.bindChild(childId)
       // 固定标题是派发后的可选增强：任何失败都只随结果说明，绝不丢掉已创建的子会话。
       let titleStatus: DispatchTitleStatus | undefined
       if (requestedTitle !== undefined) {
@@ -1030,20 +1158,25 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           titleStatus = { requested: requestedTitle, applied: false, reason: error instanceof Error ? error.message : String(error) }
         }
       }
-      if (release !== undefined) {
+      if (release !== undefined || treeSlot !== undefined) {
         const pending = startedActivation.result
         let released = false
         const releaseOnce = (): void => {
           if (released) return
           released = true
           deps.slotKeeper?.forget(childId)
-          release()
+          releaseAll()
         }
         if (pending !== undefined && typeof pending.then === 'function') {
           // 正常路径：宿主在子会话落定（空闲 + 已 dispose）时 settle → 立刻释放。
           void pending.then(releaseOnce, releaseOnce)
           // 兜底一：登记给名额看护（每 30 分钟扫一次：子会话不在注册表 / 空闲超 5 分钟 → 释放）。
-          deps.slotKeeper?.track({ childId, provider: first!.provider, model: first!.model, release: releaseOnce })
+          deps.slotKeeper?.track({
+            childId,
+            provider: first?.provider ?? 'unknown',
+            model: first?.model ?? 'unknown',
+            release: releaseOnce,
+          })
         } else {
           // 拿不到结果承诺（老宿主）：按「启动即释放」——宁可少限流，也不让名额漏不回来。
           releaseOnce()
@@ -1112,6 +1245,11 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       }
       if (levelInfo.fallback !== undefined) diagnostics.levelFallback = levelInfo.fallback
       if (levelInfo.fallback !== undefined || ignoreQuota) diagnostics.levelNote = levelInfo.note
+      // 宿主单树并发硬上限低于 Router 配置时，明确告知实际生效边界（不静默截低）。
+      const activeLimitInfo = treeGate === undefined ? undefined : activeDescendantDiagnostic(activeLimits)
+      if (activeLimitInfo !== undefined) {
+        diagnostics.limits = { maxDepth: request.maxDepth, maxActiveDescendants: activeLimitInfo }
+      }
       if (titleStatus !== undefined && titleStatus.applied !== true) diagnostics.titleStatus = titleStatus
       if (reservedChildId === undefined && duties !== undefined) {
         diagnostics.dutyBinding = {
@@ -1167,24 +1305,69 @@ function nonEmpty(value: unknown, what: string): string {
 
 /**
  * 求派发时传给宿主 startActivation 的 maxDepth（在 startActivation 的 try 内临调用）：
- * - 宿主没有 resolveMaxDepth 方法（旧接口缺席）→ 返回安全上限 DEFAULT_SUBAGENT_MAX_DEPTH，
- *   保留上限防护、不放开无限制（旧宿主没有深度策略可读，只能给默认两层）。
- * - 宿主有 resolveMaxDepth（新接口）→ 必须返回**安全数值**：非负安全整数才透传（对齐宿主
- *   实际配置，可能是 0/1 等严格值）；返回 undefined（宿主自管深度）或非安全数值 → 抛
- *   INVALID_INPUT 拒绝派发，绝不退回 2——避免绕开宿主可能配置的 0/1 严格深度。
+ * - 把 Router 自管的 configured（工具行 config.maxDepth，默认 3）交给宿主 resolveMaxDepth(configured)；
+ *   当前宿主（0.3.0-rc.5 / 0.2.1-rc.2）对显式传入值原样返回 configured，不读全局 maxDepth 默认值（默认 1
+ *   只是未显式指定上限时的默认，不是硬限制）。仍校验返回值：必须是**安全数值**（非负安全整数，-0 也拒绝，
+ *   宿主 assertSubagentMaxDepth 同样拒绝）；返回 undefined（宿主自管深度）或非安全数值 → 抛 INVALID_INPUT
+ *   拒绝派发，绝不透传 undefined。若其他/未来宿主返回不同于 configured 的合法值，按宿主返回值传（防御）。
+ * - 宿主没有 resolveMaxDepth 方法（旧接口缺席）→ 返回 configured（仍显式传给 startActivation，
+ *   宿主 resolveChildDepth 按传入值强制，上限防护仍在）。
  * - 调用本身抛错 → 上抛（由 startActivation 既有 catch 走既有回滚路径），不静默回退。
- * 返回类型恒为 number（缺席分支兜底为 DEFAULT，present 分支已校验为安全数值）。
+ * 返回类型恒为 number。
  */
-function resolveDispatchMaxDepth(face: SubagentsFace | undefined): number {
-  if (face === undefined || typeof face.resolveMaxDepth !== 'function') return DEFAULT_SUBAGENT_MAX_DEPTH
-  const depth = face.resolveMaxDepth()
-  if (typeof depth !== 'number' || !Number.isSafeInteger(depth) || depth < 0) {
+function resolveDispatchMaxDepth(face: SubagentsFace | undefined, configured: number): number {
+  if (face === undefined || typeof face.resolveMaxDepth !== 'function') return configured
+  const depth = face.resolveMaxDepth(configured)
+  if (typeof depth !== 'number' || !Number.isSafeInteger(depth) || depth < 0 || Object.is(depth, -0)) {
     throw new CollaborationError(
       'INVALID_INPUT',
       `宿主 resolveMaxDepth 返回非安全深度上限（${String(depth)}）：拒绝派发，避免绕开宿主深度配置。`,
     )
   }
   return depth
+}
+
+/**
+ * 解析可信根树标识（并发桶键）：
+ * 1. 宿主 rootOf(parent) 返回的根 Agent.id（0.3.0-rc.5 起；最权威，等于真实树根会话 id）；
+ * 2. 会话绑定表：子会话读绑定 rootSessionId，确认根会话返回自身 id（旧宿主没有 rootOf 时用它，
+ *    模型传错/自造 rootSessionId 不会拆桶）；会话种类 unknown/读不到时跳过；
+ * 3. 调用方传入的 rootSessionId（两者都缺席的旧宿主/单测兜底，宿主硬上限仍兜底）。
+ */
+function resolveTreeRootId(deps: DispatchDeps, parent: unknown, parentSessionId: string, requestedRootSessionId: string): string {
+  const face = deps.subagents
+  if (face !== undefined && typeof face.rootOf === 'function') {
+    try {
+      const root = face.rootOf(parent)
+      const id = typeof root === 'string' ? root : (root as { id?: unknown } | null | undefined)?.id
+      if (typeof id === 'string' && id.trim() !== '') return id
+    } catch {
+      /* 宿主根观察失败：退回绑定表/调用方传入值；宿主仍会按真实树硬上限拒绝。 */
+    }
+  }
+  if (parentSessionId !== '' && typeof deps.roleDuties?.rootOf === 'function') {
+    try {
+      const bound = deps.roleDuties.rootOf(parentSessionId)
+      if (typeof bound === 'string' && bound.trim() !== '') return bound
+    } catch {
+      /* 绑定表读失败：退回调用方传入值。 */
+    }
+  }
+  return requestedRootSessionId
+}
+
+/** 组装并发判定输入：插件配置上限 + 宿主 capacityOf(caller) 的当前上限与在跑数（缺席/抛错忽略，仍由宿主强制）。 */
+function readActiveLimits(face: SubagentsFace | undefined, parent: unknown, configured: number): ActiveDescendantLimits {
+  const limits: ActiveDescendantLimits = { configured }
+  if (face === undefined || typeof face.capacityOf !== 'function') return limits
+  try {
+    const capacity = face.capacityOf(parent)
+    if (typeof capacity?.limit === 'number' && Number.isSafeInteger(capacity.limit) && capacity.limit >= 1) limits.hostLimit = capacity.limit
+    if (typeof capacity?.running === 'number' && Number.isSafeInteger(capacity.running) && capacity.running >= 0) limits.hostRunning = capacity.running
+  } catch {
+    /* 宿主容量观察失败只按配置上限与插件计数执行；宿主仍会在启动时按自己的硬上限拒绝。 */
+  }
+  return limits
 }
 
 /** 熔断过滤的结果：本次实际用的序列 + 被跳过的候选 + 是否全部候选都在熔断期。 */

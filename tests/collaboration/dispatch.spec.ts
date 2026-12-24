@@ -5,7 +5,7 @@
  *  - dispatch_composes_duty：初始指令 = 公共段（任务 + 根会话 + 报告链要点）+ 末尾个体段
  *    （角色名 + 职责正文），代码拼装、不依赖模型自觉。
  *  - dispatch_spawns_and_records：spawn 经 subagents.startActivation（provider、
- *    prompt、parent、maxDepth 2、delivery parent），成功后自动登记分工记录
+ *    prompt、parent、maxDepth 3、delivery parent），成功后自动登记分工记录
  *    （关联 childId 会话、待处理标签、正文 = 公共段）。
  *  - dispatch_failure_edges：角色不存在/无调用方/无子代理服务 → 拒绝且不创建子会话；
  *    spawn 失败 → 不落记录；spawn 成功但记录失败 → 返回 childId + recordError 不抛。
@@ -27,6 +27,7 @@ import { createRoleStore } from '../../src/collaboration/roles.ts'
 import { tripBreaker, type BreakerTable } from '../../src/collaboration/circuit-breaker.ts'
 import type { QuotaService } from '../../src/collaboration/quota.ts'
 import type { ModelLevelEntry, ModelLevelsRead } from '../../src/collaboration/model-levels.ts'
+import { createActiveDescendantGate } from '../../src/collaboration/active-descendants.ts'
 
 const roots: string[] = []
 afterAll(async () => {
@@ -213,7 +214,7 @@ describe('dispatch_spawns_and_records — 创建子会话并登记分工记录',
     expect(spec['provider']).toBe('spawn')
     expect(spec['parent']).toBeDefined()
     expect(Array.isArray(spec['prompt'])).toBe(true)
-    expect(spec['maxDepth']).toBe(2)
+    expect(spec['maxDepth']).toBe(3)
     expect(spec['delivery']).toBe('parent')
     // 兼容：旧宿主读的嵌套对象仍在
     expect(spec['request']).toBeDefined()
@@ -234,7 +235,7 @@ describe('dispatch_spawns_and_records — 创建子会话并登记分工记录',
     expect(started.promptText).not.toContain('你的角色：执行者。')
     expect(started.promptText).not.toContain('拆解并汇总。')
     expect(started.parent).toBe(EXEC.agent)
-    expect(started.maxDepth).toBe(2)
+    expect(started.maxDepth).toBe(3)
     expect(started.delivery).toBe('parent')
     // 分工记录自动登记：关联 childId、工作标签待处理、正文 = 公共段（不带角色名与职责正文）。
     const list = await records.list('root-1', { taskId, kind: 'assignment' })
@@ -253,11 +254,26 @@ describe('dispatch_spawns_and_records — 创建子会话并登记分工记录',
     expect(result.level).toEqual({ requested: 'medium', used: 'medium', source: 'default' })
   })
 
-  it('spawn：maxDepth 跟随宿主 resolveMaxDepth（读宿主实际配置，而非写死 2）', async () => {
+  it('spawn：Router 显式深度 3 交给宿主 resolveMaxDepth(3)（全局默认 1 不封顶）；当前宿主原样返回 → 传 3', async () => {
     const { records, roles } = await makeDeps()
     await roles.save({ name: '执行者', description: '拆解并汇总。' })
     const taskId = await makeTask(records)
-    // 宿主配置 maxDepth=1：派发应照传 1，不写死 2。
+    const seen: Array<number | undefined> = []
+    const sub = fakeSubagents('child-depth-configured')
+    ;(sub.face as { resolveMaxDepth?: (c?: number) => number | undefined }).resolveMaxDepth = (configured) => {
+      seen.push(configured)
+      return configured
+    }
+    const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
+    await run(tool, { ...BASE_ARGS, taskId })
+    expect(seen).toEqual([3])
+    expect(sub.started()!.maxDepth).toBe(3)
+  })
+
+  it('spawn：防御——若宿主解析器返回不同合法值（如 1）→ 按实际返回传 1，不覆写回配置 3（当前宿主对显式值原样返回）', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '拆解并汇总。' })
+    const taskId = await makeTask(records)
     const sub = fakeSubagents('child-depth-host')
     ;(sub.face as { resolveMaxDepth?: (c?: number) => number | undefined }).resolveMaxDepth = () => 1
     const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
@@ -265,7 +281,7 @@ describe('dispatch_spawns_and_records — 创建子会话并登记分工记录',
     expect(sub.started()!.maxDepth).toBe(1)
   })
 
-  it('spawn：宿主 resolveMaxDepth 返回 0（严格禁深度）→ 照传 0，不退回 2', async () => {
+  it('spawn：防御——宿主解析器返回 0 → 照传 0，不退回 3（当前宿主对显式值原样返回）', async () => {
     const { records, roles } = await makeDeps()
     await roles.save({ name: '执行者', description: '拆解并汇总。' })
     const taskId = await makeTask(records)
@@ -276,18 +292,34 @@ describe('dispatch_spawns_and_records — 创建子会话并登记分工记录',
     expect(sub.started()!.maxDepth).toBe(0)
   })
 
-  it('spawn：宿主没配 resolveMaxDepth（旧接口缺席）→ 退回安全上限 2，不放开无限制', async () => {
+  it('spawn：工具行 config.maxDepth 可覆盖默认值（如 0）；宿主解析器收到该值并原样返回', async () => {
     const { records, roles } = await makeDeps()
     await roles.save({ name: '执行者', description: '拆解并汇总。' })
     const taskId = await makeTask(records)
-    // fakeSubagents 不带 resolveMaxDepth：走回退分支，得到安全上限 2。
+    const seen: Array<number | undefined> = []
+    const sub = fakeSubagents('child-depth-config-zero')
+    ;(sub.face as { resolveMaxDepth?: (c?: number) => number | undefined }).resolveMaxDepth = (configured) => {
+      seen.push(configured)
+      return configured
+    }
+    const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog(), maxDepth: 0 })
+    await run(tool, { ...BASE_ARGS, taskId })
+    expect(seen).toEqual([0])
+    expect(sub.started()!.maxDepth).toBe(0)
+  })
+
+  it('spawn：宿主没配 resolveMaxDepth（旧接口缺席）→ 用 Router 配置上限 3，不放开无限制', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '拆解并汇总。' })
+    const taskId = await makeTask(records)
+    // fakeSubagents 不带 resolveMaxDepth：仍显式把 Router 配置的 3 传给 startActivation。
     const sub = fakeSubagents('child-depth-fallback')
     const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
     await run(tool, { ...BASE_ARGS, taskId })
-    expect(sub.started()!.maxDepth).toBe(2)
+    expect(sub.started()!.maxDepth).toBe(3)
   })
 
-  it('spawn：宿主 resolveMaxDepth 返回 undefined（宿主自管深度）→ 拒绝派发，不退回 2、不透传 spawn', async () => {
+  it('spawn：宿主 resolveMaxDepth 返回 undefined（宿主自管深度）→ 拒绝派发，不退回 3、不透传 spawn', async () => {
     const { records, roles } = await makeDeps()
     await roles.save({ name: '执行者', description: '拆解并汇总。' })
     const taskId = await makeTask(records)
@@ -299,12 +331,12 @@ describe('dispatch_spawns_and_records — 创建子会话并登记分工记录',
     expect(sub.started()).toBeUndefined()
   })
 
-  it('spawn：宿主 resolveMaxDepth 返回非安全数值（负数/小数/非字符串数值）→ 拒绝派发', async () => {
+  it('spawn：宿主 resolveMaxDepth 返回非安全数值（负数/小数/NaN/∞/-0）→ 拒绝派发', async () => {
     const { records, roles } = await makeDeps()
     await roles.save({ name: '执行者', description: '拆解并汇总。' })
     const taskId = await makeTask(records)
-    for (const bad of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
-      const sub = fakeSubagents(`child-depth-bad-${bad}`)
+    for (const bad of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, -0]) {
+      const sub = fakeSubagents(`child-depth-bad-${String(bad)}`)
       ;(sub.face as { resolveMaxDepth?: (c?: number) => number | undefined }).resolveMaxDepth = () => bad
       const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
       await expect(run(tool, { ...BASE_ARGS, taskId })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
@@ -312,7 +344,7 @@ describe('dispatch_spawns_and_records — 创建子会话并登记分工记录',
     }
   })
 
-  it('spawn：宿主 resolveMaxDepth 抛错 → 拒绝派发（走既有回滚），不退回 2', async () => {
+  it('spawn：宿主 resolveMaxDepth 抛错 → 拒绝派发（走既有回滚），不退回 3', async () => {
     const { records, roles } = await makeDeps()
     await roles.save({ name: '执行者', description: '拆解并汇总。' })
     const taskId = await makeTask(records)
@@ -327,9 +359,9 @@ describe('dispatch_spawns_and_records — 创建子会话并登记分工记录',
   it('spawn：任何路径都不会把 undefined 的 maxDepth 传给本地 spawn', async () => {
     const { records, roles } = await makeDeps()
     await roles.save({ name: '执行者', description: '拆解并汇总。' })
-    // 三种宿主形状：缺席回退 2 / 新接口返回 1 / 新接口返回 0。maxDepth 恒为具体数值。
+    // 三种宿主形状：缺席用 Router 配置 3 / 新接口返回 1 / 新接口返回 0。maxDepth 恒为具体数值。
     const cases: Array<{ name: string; resolve?: (c?: number) => number | undefined; expect: number }> = [
-      { name: 'absent', resolve: undefined, expect: 2 },
+      { name: 'absent', resolve: undefined, expect: 3 },
       { name: 'host-1', resolve: () => 1, expect: 1 },
       { name: 'host-0', resolve: () => 0, expect: 0 },
     ]
@@ -2197,5 +2229,450 @@ describe('dispatch_title — 新建子会话固定标题', () => {
     expect(result.childId).toBe('child-record-error')
     expect(result.diagnostics?.recordError).toContain('disk full')
     expect(result.diagnostics?.titleStatus).toBeUndefined()
+  })
+})
+
+
+describe('active_descendants — 同一根任务树活跃下属总并发（Router 自管 + 宿主硬上限）', () => {
+  it('达 Router 配置上限拒绝新派发（在任何副作用前、不建孤儿任务）；不同根树互不占额；result 结算后释放', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '职责' })
+    const gate = createActiveDescendantGate()
+    let releaseFirst!: (value: unknown) => void
+    const firstResult = new Promise((resolve) => { releaseFirst = resolve })
+    let seq = 0
+    const subagents: SubagentsFace = {
+      startActivation: vi.fn(async () => {
+        seq += 1
+        return { childId: `child-tree-${seq}`, result: seq === 1 ? firstResult : new Promise(() => {}) }
+      }),
+      // 宿主单树容量比 Router 配置宽：按 Router 配置 2 生效。
+      capacityOf: () => ({ running: 0, limit: 20 }),
+    }
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      subagents,
+      modelCatalog: dispatchableCatalog(),
+      activeDescendants: gate,
+      maxActiveDescendants: 2,
+      maxDepth: 3,
+    })
+    const first = await run(tool, BASE_ARGS) as { ok: boolean; diagnostics?: unknown }
+    expect(first.ok).toBe(true)
+    expect(first).not.toHaveProperty('diagnostics')
+    expect(gate.activeOf('root-1')).toBe(1)
+
+    const second = await run(tool, BASE_ARGS)
+    expect((second as { ok: boolean }).ok).toBe(true)
+    expect(gate.activeOf('root-1')).toBe(2)
+    expect(await records.list('root-1', { kind: 'task' })).toHaveLength(2)
+
+    // 第 3 个：在任何副作用（自动建任务）之前拒绝，任务数不增加、子会话不再启动。
+    await expect(run(tool, BASE_ARGS)).rejects.toMatchObject({ code: 'INVALID_INPUT', message: expect.stringContaining('同一根任务树（root-1）当前已有 2 个活跃下属') })
+    expect(gate.activeOf('root-1')).toBe(2)
+    expect(await records.list('root-1', { kind: 'task' })).toHaveLength(2)
+    expect(seq).toBe(2)
+
+    // 另一根任务树独立计数，不被 root-1 的名额挡住。
+    const other = await run(tool, { ...BASE_ARGS, rootSessionId: 'root-2' }) as { ok: boolean }
+    expect(other.ok).toBe(true)
+    expect(gate.activeOf('root-1')).toBe(2)
+    expect(gate.activeOf('root-2')).toBe(1)
+
+    // 宿主 activation.result 落定 → 释放 root-1 一个名额，可以继续派发。
+    releaseFirst({})
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(gate.activeOf('root-1')).toBe(1)
+    const fourth = await run(tool, BASE_ARGS) as { ok: boolean }
+    expect(fourth.ok).toBe(true)
+    expect(gate.activeOf('root-1')).toBe(2)
+  })
+
+  it('宿主单树容量硬上限低于 Router 配置 → 实际按宿主上限生效；成功带 diagnostics.limits，拒绝信息写明两者', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '职责' })
+    const gate = createActiveDescendantGate()
+    let seq = 0
+    const subagents: SubagentsFace = {
+      startActivation: vi.fn(async () => ({ childId: `child-host-cap-${++seq}`, result: new Promise(() => {}) })),
+      capacityOf: () => ({ running: 0, limit: 1 }),
+    }
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      subagents,
+      modelCatalog: dispatchableCatalog(),
+      activeDescendants: gate,
+      maxActiveDescendants: 10,
+      maxDepth: 3,
+    })
+    const first = await run(tool, BASE_ARGS) as {
+      ok: boolean
+      diagnostics?: { limits?: { maxDepth: number; maxActiveDescendants: { configured: number; hostLimit: number; effective: number } } }
+    }
+    expect(first.ok).toBe(true)
+    expect(first.diagnostics?.limits).toEqual({
+      maxDepth: 3,
+      maxActiveDescendants: { configured: 10, hostLimit: 1, effective: 1 },
+    })
+    // 输出 schema 声明了 limits 字段（additionalProperties:false 下放行）。
+    const diagnosticsSchema = (tool.output as unknown as { schema: { properties: { diagnostics: { properties: Record<string, unknown> } } } }).schema.properties.diagnostics
+    expect(diagnosticsSchema.properties['limits']).toBeDefined()
+
+    await expect(run(tool, BASE_ARGS)).rejects.toMatchObject({
+      code: 'INVALID_INPUT',
+      message: expect.stringContaining('宿主单树容量硬上限为 1，低于 Router 配置的 10，实际生效上限为 1'),
+    })
+    expect(gate.activeOf('root-1')).toBe(1)
+  })
+
+  it('旧宿主没有 capacityOf：按 Router 配置上限执行；capacityOf 抛错不影响派发', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '职责' })
+    for (const mode of ['absent', 'throw'] as const) {
+      const gate = createActiveDescendantGate()
+      let seq = 0
+      const face: SubagentsFace = {
+        startActivation: vi.fn(async () => ({ childId: `child-${mode}-${++seq}`, result: new Promise(() => {}) })),
+      }
+      if (mode === 'throw') face.capacityOf = () => { throw new Error('capacity introspection boom') }
+      const tool = buildDispatchTool({
+        records,
+        roles,
+        subagents: face,
+        modelCatalog: dispatchableCatalog(),
+        activeDescendants: gate,
+        maxActiveDescendants: 1,
+        maxDepth: 3,
+      })
+      const root = `root-${mode}`
+      const first = await run(tool, { ...BASE_ARGS, rootSessionId: root }) as { ok: boolean; diagnostics?: unknown }
+      expect(first.ok).toBe(true)
+      expect(first).not.toHaveProperty('diagnostics')
+      await expect(run(tool, { ...BASE_ARGS, rootSessionId: root })).rejects.toMatchObject({
+        code: 'INVALID_INPUT',
+        message: expect.stringContaining('（Router 配置上限 1）'),
+      })
+      expect(gate.activeOf(root)).toBe(1)
+    }
+  })
+
+  it('并行竞争：两个派发同时通过预检，只有一个占额成功；失败方清理自动建任务不留孤儿', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '职责' })
+    const gate = createActiveDescendantGate()
+    let seq = 0
+    const startActivation = vi.fn(async () => {
+      seq += 1
+      return { childId: `child-race-${seq}`, result: new Promise(() => {}) }
+    })
+    const subagents: SubagentsFace = {
+      startActivation,
+      capacityOf: () => ({ running: 0, limit: 20 }),
+    }
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      subagents,
+      modelCatalog: dispatchableCatalog(),
+      activeDescendants: gate,
+      maxActiveDescendants: 1,
+      maxDepth: 3,
+    })
+    // 两个调用在同一同步段各自通过预检（此时占额仍为 0），随后在临启动前 acquire 竞争同一个名额。
+    const [a, b] = await Promise.allSettled([run(tool, BASE_ARGS), run(tool, BASE_ARGS)])
+    const settled = [a, b]
+    expect(settled.filter((r) => r.status === 'fulfilled')).toHaveLength(1)
+    const rejected = settled.find((r) => r.status === 'rejected') as PromiseRejectedResult
+    expect(rejected.reason).toMatchObject({ code: 'INVALID_INPUT' })
+    expect(String((rejected.reason as Error).message)).toContain('同一根任务树（root-1）当前已有 1 个活跃下属')
+    expect(startActivation).toHaveBeenCalledTimes(1)
+    expect(gate.activeOf('root-1')).toBe(1)
+    // 失败方在 acquire 抛错前已自动建的任务被清理：只剩成功方那一条任务记录。
+    expect(await records.list('root-1', { kind: 'task' })).toHaveLength(1)
+  })
+
+  it('宿主在跑数 hostRunning 参与工具层判定：在跑数已达上限时拒绝新派发（不启动、不建任务）', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '职责' })
+    const gate = createActiveDescendantGate()
+    const startActivation = vi.fn(async () => ({ childId: 'child-host-running', result: new Promise(() => {}) }))
+    const subagents: SubagentsFace = {
+      startActivation,
+      capacityOf: () => ({ running: 2, limit: 8 }),
+    }
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      subagents,
+      modelCatalog: dispatchableCatalog(),
+      activeDescendants: gate,
+      maxActiveDescendants: 2,
+      maxDepth: 3,
+    })
+    await expect(run(tool, BASE_ARGS)).rejects.toMatchObject({
+      code: 'INVALID_INPUT',
+      message: expect.stringContaining('同一根任务树（root-1）当前已有 2 个活跃下属，已达并发上限 2'),
+    })
+    expect(startActivation).not.toHaveBeenCalled()
+    expect(gate.activeOf('root-1')).toBe(0)
+    expect(await records.list('root-1', { kind: 'task' })).toHaveLength(0)
+  })
+
+  it('可信根树标识：宿主 rootOf(parent) 的根会话 id 作桶键，自造不同 rootSessionId 不能拆桶', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '职责' })
+    const gate = createActiveDescendantGate()
+    const startActivation = vi.fn(async () => ({ childId: 'child-trusted', result: new Promise(() => {}) }))
+    const subagents: SubagentsFace = {
+      startActivation,
+      capacityOf: () => ({ running: 0, limit: 8 }),
+      rootOf: () => ({ id: 'trusted-root-9' }),
+    }
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      subagents,
+      modelCatalog: dispatchableCatalog(),
+      activeDescendants: gate,
+      maxActiveDescendants: 1,
+      maxDepth: 3,
+    })
+    const first = await run(tool, { ...BASE_ARGS, rootSessionId: 'spoof-a' }) as { ok: boolean }
+    expect(first.ok).toBe(true)
+    expect(gate.activeOf('trusted-root-9')).toBe(1)
+    expect(gate.activeOf('spoof-a')).toBe(0)
+    // 换一个自造的 rootSessionId，仍按真实根树 trusted-root-9 计桶 → 满额拒绝并报真实根号。
+    await expect(run(tool, { ...BASE_ARGS, rootSessionId: 'spoof-b' })).rejects.toMatchObject({
+      code: 'INVALID_INPUT',
+      message: expect.stringContaining('同一根任务树（trusted-root-9）当前已有 1 个活跃下属'),
+    })
+    expect(startActivation).toHaveBeenCalledOnce()
+    expect(gate.activeOf('spoof-b')).toBe(0)
+  })
+
+  it('旧宿主无 rootOf：会话绑定表 rootOf(parentSessionId) 作可信桶键（传错 rootSessionId 不拆桶）', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '职责' })
+    const gate = createActiveDescendantGate()
+    const startActivation = vi.fn(async () => ({ childId: 'child-bound-root', result: new Promise(() => {}) }))
+    const roleDuties = {
+      prime: vi.fn(),
+      bind: vi.fn(async () => {}),
+      unbind: vi.fn(async () => {}),
+      rootOf: vi.fn((sessionId: string) => (sessionId === 'parent-1' ? 'bound-root-7' : undefined)),
+    }
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      subagents: { startActivation, capacityOf: () => ({ running: 0, limit: 8 }) },
+      roleDuties,
+      modelCatalog: dispatchableCatalog(),
+      activeDescendants: gate,
+      maxActiveDescendants: 1,
+      maxDepth: 3,
+    })
+    const exec = { agent: { id: 'parent-1', session: 'parent-1' } }
+    const first = await run(tool, { ...BASE_ARGS, rootSessionId: 'claimed-a' }, exec) as { ok: boolean }
+    expect(first.ok).toBe(true)
+    expect(roleDuties.rootOf).toHaveBeenCalledWith('parent-1')
+    expect(gate.activeOf('bound-root-7')).toBe(1)
+    expect(gate.activeOf('claimed-a')).toBe(0)
+    await expect(run(tool, { ...BASE_ARGS, rootSessionId: 'claimed-b' }, exec)).rejects.toMatchObject({
+      code: 'INVALID_INPUT',
+      message: expect.stringContaining('同一根任务树（bound-root-7）当前已有 1 个活跃下属'),
+    })
+    expect(startActivation).toHaveBeenCalledOnce()
+  })
+
+  it('诊断报实际解析深度 request.maxDepth 而非配置值（防御：若宿主解析器返回不同合法值，以宿主返回为准）', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '职责' })
+    const gate = createActiveDescendantGate()
+    let seenDepth: number | undefined
+    const resolveMaxDepth = vi.fn(() => 2)
+    const subagents: SubagentsFace = {
+      resolveMaxDepth,
+      startActivation: vi.fn(async (spec) => {
+        const flat = spec as { maxDepth?: number }
+        seenDepth = flat.maxDepth ?? spec.request?.maxDepth
+        return { childId: 'child-diag-depth', result: new Promise(() => {}) }
+      }),
+      capacityOf: () => ({ running: 0, limit: 1 }),
+    }
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      subagents,
+      modelCatalog: dispatchableCatalog(),
+      activeDescendants: gate,
+      maxActiveDescendants: 10,
+      maxDepth: 3,
+    })
+    const result = await run(tool, BASE_ARGS) as {
+      ok: boolean
+      diagnostics?: { limits?: { maxDepth: number; maxActiveDescendants: { configured: number; hostLimit: number; effective: number } } }
+    }
+    expect(resolveMaxDepth).toHaveBeenCalledWith(3)
+    expect(seenDepth).toBe(2)
+    expect(result.diagnostics?.limits).toEqual({
+      maxDepth: 2,
+      maxActiveDescendants: { configured: 10, hostLimit: 1, effective: 1 },
+    })
+  })
+
+  it('continue 给已活跃成员发消息不重复占名额（上限已满也允许），也不阻止后续 spawn 按上限拒绝', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '职责' })
+    const gate = createActiveDescendantGate()
+    const sendMessage = vi.fn(async () => 'msg-active-1')
+    const startActivation = vi.fn(async () => ({ childId: 'child-active', result: new Promise(() => {}) }))
+    const tracked: Array<{ childId: string; release(): void }> = []
+    const slotKeeper = {
+      track: vi.fn((slot: { childId: string; release(): void }) => { tracked.push(slot) }),
+      markActive: vi.fn(),
+      forget: vi.fn(),
+    }
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      subagents: { startActivation, sendMessage, capacityOf: () => ({ running: 0, limit: 8 }) },
+      modelCatalog: dispatchableCatalog(),
+      activeDescendants: gate,
+      maxActiveDescendants: 1,
+      maxDepth: 3,
+      slotKeeper,
+    })
+    await run(tool, BASE_ARGS)
+    expect(gate.activeOf('root-1')).toBe(1)
+    expect(gate.isActive('root-1', 'child-active')).toBe(true)
+    expect(tracked).toHaveLength(1)
+
+    const continued = await run(tool, { rootSessionId: 'root-1', role: '执行者', task: '继续做', mode: 'continue', expectedChildId: 'child-active' }) as { ok: boolean; messageId: string }
+    expect(continued.ok).toBe(true)
+    expect(continued.messageId).toBe('msg-active-1')
+    expect(sendMessage).toHaveBeenCalledOnce()
+    expect(gate.activeOf('root-1')).toBe(1)
+    expect(tracked).toHaveLength(1) // 已活跃成员：不新增名额、不重复登记
+
+    // 上限仍被新派发尊重。
+    await expect(run(tool, BASE_ARGS)).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    expect(startActivation).toHaveBeenCalledOnce()
+  })
+
+  it('continue 唤醒非活跃成员也检查并占用名额：满额拒绝；释放后可唤醒并占额，回收后释放', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '职责' })
+    const gate = createActiveDescendantGate()
+    const resolvers = new Map<string, (value: unknown) => void>()
+    let seq = 0
+    const startActivation = vi.fn(async () => {
+      seq += 1
+      const childId = `child-cont-${seq}`
+      const result = new Promise((resolve) => { resolvers.set(childId, resolve) })
+      return { childId, result }
+    })
+    const sendMessage = vi.fn(async () => 'msg-wake-1')
+    const tracked: Array<{ childId: string; provider: string; model: string; release(): void }> = []
+    const slotKeeper = {
+      track: vi.fn((slot: { childId: string; provider: string; model: string; release(): void }) => { tracked.push(slot) }),
+      markActive: vi.fn(),
+      forget: vi.fn(),
+    }
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      subagents: { startActivation, sendMessage, capacityOf: () => ({ running: 0, limit: 8 }) },
+      modelCatalog: dispatchableCatalog(),
+      activeDescendants: gate,
+      maxActiveDescendants: 1,
+      maxDepth: 3,
+      slotKeeper,
+    })
+    const continueArgs = { rootSessionId: 'root-1', role: '执行者', task: '继续做', mode: 'continue', expectedChildId: 'child-cont-1' }
+
+    // 先派发 c1 并让它结算 → c1 变为非活跃。
+    await run(tool, BASE_ARGS)
+    expect(gate.isActive('root-1', 'child-cont-1')).toBe(true)
+    resolvers.get('child-cont-1')!({})
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(gate.activeOf('root-1')).toBe(0)
+    expect(gate.isActive('root-1', 'child-cont-1')).toBe(false)
+
+    // c2 占满唯一名额（c2 的 result 未结算）。
+    await run(tool, BASE_ARGS)
+    expect(gate.activeOf('root-1')).toBe(1)
+
+    // 满额时 continue 唤醒非活跃 c1 → 拒绝，不投递、不改任务描述。
+    const beforeTask = (await records.list('root-1', { kind: 'task' })).find((t) => t.title === '改造登录模块')!
+    await expect(run(tool, continueArgs)).rejects.toMatchObject({
+      code: 'INVALID_INPUT',
+      message: expect.stringContaining('同一根任务树（root-1）当前已有 1 个活跃下属，已达并发上限 1'),
+    })
+    expect(sendMessage).not.toHaveBeenCalled()
+    const afterRejected = await records.read('root-1', beforeTask.taskId, beforeTask.id)
+    expect(afterRejected.record.body).toBe(beforeTask.body)
+
+    // c2 结算释放名额 → 再 continue 唤醒 c1 成功，并占一个名额、登记看护。
+    resolvers.get('child-cont-2')!({})
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(gate.activeOf('root-1')).toBe(0)
+    const woke = await run(tool, continueArgs) as { ok: boolean; messageId: string }
+    expect(woke.ok).toBe(true)
+    expect(woke.messageId).toBe('msg-wake-1')
+    expect(gate.activeOf('root-1')).toBe(1)
+    expect(gate.isActive('root-1', 'child-cont-1')).toBe(true)
+    const wakeSlot = tracked.find((slot) => slot.childId === 'child-cont-1' && slot.provider === '执行者')!
+    expect(wakeSlot).toBeDefined()
+    // 模拟 entry 收到 agent/status idle → slotKeeper.forget(childId) 调用 release → 名额释放。
+    wakeSlot.release()
+    expect(gate.activeOf('root-1')).toBe(0)
+    expect(gate.isActive('root-1', 'child-cont-1')).toBe(false)
+  })
+
+  it('旧宿主无 activation.result：派发成功即释放树名额（降级口径，实际并发由宿主硬上限兜底）', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '职责' })
+    const gate = createActiveDescendantGate()
+    let seq = 0
+    const startActivation = vi.fn(async () => ({ childId: `child-old-host-${++seq}` }))
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      subagents: { startActivation },
+      modelCatalog: dispatchableCatalog(),
+      activeDescendants: gate,
+      maxActiveDescendants: 1,
+      maxDepth: 3,
+    })
+    const first = await run(tool, BASE_ARGS) as { ok: boolean }
+    expect(first.ok).toBe(true)
+    expect(gate.activeOf('root-1')).toBe(0)
+    const second = await run(tool, BASE_ARGS) as { ok: boolean }
+    expect(second.ok).toBe(true)
+    expect(startActivation).toHaveBeenCalledTimes(2)
+  })
+
+  it('启动失败释放已占的并发名额（不留孤儿计数）', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '职责' })
+    const gate = createActiveDescendantGate()
+    const subagents: SubagentsFace = {
+      startActivation: vi.fn(async () => { throw new Error('host start boom') }),
+      capacityOf: () => ({ running: 0, limit: 8 }),
+    }
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      subagents,
+      modelCatalog: dispatchableCatalog(),
+      activeDescendants: gate,
+      maxActiveDescendants: 10,
+      maxDepth: 3,
+    })
+    await expect(run(tool, BASE_ARGS)).rejects.toThrow('host start boom')
+    expect(gate.activeOf('root-1')).toBe(0)
+    expect(gate.snapshot()).toEqual({})
   })
 })

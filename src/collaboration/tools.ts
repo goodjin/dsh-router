@@ -278,6 +278,12 @@ export function buildCollaborationTools(deps: {
   modelWeights?: { read(): Promise<{ entries: ReadonlyArray<{ provider: string; model: string; weight: number }> }> }
   /** 每家并发门（可选）：跑满的家跳过。 */
   concurrency?: import('./provider-concurrency.ts').ProviderConcurrencyGate
+  /** Router 自管的派发深度上限（工具行 config.maxDepth，缺省 3）。 */
+  maxDepth?: number
+  /** 同一根任务树活跃下属总并发门（共享单实例，可选）：缺席不做插件侧并发限制。 */
+  activeDescendants?: import('./active-descendants.ts').ActiveDescendantGate
+  /** 同一根任务树活跃下属总并发上限（工具行 config.maxActiveDescendants，缺省 10）。 */
+  maxActiveDescendants?: number
   /** 名额看护（可选）：派发登记、投递记活动、定时回收。 */
   slotKeeper?: { track(slot: { childId: string; provider: string; model: string; release(): void }): void; markActive(childId: string): void; forget(childId: string): void }
   /** 额度快照服务（共享单实例，可选）：派发时把「额度不足」的候选剔掉；缺席就不做额度过滤。 */
@@ -311,6 +317,9 @@ export function buildCollaborationTools(deps: {
       modelLevels: deps.modelLevels,
       modelWeights: deps.modelWeights,
       concurrency: deps.concurrency,
+      maxDepth: deps.maxDepth,
+      activeDescendants: deps.activeDescendants,
+      maxActiveDescendants: deps.maxActiveDescendants,
       slotKeeper: deps.slotKeeper,
       modelQuotas: deps.modelQuotas,
     })),

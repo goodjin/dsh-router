@@ -100,6 +100,21 @@ error 挡门禁（挂规则行的预设内出现第二条 complete 段、重述�
 模型切换护栏行随定义走，见下），该预检现在也用来确认「未重述」状态；若有人把重述加回来，
 先跑它再合。
 
+**Router 自管委托边界（2026-12-24）**：委托深度与同根树活跃下属并发写在 `cordis.patch.yml` 的
+`tools` 行 `config`（`maxDepth: 3`、`maxActiveDescendants: 10`，`src/tools.ts` 的 `Config` 默认值同）。
+深度随每次派发显式传给宿主 `resolveMaxDepth(3)` / `startActivation.maxDepth`：当前宿主（0.3.0-rc.5 /
+0.2.1-rc.2）对显式值原样返回，全局 `dsh-subagent.maxDepth` 默认 1 只是未显式指定上限时的默认值、不是硬限制，
+所以显式深度 3 生效；解析器返回 `undefined`/非安全值仍拒绝，绝不透传 `undefined`，诊断 `limits.maxDepth`
+报实际解析值。同根树活跃下属由根服务 `activeDescendants` 共享计数门按**可信根树标识**计数（宿主
+`rootOf(parent)` 根会话 id → 会话绑定表 → 传入 `rootSessionId`）；spawn 占额并绑定 childId，continue 给已活跃成员
+发消息不重复占额、唤醒非活跃成员同样检查并占额；`activation.result` 结算、`agent/status` idle（entry 经
+slotKeeper 释放）或名额看护回收时释放；活跃数取插件占额与 `capacityOf(caller).running` 较大值。宿主
+`dsh-subagent` 全局 `maxActiveSubagents`（桌面 0.3.0-rc.5 默认 8）是单树共享池硬上限：插件不改全局设置，
+实际按 `min(配置, capacityOf(caller).limit)` 生效，被截低时在 `diagnostics.limits` 与拒绝信息写明两者与生效值。
+旧宿主降级：无 `capacityOf` 只按配置上限与本插件占额计数、实际由宿主硬上限兜底；无 `activation.result` 启动即释放
+（在途期间插件树上限不约束，靠宿主硬上限）；无 `rootOf` 退回会话绑定表/传入 `rootSessionId`。改 `tools` 行 config
+后照常跑 `check-subrows.mjs` 双宿主校验。
+
 **模型切换护栏行（2026-12-23 收编）**：压缩组内的 `model-switch-guard` 行
 （`@goodjin2/dsh-router/model-switch-guard`）把「切换模型时压缩失败」从拒绝整个切换降级为
 「告警 + 会话内通知 + 继续切换」（修 2026-11-11 MiniMax 429 卡死现场）。实现单源自

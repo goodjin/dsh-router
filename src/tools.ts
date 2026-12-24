@@ -16,6 +16,13 @@
 import Schema from '@deepseek-ai/schemastery'
 
 import { buildCollaborationTools, type ToolDefinition } from './collaboration/tools.ts'
+import { DEFAULT_MAX_DEPTH } from './collaboration/dispatch.ts'
+import {
+  DEFAULT_MAX_ACTIVE_DESCENDANTS,
+  MIN_MAX_ACTIVE_DESCENDANTS,
+  createActiveDescendantGate,
+  type ActiveDescendantGate,
+} from './collaboration/active-descendants.ts'
 import type { OpenSessionDeps, SessionControllerFace, SessionKind, UserQuestionsFace, WorkspaceRegistryFace } from './collaboration/open-session.ts'
 import { createChildIdReserver } from './collaboration/child-id.ts'
 import type { ChildModelRun } from './collaboration/model-switch.ts'
@@ -29,10 +36,30 @@ export const name = 'router-tools'
 export const inject = ['tools', 'routerCollaboration', 'subagents'] as const
 
 /**
- * 行配置：无。保留 Config（空对象）以与宿主行校验一致（check-host-rows 对无 config 行
- * 按「跳过校验」处理，但导出 Config 让形状显式、可测）。
+ * 工具行配置（Router 自管的委托边界，写在本仓 cordis.patch.yml 的 tools 行 config 里）：
+ * - maxDepth：传给宿主 startActivation 的绝对深度上限（默认 3；0 禁止再委托）；
+ * - maxActiveDescendants：同一根任务树活跃下属总并发上限（默认 10；不按每层相乘）。
+ * 宿主单树容量硬上限（dsh-subagent maxActiveSubagents，默认 8）另由宿主强制，插件实际按
+ * min(配置, 宿主播报上限) 生效并明确告知，不修改宿主全局设置。
  */
-export const Config: ReturnType<typeof Schema.object> = Schema.object({})
+export const Config: ReturnType<typeof Schema.object> = Schema.object({
+  maxDepth: Schema.number().min(0).step(1).default(DEFAULT_MAX_DEPTH),
+  maxActiveDescendants: Schema.number().min(MIN_MAX_ACTIVE_DESCENDANTS).step(1).default(DEFAULT_MAX_ACTIVE_DESCENDANTS),
+})
+
+/** 解析工具行配置（宿主装载已过 Config 校验；这里再兜底默认值，非法值显式报错不静默）。 */
+function readToolLimits(rawConfig: unknown): { maxDepth: number; maxActiveDescendants: number } {
+  const raw = (rawConfig ?? {}) as { maxDepth?: unknown; maxActiveDescendants?: unknown }
+  const maxDepth = raw.maxDepth === undefined ? DEFAULT_MAX_DEPTH : raw.maxDepth
+  if (typeof maxDepth !== 'number' || !Number.isSafeInteger(maxDepth) || maxDepth < 0 || Object.is(maxDepth, -0)) {
+    throw new Error(`[dsh-router] tools 行 config.maxDepth 必须是非负整数（当前 ${String(maxDepth)}）`)
+  }
+  const maxActiveDescendants = raw.maxActiveDescendants === undefined ? DEFAULT_MAX_ACTIVE_DESCENDANTS : raw.maxActiveDescendants
+  if (typeof maxActiveDescendants !== 'number' || !Number.isSafeInteger(maxActiveDescendants) || maxActiveDescendants < MIN_MAX_ACTIVE_DESCENDANTS) {
+    throw new Error(`[dsh-router] tools 行 config.maxActiveDescendants 必须是 ≥ ${MIN_MAX_ACTIVE_DESCENDANTS} 的整数（当前 ${String(maxActiveDescendants)}）`)
+  }
+  return { maxDepth, maxActiveDescendants }
+}
 
 /** 本入口需要的宿主面（窄接口）。 */
 interface ToolsContext {
@@ -58,6 +85,7 @@ interface ToolsContext {
     /** 角色职责服务（共享单实例）：派发后预热缓存与落盘会话绑定；另提供 kind() 会话种类判据。 */
     roleDuties?: Parameters<typeof buildCollaborationTools>[0]['roleDuties'] & {
       kind(sessionId: string): 'child' | 'root' | 'unknown'
+      rootSessionId?(sessionId: string): string | undefined
     }
     /** 设置新建子会话的固定标题（可选）；失败只随派发结果说明，不拦派发。 */
     renameChildTitle?: Parameters<typeof buildCollaborationTools>[0]['renameChildTitle']
@@ -74,6 +102,8 @@ interface ToolsContext {
     modelLevels?: { read(): Promise<import('./collaboration/model-levels.ts').ModelLevelsRead> }
     /** 额度快照服务（共享单实例，可选）：派发时把「额度不足」的候选剔掉；缺席就不做额度过滤。 */
     modelQuotas?: QuotaService
+    /** 同一根任务树活跃下属总并发门（共享单实例）：按 rootSessionId 计数；缺席时本行自建内存门兜底。 */
+    activeDescendants?: ActiveDescendantGate
   }
   subagents?: Parameters<typeof buildCollaborationTools>[0]['subagents']
 }
@@ -98,7 +128,10 @@ interface OpenSessionFaces {
 }
 
 /** 注册十条协作工具（含 router_open_session）；返回联合注销器交给宿主 effect 生命周期。disposal 干净。 */
-export function apply(ctx: ToolsContext): () => void {
+export function apply(ctx: ToolsContext, rawConfig?: unknown): () => void {
+  const limits = readToolLimits(rawConfig)
+  // 共享根服务上的并发门优先（跨根/子会话汇总计数）；单测旧装配缺席时本行自建一份兜底。
+  const activeDescendants = ctx.routerCollaboration.activeDescendants ?? createActiveDescendantGate()
   const dataDir = ctx.routerCollaboration.dataDir
   if (typeof dataDir !== 'string' || dataDir === '') {
     if (!warnedMissingDataDir) {
@@ -153,11 +186,16 @@ export function apply(ctx: ToolsContext): () => void {
     roleDuties: (() => {
       const duties = ctx.routerCollaboration.roleDuties
       if (duties === undefined) return undefined
-      // 派发侧只用 binding 的 prime/bind/unbind；kind() 是协作上下文面独有的判据。
+      // 派发侧用 prime/bind/unbind 与可信根树标识 rootOf（子会话读绑定 rootSessionId，确认根会话返回自身）。
       return {
         prime: duties.prime.bind(duties),
         bind: duties.bind.bind(duties),
         unbind: duties.unbind?.bind(duties),
+        rootOf: (sessionId: string) => {
+          const bound = duties.rootSessionId?.(sessionId)
+          if (bound !== undefined && bound.trim() !== '') return bound
+          return duties.kind(sessionId) === 'root' ? sessionId : undefined
+        },
       }
     })(),
     renameChildTitle: ctx.routerCollaboration.renameChildTitle,
@@ -171,6 +209,9 @@ export function apply(ctx: ToolsContext): () => void {
     modelLevels: ctx.routerCollaboration.modelLevels,
     modelWeights: (ctx.routerCollaboration as { modelWeights?: Parameters<typeof buildCollaborationTools>[0]['modelWeights'] }).modelWeights,
     concurrency: (ctx.routerCollaboration as { providerConcurrency?: { gate: Parameters<typeof buildCollaborationTools>[0]['concurrency'] } }).providerConcurrency?.gate,
+    maxDepth: limits.maxDepth,
+    activeDescendants,
+    maxActiveDescendants: limits.maxActiveDescendants,
     slotKeeper: (ctx.routerCollaboration as { slotKeeper?: Parameters<typeof buildCollaborationTools>[0]['slotKeeper'] }).slotKeeper,
     modelQuotas: ctx.routerCollaboration.modelQuotas,
     // 派发起点随机源：混入实例级单调计数 + 时间戳 + Math.random，让连续多次派发落到

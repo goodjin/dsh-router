@@ -5,8 +5,8 @@
  * id/name=dsh-router/Router，complete=true，persona 只剩一句中性兜底身份（personaPrompt
  * 单一来源；Router 手册改为固定名文件，由协作上下文行按会话注入）；
  * 十条协作工具 + DSH 原生执行/用户提问/项目指令/默认压缩/子代理控制；
- * 无旧 executor/supervisor/worker 别名或 perrole 插件；spawn provider spawn、
- * toolName subagent、maxDepth 2。
+ * 无旧 executor/supervisor/worker 别名或 perrole 插件；Router 自管委托边界在
+ * tools 行 config：maxDepth 3、maxActiveDescendants 10。
  */
 
 import { readFileSync } from 'node:fs'
@@ -86,13 +86,16 @@ describe('preset_one_entry — exactly one user-selectable Router preset', () =>
     expect(PATCH_TEXT).not.toMatch(/dsh-router-supervisor|dsh-router-worker/)
   })
 
-  it('tools row registers the collaboration tools (no role config / role guard)', () => {
+  it('tools row registers the collaboration tools (no role config / role guard) and carries Router-managed limits', () => {
     const toolsRow = patchRows().find((row) => row.id === 'tools')
     expect(toolsRow, 'Router 预设必须有 tools 行').toBeTruthy()
     // 新 tools 行无 role 配置（不再 superset 角色闸）
     const config = toolsRow?.config
+    expect(config).toBeTruthy()
     if (config !== null && typeof config === 'object' && !Array.isArray(config)) {
       expect(config, 'tools 行不得再带 role 配置').not.toHaveProperty('role')
+      // Router 插件自管：深度 3、同一根任务树活跃下属总并发 10（写在本仓自带 patch 的 tools 行 config）。
+      expect(config).toMatchObject({ maxDepth: 3, maxActiveDescendants: 10 })
     }
   })
 
