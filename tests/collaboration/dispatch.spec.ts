@@ -253,6 +253,98 @@ describe('dispatch_spawns_and_records — 创建子会话并登记分工记录',
     expect(result.level).toEqual({ requested: 'medium', used: 'medium', source: 'default' })
   })
 
+  it('spawn：maxDepth 跟随宿主 resolveMaxDepth（读宿主实际配置，而非写死 2）', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '拆解并汇总。' })
+    const taskId = await makeTask(records)
+    // 宿主配置 maxDepth=1：派发应照传 1，不写死 2。
+    const sub = fakeSubagents('child-depth-host')
+    ;(sub.face as { resolveMaxDepth?: (c?: number) => number | undefined }).resolveMaxDepth = () => 1
+    const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
+    await run(tool, { ...BASE_ARGS, taskId })
+    expect(sub.started()!.maxDepth).toBe(1)
+  })
+
+  it('spawn：宿主 resolveMaxDepth 返回 0（严格禁深度）→ 照传 0，不退回 2', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '拆解并汇总。' })
+    const taskId = await makeTask(records)
+    const sub = fakeSubagents('child-depth-zero')
+    ;(sub.face as { resolveMaxDepth?: (c?: number) => number | undefined }).resolveMaxDepth = () => 0
+    const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
+    await run(tool, { ...BASE_ARGS, taskId })
+    expect(sub.started()!.maxDepth).toBe(0)
+  })
+
+  it('spawn：宿主没配 resolveMaxDepth（旧接口缺席）→ 退回安全上限 2，不放开无限制', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '拆解并汇总。' })
+    const taskId = await makeTask(records)
+    // fakeSubagents 不带 resolveMaxDepth：走回退分支，得到安全上限 2。
+    const sub = fakeSubagents('child-depth-fallback')
+    const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
+    await run(tool, { ...BASE_ARGS, taskId })
+    expect(sub.started()!.maxDepth).toBe(2)
+  })
+
+  it('spawn：宿主 resolveMaxDepth 返回 undefined（宿主自管深度）→ 拒绝派发，不退回 2、不透传 spawn', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '拆解并汇总。' })
+    const taskId = await makeTask(records)
+    const sub = fakeSubagents('child-depth-undefined')
+    ;(sub.face as { resolveMaxDepth?: (c?: number) => number | undefined }).resolveMaxDepth = () => undefined
+    const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
+    await expect(run(tool, { ...BASE_ARGS, taskId })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    // 拒绝派发：startActivation 从未被调用，没有子会话产生。
+    expect(sub.started()).toBeUndefined()
+  })
+
+  it('spawn：宿主 resolveMaxDepth 返回非安全数值（负数/小数/非字符串数值）→ 拒绝派发', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '拆解并汇总。' })
+    const taskId = await makeTask(records)
+    for (const bad of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const sub = fakeSubagents(`child-depth-bad-${bad}`)
+      ;(sub.face as { resolveMaxDepth?: (c?: number) => number | undefined }).resolveMaxDepth = () => bad
+      const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
+      await expect(run(tool, { ...BASE_ARGS, taskId })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+      expect(sub.started()).toBeUndefined()
+    }
+  })
+
+  it('spawn：宿主 resolveMaxDepth 抛错 → 拒绝派发（走既有回滚），不退回 2', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '拆解并汇总。' })
+    const taskId = await makeTask(records)
+    const sub = fakeSubagents('child-depth-throw')
+    ;(sub.face as { resolveMaxDepth?: (c?: number) => number | undefined }).resolveMaxDepth = () => { throw new Error('host config boom') }
+    const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
+    await expect(run(tool, { ...BASE_ARGS, taskId })).rejects.toThrow('host config boom')
+    // 抛错走既有回滚：startActivation 从未被调用。
+    expect(sub.started()).toBeUndefined()
+  })
+
+  it('spawn：任何路径都不会把 undefined 的 maxDepth 传给本地 spawn', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '拆解并汇总。' })
+    // 三种宿主形状：缺席回退 2 / 新接口返回 1 / 新接口返回 0。maxDepth 恒为具体数值。
+    const cases: Array<{ name: string; resolve?: (c?: number) => number | undefined; expect: number }> = [
+      { name: 'absent', resolve: undefined, expect: 2 },
+      { name: 'host-1', resolve: () => 1, expect: 1 },
+      { name: 'host-0', resolve: () => 0, expect: 0 },
+    ]
+    for (const c of cases) {
+      const taskId = await makeTask(records)
+      const sub = fakeSubagents(`child-never-undef-${c.name}`)
+      if (c.resolve !== undefined) (sub.face as { resolveMaxDepth?: (c?: number) => number | undefined }).resolveMaxDepth = c.resolve
+      const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog() })
+      await run(tool, { ...BASE_ARGS, taskId })
+      const started = sub.started()!
+      expect(started.maxDepth).toBe(c.expect)
+      expect(started.maxDepth).not.toBeUndefined()
+    }
+  })
+
   it('派发写分工记录时把父会话 id 写进会话项（可选字段 parentSessionId）；调用方无 id 时省略该字段', async () => {
     const { records, roles } = await makeDeps()
     await roles.save({ name: '执行者', description: '拆解并汇总。' })

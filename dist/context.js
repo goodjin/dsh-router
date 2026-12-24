@@ -1395,7 +1395,10 @@ const WORK_LABELS = [
 	"受阻",
 	"已报告"
 ];
-/** 关联会话条目（sessions 元素）。 */
+/**
+* 关联会话条目（sessions 元素）。parentSessionId 是只增不改的可选字段（与 records.ts
+* 的会话关联口径一致）：旧记录缺省照常通过；出现时须为非空字符串，省略合法。
+*/
 const SESSION_LINK_SCHEMA = {
 	type: "object",
 	additionalProperties: false,
@@ -1407,6 +1410,10 @@ const SESSION_LINK_SCHEMA = {
 		label: {
 			type: "string",
 			description: "展示标签"
+		},
+		parentSessionId: {
+			type: "string",
+			description: "父会话 ID（可选，缺省表示无父会话）"
 		}
 	},
 	required: ["sessionId", "label"]

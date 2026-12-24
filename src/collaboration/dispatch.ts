@@ -57,9 +57,24 @@ import { shuffleCandidates, weightedOrder } from './role-models.ts'
 import { isTripped, type BreakerTable } from './circuit-breaker.ts'
 import type { SessionRulesService } from './session-rules.ts'
 
+/**
+ * 派发子会话的默认深度上限（宿主 resolveMaxDepth 缺席时的安全回退）：两层委托
+ * （Router→成员），宿主默认配置（maxDepth=1）之上留一档余量，宿主实际配置以它为准。
+ * 保留上限防护、不放开无限制——读不到宿主配置时绝不比这更宽。
+ */
+const DEFAULT_SUBAGENT_MAX_DEPTH = 2
+
 /** 宿主 subagents 服务的最小面（真实服务由 dsh-subagent 提供，base 全局挂载）。 */
 export interface SubagentsFace {
   sendMessage?(sender: unknown, targetId: string, content: Array<{type: 'text'; text: string}>, options: {signal: AbortSignal}): Promise<string>
+  /**
+   * 深度上限解析（宿主 SubagentRuntime.resolveMaxDepth 的最小面）：宿主拿它对当前用户设置
+   * （dsh-subagent 的 maxDepth 配置，默认 1）求值，返回派发时传给 startActivation 的 maxDepth。
+   * 省略参数 = 本层不指定显式上限，交宿主按自身默认决定；返回数值即上限，返回 undefined 表示宿主
+   * 自行掌握深度（不设上限）。缺席的旧宿主没有这个方法——派发侧退回安全上限，不放开无限制。
+   * 与宿主契约一致（docs/official/reference/subsystems/subagent.md 的 SubagentRuntime）。
+   */
+  resolveMaxDepth?(configured?: number | 'provider-managed'): number | undefined
   /**
    * 宿主的 startActivation 接受两种形状：
    * - rc.5 起是**扁平**的（parent/prompt/signal/maxDepth/agentOptions 都在顶层）；
@@ -881,7 +896,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         parent: unknown
         maxDepth: number
         agentOptions?: { provider: string; model: string; reasoningEffort?: ChildReasoningEffort }
-      } = { prompt: [{ type: 'text', text: instruction }], parent, maxDepth: 2 }
+      } = { prompt: [{ type: 'text', text: instruction }], parent, maxDepth: DEFAULT_SUBAGENT_MAX_DEPTH }
       const first = finalSequence[0]
       // 推理强度：换过去的候选取它自己声明的中间档；目录读不到就不出现该键——硬传一档
       // 模型不认的强度会让子会话第一轮就死（UNSUPPORTED_REASONING_EFFORT）。没候选时不补强度。
@@ -955,6 +970,10 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       }
       let startedActivation: { childId: string; result?: Promise<unknown> }
       try {
+        // 深度上限临调用时读取（复用本 try 的既有回滚）：宿主缺席 resolveMaxDepth → 安全上限 2；
+        // 宿主有该方法但返回 undefined/非安全数值 → INVALID_INPUT 拒绝；调用抛错 → 上抛走既有回滚。
+        // 绝不把 undefined 透传给本地 spawn（会移除宿主旧版 2 层上限）。
+        request.maxDepth = resolveDispatchMaxDepth(deps.subagents)
         startedActivation = await deps.subagents.startActivation({
         // 新建只走 spawn 提供方；背景靠任务说明、交接单与工作记录传递（子会话自己读记录）。
         provider: 'spawn',
@@ -1144,6 +1163,28 @@ function nonEmpty(value: unknown, what: string): string {
     throw new CollaborationError('INVALID_INPUT', `${what} 必须是非空字符串`)
   }
   return value
+}
+
+/**
+ * 求派发时传给宿主 startActivation 的 maxDepth（在 startActivation 的 try 内临调用）：
+ * - 宿主没有 resolveMaxDepth 方法（旧接口缺席）→ 返回安全上限 DEFAULT_SUBAGENT_MAX_DEPTH，
+ *   保留上限防护、不放开无限制（旧宿主没有深度策略可读，只能给默认两层）。
+ * - 宿主有 resolveMaxDepth（新接口）→ 必须返回**安全数值**：非负安全整数才透传（对齐宿主
+ *   实际配置，可能是 0/1 等严格值）；返回 undefined（宿主自管深度）或非安全数值 → 抛
+ *   INVALID_INPUT 拒绝派发，绝不退回 2——避免绕开宿主可能配置的 0/1 严格深度。
+ * - 调用本身抛错 → 上抛（由 startActivation 既有 catch 走既有回滚路径），不静默回退。
+ * 返回类型恒为 number（缺席分支兜底为 DEFAULT，present 分支已校验为安全数值）。
+ */
+function resolveDispatchMaxDepth(face: SubagentsFace | undefined): number {
+  if (face === undefined || typeof face.resolveMaxDepth !== 'function') return DEFAULT_SUBAGENT_MAX_DEPTH
+  const depth = face.resolveMaxDepth()
+  if (typeof depth !== 'number' || !Number.isSafeInteger(depth) || depth < 0) {
+    throw new CollaborationError(
+      'INVALID_INPUT',
+      `宿主 resolveMaxDepth 返回非安全深度上限（${String(depth)}）：拒绝派发，避免绕开宿主深度配置。`,
+    )
+  }
+  return depth
 }
 
 /** 熔断过滤的结果：本次实际用的序列 + 被跳过的候选 + 是否全部候选都在熔断期。 */

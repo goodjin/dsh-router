@@ -501,6 +501,12 @@ function isTripped(table, provider, model, now = Date.now()) {
 
 //#endregion
 //#region src/collaboration/dispatch.ts
+/**
+* 派发子会话的默认深度上限（宿主 resolveMaxDepth 缺席时的安全回退）：两层委托
+* （Router→成员），宿主默认配置（maxDepth=1）之上留一档余量，宿主实际配置以它为准。
+* 保留上限防护、不放开无限制——读不到宿主配置时绝不比这更宽。
+*/
+const DEFAULT_SUBAGENT_MAX_DEPTH = 2;
 /** 派发方式：spawn 轻装自足新建 / continue 向既有子会话追加。
 *  子会话的背景由任务说明、交接单与工作记录传递（子会话自己读记录），不靠继承对话历史。 */
 const DISPATCH_MODES = ["spawn", "continue"];
@@ -1257,7 +1263,7 @@ function buildDispatchTool(deps) {
 					})
 				}],
 				parent,
-				maxDepth: 2
+				maxDepth: DEFAULT_SUBAGENT_MAX_DEPTH
 			};
 			const first = finalSequence[0];
 			if (first !== void 0) {
@@ -1311,6 +1317,7 @@ function buildDispatchTool(deps) {
 			}
 			let startedActivation;
 			try {
+				request.maxDepth = resolveDispatchMaxDepth(deps.subagents);
 				startedActivation = await deps.subagents.startActivation({
 					provider: "spawn",
 					label: `${role.name}·${taskId}`,
@@ -1477,6 +1484,22 @@ function buildDispatchTool(deps) {
 function nonEmpty(value, what) {
 	if (typeof value !== "string" || value.trim() === "") throw new CollaborationError("INVALID_INPUT", `${what} 必须是非空字符串`);
 	return value;
+}
+/**
+* 求派发时传给宿主 startActivation 的 maxDepth（在 startActivation 的 try 内临调用）：
+* - 宿主没有 resolveMaxDepth 方法（旧接口缺席）→ 返回安全上限 DEFAULT_SUBAGENT_MAX_DEPTH，
+*   保留上限防护、不放开无限制（旧宿主没有深度策略可读，只能给默认两层）。
+* - 宿主有 resolveMaxDepth（新接口）→ 必须返回**安全数值**：非负安全整数才透传（对齐宿主
+*   实际配置，可能是 0/1 等严格值）；返回 undefined（宿主自管深度）或非安全数值 → 抛
+*   INVALID_INPUT 拒绝派发，绝不退回 2——避免绕开宿主可能配置的 0/1 严格深度。
+* - 调用本身抛错 → 上抛（由 startActivation 既有 catch 走既有回滚路径），不静默回退。
+* 返回类型恒为 number（缺席分支兜底为 DEFAULT，present 分支已校验为安全数值）。
+*/
+function resolveDispatchMaxDepth(face) {
+	if (face === void 0 || typeof face.resolveMaxDepth !== "function") return DEFAULT_SUBAGENT_MAX_DEPTH;
+	const depth = face.resolveMaxDepth();
+	if (typeof depth !== "number" || !Number.isSafeInteger(depth) || depth < 0) throw new CollaborationError("INVALID_INPUT", `宿主 resolveMaxDepth 返回非安全深度上限（${String(depth)}）：拒绝派发，避免绕开宿主深度配置。`);
+	return depth;
 }
 /**
 * 熔断过滤：仍在熔断期的候选从本次序列里剔掉（不作为起点，也不进本次回退链）。
@@ -3772,7 +3795,10 @@ const WORK_LABELS = [
 	"受阻",
 	"已报告"
 ];
-/** 关联会话条目（sessions 元素）。 */
+/**
+* 关联会话条目（sessions 元素）。parentSessionId 是只增不改的可选字段（与 records.ts
+* 的会话关联口径一致）：旧记录缺省照常通过；出现时须为非空字符串，省略合法。
+*/
 const SESSION_LINK_SCHEMA = {
 	type: "object",
 	additionalProperties: false,
@@ -3784,6 +3810,10 @@ const SESSION_LINK_SCHEMA = {
 		label: {
 			type: "string",
 			description: "展示标签"
+		},
+		parentSessionId: {
+			type: "string",
+			description: "父会话 ID（可选，缺省表示无父会话）"
 		}
 	},
 	required: ["sessionId", "label"]

@@ -221,6 +221,21 @@ describe('buildCollaborationTools — names & schemas', () => {
     matches(p, { rootSessionId: 'r', taskId: '11111111-1111-4111-8111-111111111111', recordId: '22222222-2222-4222-8222-222222222222' })
   })
 
+  it('sessions 项输出 schema：parentSessionId 是可选字段，缺省合法、出现须为非空字符串（与 records 口径一致）', () => {
+    const list = byName.get('router_record_list')!.output.schema as JsonSchema
+    const item = (list.items as JsonSchema).properties!.sessions as JsonSchema
+    const link = item.items as JsonSchema
+    // 可选：不在 required 里
+    expect(link.required).not.toContain('parentSessionId')
+    // 允许的属性含 parentSessionId（additionalProperties:false 下不被拒）
+    expect(Object.keys(link.properties ?? {})).toContain('parentSessionId')
+    expect((link.properties!.parentSessionId as JsonSchema).type).toBe('string')
+    // 校验通过：缺省与出现都合法
+    const recordLinkSchema = link
+    matches(recordLinkSchema, { sessionId: 's1', label: 'L' })
+    matches(recordLinkSchema, { sessionId: 's1', label: 'L', parentSessionId: 'parent-1' })
+  })
+
   it('record_list schema: query optional object with optional taskId/kind enum', () => {
     const p = byName.get('router_record_list')!.parameters as JsonSchema
     expect(p.required).toEqual(['rootSessionId'])
