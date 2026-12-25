@@ -618,6 +618,29 @@ describe('sidebar-tree-source — 注册：槽位声明时注册、未声明时�
   it('slots 缺 inject/register 时不抛（守卫跳过）', () => {
     expect(() => registerSessionTreeSource({} as never, { api: scriptedApi([]).api })).not.toThrow()
   })
+
+  it('inject/register 依赖 this（读 this.ctx）时仍按方法调用，不摘方法丢失 this', () => {
+    const ctx = { name: 'slots-ctx' }
+    const seenThis: unknown[] = []
+    const registered: Array<{ name: string; id?: string }> = []
+    const slots = {
+      ctx,
+      inject(this: { ctx: unknown }, key: string, prepare: () => unknown) {
+        if (this.ctx !== ctx) throw new TypeError("Cannot read properties of undefined (reading 'ctx')")
+        seenThis.push(this)
+        return prepare()
+      },
+      register(this: { ctx: unknown }, options: { name: string; id?: string }, _component: unknown) {
+        if (this.ctx !== ctx) throw new TypeError("Cannot read properties of undefined (reading 'ctx')")
+        seenThis.push(this)
+        registered.push(options)
+        return () => {}
+      },
+    }
+    expect(() => registerSessionTreeSource(slots, { api: scriptedApi([]).api })).not.toThrow()
+    expect(seenThis).toEqual([slots, slots])
+    expect(registered).toEqual([{ name: SESSION_TREE_SOURCES_SLOT, id: SESSION_TREE_SOURCE_ID }])
+  })
 })
 
 describe('sidebar-tree-source — 组件（jsdom）：不渲染可见内容，挂载取数、卸载撤回', () => {

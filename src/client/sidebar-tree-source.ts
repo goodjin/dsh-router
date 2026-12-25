@@ -381,5 +381,5 @@ export function registerSessionTreeSource(slots: SessionTreeSlotsHost, face: Ses
   const register = slots?.register
   if (typeof inject !== 'function' || typeof register !== 'function') return
   const component = createRouterSessionTreeSourceComponent(face)
-  inject(SESSION_TREE_SOURCES_SLOT, () => register({ name: SESSION_TREE_SOURCES_SLOT, id: SESSION_TREE_SOURCE_ID }, component))
+  slots.inject(SESSION_TREE_SOURCES_SLOT, () => slots.register({ name: SESSION_TREE_SOURCES_SLOT, id: SESSION_TREE_SOURCE_ID }, component))
 }
