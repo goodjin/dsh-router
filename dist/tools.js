@@ -636,6 +636,19 @@ function normalizeMaxDepth(value) {
 	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || Object.is(value, -0)) throw new CollaborationError("INVALID_INPUT", `maxDepth 必须是非负整数（当前 ${String(value)}）`);
 	return value;
 }
+/** 自动标题里任务摘要的最多字数（角色名另计；标题服务按自己的字节上限再截）。 */
+const AUTO_CHILD_TITLE_MAX_CHARS = 40;
+/**
+* 子会话默认标题（派发 / 续派时自动写入）：`角色名：任务摘要` —— 摘要取任务文本开头
+* AUTO_CHILD_TITLE_MAX_CHARS 个字、空白折叠成单空格。角色名或任务为空时退到另一方 / '子会话'。
+* 为什么要有：子代理会话（origin=subagent）不会被宿主自动起标题，没有标题时侧栏只能显示「未命名」。
+*/
+function autoChildTitle(roleName, task) {
+	const brief = task.replace(/\s+/g, " ").trim().slice(0, AUTO_CHILD_TITLE_MAX_CHARS).trim();
+	const role = (roleName ?? "").replace(/\s+/g, " ").trim();
+	if (role === "") return brief !== "" ? brief : "子会话";
+	return brief === "" ? role : `${role}：${brief}`;
+}
 /** 派发方式：spawn 轻装自足新建 / continue 向既有子会话追加。
 *  子会话的背景由任务说明、交接单与工作记录传递（子会话自己读记录），不靠继承对话历史。 */
 const DISPATCH_MODES = ["spawn", "continue"];
@@ -777,7 +790,7 @@ function buildDispatchTool(deps) {
 				},
 				title: {
 					type: "string",
-					description: "给新建子会话起的标题，去首尾空白后非空、最多 80 个 UTF-8 字节；设置后固定为子会话标题，不被自动生成覆盖。只在 spawn 生效，continue 不接受"
+					description: "给新建子会话起的标题，去首尾空白后非空、最多 80 个 UTF-8 字节；不传时自动起一个「角色名：任务摘要」的默认标题（最多 40 字摘要），续派时若子会话还没有标题也会补写一个。设置后固定为子会话标题，不被自动生成覆盖。只在 spawn 生效，continue 不接受"
 				},
 				provider: {
 					type: "string",
@@ -1171,6 +1184,12 @@ function buildDispatchTool(deps) {
 						release: () => continueSlot?.release()
 					});
 					deps.slotKeeper?.markActive(childId$1);
+					try {
+						if (deps.childTitleOf !== void 0 && deps.renameChildTitle !== void 0) {
+							const existing = await deps.childTitleOf(childId$1);
+							if (existing !== void 0 && existing.trim() === "") await deps.renameChildTitle(childId$1, autoChildTitle(duty$1?.roleName ?? roleLabel, task));
+						}
+					} catch {}
 					return {
 						ok: true,
 						childId: childId$1,
@@ -1545,28 +1564,32 @@ function buildDispatchTool(deps) {
 				throw new CollaborationError("IO_ERROR", `子会话 ID 不一致，本次派发已作废：预留 ${reservedChildId}，宿主返回 ${childId}。该会话已启动但本次派发作废，不要把它当成员使用${cleanup}。`);
 			}
 			treeSlot?.bindChild(childId);
+			const childTitleText = requestedTitle ?? autoChildTitle(role.name, task);
 			let titleStatus;
-			if (requestedTitle !== void 0) try {
-				if (deps.renameChildTitle === void 0) titleStatus = {
-					requested: requestedTitle,
-					applied: false,
-					reason: "宿主会话标题服务不可用"
-				};
-				else {
-					const renamed = await deps.renameChildTitle(childId, requestedTitle);
-					titleStatus = renamed.ok ? {
-						requested: requestedTitle,
-						applied: true,
-						...typeof renamed.title === "string" ? { title: renamed.title } : {}
-					} : {
-						requested: requestedTitle,
+			try {
+				if (deps.renameChildTitle === void 0) {
+					if (requestedTitle !== void 0) titleStatus = {
+						requested: childTitleText,
+						applied: false,
+						reason: "宿主会话标题服务不可用"
+					};
+				} else {
+					const renamed = await deps.renameChildTitle(childId, childTitleText);
+					if (renamed.ok) {
+						if (requestedTitle !== void 0) titleStatus = {
+							requested: childTitleText,
+							applied: true,
+							...typeof renamed.title === "string" ? { title: renamed.title } : {}
+						};
+					} else if (requestedTitle !== void 0) titleStatus = {
+						requested: childTitleText,
 						applied: false,
 						reason: renamed.reason
 					};
 				}
 			} catch (error) {
-				titleStatus = {
-					requested: requestedTitle,
+				if (requestedTitle !== void 0) titleStatus = {
+					requested: childTitleText,
 					applied: false,
 					reason: error instanceof Error ? error.message : String(error)
 				};
@@ -4300,6 +4323,7 @@ function buildCollaborationTools(deps) {
 			roles,
 			subagents: deps.subagents,
 			renameChildTitle: deps.renameChildTitle,
+			childTitleOf: deps.childTitleOf,
 			sessionRules: deps.sessionRules,
 			childModelRuns: deps.childModelRuns,
 			roleDuties: deps.roleDuties,
@@ -4900,6 +4924,7 @@ function apply(ctx, rawConfig) {
 			};
 		})(),
 		renameChildTitle: ctx.routerCollaboration.renameChildTitle,
+		childTitleOf: ctx.routerCollaboration.childTitleOf,
 		childIds: typeof dataDir === "string" && dataDir !== "" ? createChildIdReserver({ dataDir }) : void 0,
 		modelBreakers: ctx.routerCollaboration.modelBreakers,
 		llm: ctx.routerCollaboration.getLlm,

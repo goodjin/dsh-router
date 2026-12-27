@@ -76,9 +76,10 @@ interface SessionControllerFace {
   modelCatalog(): Promise<unknown>
 }
 
-/** 宿主会话标题服务的最小面：rename 等价于用户改名，会固定标题。 */
+/** 宿主会话标题服务的最小面：rename 等价于用户改名，会固定标题；get 读当前标题快照。 */
 interface SessionTitleFace {
   rename(session: unknown, title: string): Promise<{ title?: unknown }> | { title?: unknown }
+  get?(session: unknown): { title?: unknown } | undefined
 }
 
 /**
@@ -148,6 +149,11 @@ export interface RouterCollaborationFace {
   modelCatalog?: () => ModelCatalogReaderFace | undefined
   /** 新建子会话后设置固定标题（可选）；标题失败不影响已完成的派发。 */
   renameChildTitle?: (childId: string, title: string) => Promise<ChildTitleRenameResult> | ChildTitleRenameResult
+  /**
+   * 子会话当前标题探针（continue 补默认标题前先看有没有）：返回字符串 = 标题（空串 / 全空白 = 还没有标题）；
+   * 返回 undefined = 现在探不到（标题服务缺席或子会话没有活 Session）——调用方据此不动、不猜。
+   */
+  childTitleOf?: (childId: string) => Promise<string | undefined> | string | undefined
   /** 模型能力级别标签存储（共享单实例）：显式标签 + 预填；派发按级别选候选。 */
   modelLevels: { read(): Promise<import('./collaboration/model-levels.ts').ModelLevelsRead> }
   /** 模型权重存储（路由与派发共用）。 */
@@ -291,6 +297,20 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
         return { ok: true, ...(typeof snapshot?.title === 'string' ? { title: snapshot.title } : {}) }
       } catch (error) {
         return { ok: false, reason: error instanceof Error ? error.message : String(error) }
+      }
+    },
+    // 续派前探一下子会话有没有标题：探不到（服务缺席 / 没活 Session）返回 undefined，让调用方不动；
+    // 服务在而 get 不可用也按「探不到」处理；读到了就原样返回（空串 = 还没有标题）。
+    childTitleOf: (childId) => {
+      if (sessionTitleFace === undefined || typeof sessionTitleFace.get !== 'function') return undefined
+      const session = agentsFace?.get(childId)?.session
+      if (session === undefined) return undefined
+      try {
+        const snapshot = sessionTitleFace.get(session)
+        if (snapshot === undefined) return ''
+        return typeof snapshot.title === 'string' ? snapshot.title : ''
+      } catch {
+        return undefined
       }
     },
     // 按调用时读 live scFace：sessionController 晚注入也取得到；卸载后置 undefined → 取用器返回 undefined。

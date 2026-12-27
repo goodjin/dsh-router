@@ -702,6 +702,7 @@ describe('dispatch title host wiring — sessionTitle 与活 Session', () => {
     const dispose = entryApply(ctx as never, { dataDir: dir })
     const face = provided.find(([name]) => name === 'routerCollaboration')![1] as {
       renameChildTitle: (childId: string, title: string) => Promise<{ ok: boolean; title?: string; reason?: string }>
+      childTitleOf: (childId: string) => string | undefined
       roles: { list(): Promise<unknown[]> }
     }
     // entryApply 后台种入预置角色；等它落盘，避免 afterAll 清理时与写入竞争。
@@ -760,6 +761,31 @@ describe('dispatch title host wiring — sessionTitle 与活 Session', () => {
     h.inject('agents', { agents: { get: () => ({ session: { id: 'session-child' } }) } })
     h.inject('sessionTitle', { sessionTitle: { rename: async () => { throw new Error('rename failed') } } })
     await expect(h.face.renameChildTitle('child-12', '标题')).resolves.toEqual({ ok: false, reason: 'rename failed' })
+    h.dispose()
+  })
+
+  it('childTitleOf：读活 Session 的标题快照（有标题返回标题，没快照返回空串）；探不到就 undefined', async () => {
+    const h = await titleHarness()
+    // 服务 / agents / get 都缺席 → 探不到。
+    expect(h.face.childTitleOf('child-12')).toBeUndefined()
+    const session = { id: 'session-child' }
+    h.inject('agents', { agents: { get: () => ({ session }) } })
+    // 服务在但没有 get（旧宿主）→ 探不到。
+    h.inject('sessionTitle', { sessionTitle: { rename: vi.fn() } })
+    expect(h.face.childTitleOf('child-12')).toBeUndefined()
+    // 有 get：没有快照 = 还没有标题（空串）；有快照 = 标题。
+    const get = vi.fn(() => undefined as { title?: unknown } | undefined)
+    h.inject('sessionTitle', { sessionTitle: { rename: vi.fn(), get } })
+    expect(h.face.childTitleOf('child-12')).toBe('')
+    get.mockReturnValue({ title: '执行者：改造登录模块' })
+    expect(h.face.childTitleOf('child-12')).toBe('执行者：改造登录模块')
+    // 会话不活 → 探不到。
+    h.inject('agents', { agents: { get: () => undefined } })
+    expect(h.face.childTitleOf('child-12')).toBeUndefined()
+    // get 抛错 → 探不到（不抛）。
+    h.inject('agents', { agents: { get: () => ({ session }) } })
+    h.inject('sessionTitle', { sessionTitle: { rename: vi.fn(), get: () => { throw new Error('boom') } } })
+    expect(h.face.childTitleOf('child-12')).toBeUndefined()
     h.dispose()
   })
 

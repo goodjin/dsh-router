@@ -145,6 +145,11 @@ export interface DispatchDeps {
   subagents?: SubagentsFace
   /** 新建子会话后设置固定标题（可选）。失败返回原因，不拦派发。 */
   renameChildTitle?: (childId: string, title: string) => Promise<ChildTitleRenameResult> | ChildTitleRenameResult
+  /**
+   * 子会话当前标题探针（continue 补默认标题前先看它有没有）：字符串 = 当前标题（空串 = 还没有标题）；
+   * undefined = 现在探不到（标题服务缺席 / 子会话没有活 Session）——continue 据此不动、不猜。
+   */
+  childTitleOf?: (childId: string) => Promise<string | undefined> | string | undefined
   /** 会话级规则快照服务（可选；真实装配必给）：启动前冻结子会话快照，撤销时删除。 */
   sessionRules?: Pick<SessionRulesService, 'freezeChild' | 'remove'>
   /** 本次 apply 的子会话候选游标。缺席时仍按序列传 agentOptions，只是不登记切换。 */
@@ -222,10 +227,25 @@ export type ChildTitleRenameResult =
   | { ok: true; title?: string }
   | { ok: false; reason: string }
 
-/** 派发结果的标题状态；未请求标题时整个字段不出现。 */
+/** 派发结果的标题状态；标题没写成（或没请求到）时才进 diagnostics.titleStatus。 */
 export type DispatchTitleStatus =
   | { requested: string; applied: true; title?: string }
   | { requested: string; applied: false; reason: string }
+
+/** 自动标题里任务摘要的最多字数（角色名另计；标题服务按自己的字节上限再截）。 */
+export const AUTO_CHILD_TITLE_MAX_CHARS = 40
+
+/**
+ * 子会话默认标题（派发 / 续派时自动写入）：`角色名：任务摘要` —— 摘要取任务文本开头
+ * AUTO_CHILD_TITLE_MAX_CHARS 个字、空白折叠成单空格。角色名或任务为空时退到另一方 / '子会话'。
+ * 为什么要有：子代理会话（origin=subagent）不会被宿主自动起标题，没有标题时侧栏只能显示「未命名」。
+ */
+export function autoChildTitle(roleName: string | undefined, task: string): string {
+  const brief = task.replace(/\s+/g, ' ').trim().slice(0, AUTO_CHILD_TITLE_MAX_CHARS).trim()
+  const role = (roleName ?? '').replace(/\s+/g, ' ').trim()
+  if (role === '') return brief !== '' ? brief : '子会话'
+  return brief === '' ? role : `${role}：${brief}`
+}
 
 /** 工具执行上下文的最小面（宿主 execute(args, exec) 的 exec）。 */
 interface DispatchExec {
@@ -411,7 +431,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         },
         title: {
           type: 'string',
-          description: '给新建子会话起的标题，去首尾空白后非空、最多 80 个 UTF-8 字节；设置后固定为子会话标题，不被自动生成覆盖。只在 spawn 生效，continue 不接受',
+          description: '给新建子会话起的标题，去首尾空白后非空、最多 80 个 UTF-8 字节；不传时自动起一个「角色名：任务摘要」的默认标题（最多 40 字摘要），续派时若子会话还没有标题也会补写一个。设置后固定为子会话标题，不被自动生成覆盖。只在 spawn 生效，continue 不接受',
         },
         provider: { type: 'string', description: '模型提供方 id（宿主模型目录里的提供方）；与 model 必须成对提供，只在 spawn 生效；与 models 互斥；不传则按 level 自动选' },
         model: { type: 'string', description: '模型 id（该提供方下的模型）；与 provider 必须成对提供，只在 spawn 生效；与 models 互斥；不传则按 level 自动选' },
@@ -708,6 +728,20 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           }
           // 给它发消息也算一次活动：名额看护据此判断「这个子会话还在动」。
           deps.slotKeeper?.markActive(childId)
+          // 续派时顺手补标题：老成员可能还没有标题（派发时宿主标题服务没写成）。先探当前标题——
+          // 已有就保留（不覆盖派发时写的标题或用户改名）；确认没有（空串）才写一个默认的
+          // 「角色名：本次要求摘要」。探不到（服务缺席 / 没活 Session）就不动；补写失败静默，
+          // 不影响已投递的消息。
+          try {
+            if (deps.childTitleOf !== undefined && deps.renameChildTitle !== undefined) {
+              const existing = await deps.childTitleOf(childId)
+              if (existing !== undefined && existing.trim() === '') {
+                await deps.renameChildTitle(childId, autoChildTitle(duty?.roleName ?? roleLabel, task))
+              }
+            }
+          } catch {
+            // 补标题只是顺手而为：失败不影响已投递的追加要求。
+          }
           return { ok: true, childId, taskId, messageId }
         } catch (error) {
           continueSlot?.release()
@@ -1142,21 +1176,25 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       }
       // 子会话已确认启动：把 childId 绑到并发名额上，后续 continue 据此识别「已活跃，不重复占用」。
       treeSlot?.bindChild(childId)
-      // 固定标题是派发后的可选增强：任何失败都只随结果说明，绝不丢掉已创建的子会话。
+      // 子会话标题：调用方显式传的 title 优先；没传就自动起一个「角色名：任务摘要」——
+      // 子代理会话不会被宿主自动起标题，不写它侧栏只能显示「未命名」。
+      // 写标题是派发后的可选增强：任何失败都只随结果说明（显式 title 失败进 diagnostics.titleStatus；
+      // 自动标题是顺手而为，失败静默不动），绝不丢掉已创建的子会话。
+      const childTitleText = requestedTitle ?? autoChildTitle(role.name, task)
       let titleStatus: DispatchTitleStatus | undefined
-      if (requestedTitle !== undefined) {
-        try {
-          if (deps.renameChildTitle === undefined) {
-            titleStatus = { requested: requestedTitle, applied: false, reason: '宿主会话标题服务不可用' }
-          } else {
-            const renamed = await deps.renameChildTitle(childId, requestedTitle)
-            titleStatus = renamed.ok
-              ? { requested: requestedTitle, applied: true, ...(typeof renamed.title === 'string' ? { title: renamed.title } : {}) }
-              : { requested: requestedTitle, applied: false, reason: renamed.reason }
+      try {
+        if (deps.renameChildTitle === undefined) {
+          if (requestedTitle !== undefined) titleStatus = { requested: childTitleText, applied: false, reason: '宿主会话标题服务不可用' }
+        } else {
+          const renamed = await deps.renameChildTitle(childId, childTitleText)
+          if (renamed.ok) {
+            if (requestedTitle !== undefined) titleStatus = { requested: childTitleText, applied: true, ...(typeof renamed.title === 'string' ? { title: renamed.title } : {}) }
+          } else if (requestedTitle !== undefined) {
+            titleStatus = { requested: childTitleText, applied: false, reason: renamed.reason }
           }
-        } catch (error) {
-          titleStatus = { requested: requestedTitle, applied: false, reason: error instanceof Error ? error.message : String(error) }
         }
+      } catch (error) {
+        if (requestedTitle !== undefined) titleStatus = { requested: childTitleText, applied: false, reason: error instanceof Error ? error.message : String(error) }
       }
       if (release !== undefined || treeSlot !== undefined) {
         const pending = startedActivation.result

@@ -6840,6 +6840,18 @@ function apply(ctx, rawConfig) {
 				};
 			}
 		},
+		childTitleOf: (childId) => {
+			if (sessionTitleFace === void 0 || typeof sessionTitleFace.get !== "function") return void 0;
+			const session = agentsFace?.get(childId)?.session;
+			if (session === void 0) return void 0;
+			try {
+				const snapshot = sessionTitleFace.get(session);
+				if (snapshot === void 0) return "";
+				return typeof snapshot.title === "string" ? snapshot.title : "";
+			} catch {
+				return;
+			}
+		},
 		modelCatalog: (() => {
 			const catalogFromSc = makeModelCatalogAccessor(() => {
 				if (scFace !== void 0) return scFace;

@@ -251,6 +251,8 @@ export function buildCollaborationTools(deps: {
   subagents?: SubagentsFace
   /** 新建子会话后设置固定标题（可选）；失败只说明原因，不拦派发。 */
   renameChildTitle?: DispatchDeps['renameChildTitle']
+  /** 子会话当前标题探针（continue 补默认标题前先看它有没有）。 */
+  childTitleOf?: DispatchDeps['childTitleOf']
   /** 会话级规则快照服务（可选；派发/分流写快照、角色保存后同步重读角色目录）。 */
   sessionRules?: Pick<SessionRulesService, 'freezeChild' | 'freezeRoot' | 'remove' | 'refreshRoleCatalog'>
   /** 宿主 tokenMeter 取用器（可选；router_compact 缩减估算优先用它）。 */
@@ -306,6 +308,7 @@ export function buildCollaborationTools(deps: {
       roles,
       subagents: deps.subagents,
       renameChildTitle: deps.renameChildTitle,
+      childTitleOf: deps.childTitleOf,
       sessionRules: deps.sessionRules,
       childModelRuns: deps.childModelRuns,
       roleDuties: deps.roleDuties,

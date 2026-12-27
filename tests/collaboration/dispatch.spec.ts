@@ -20,7 +20,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 
-import { buildDispatchTool, composeDispatchInstruction, DISPATCH_LEVELS, LEVEL_FALLBACK_MARKER, type SubagentsFace } from '../../src/collaboration/dispatch.ts'
+import { AUTO_CHILD_TITLE_MAX_CHARS, autoChildTitle, buildDispatchTool, composeDispatchInstruction, DISPATCH_LEVELS, LEVEL_FALLBACK_MARKER, type SubagentsFace } from '../../src/collaboration/dispatch.ts'
 import type { ToolDefinition } from '../../src/collaboration/tools.ts'
 import { createRecordStore } from '../../src/collaboration/records.ts'
 import { createRoleStore } from '../../src/collaboration/roles.ts'
@@ -2144,15 +2144,132 @@ describe('dispatch_title — 新建子会话固定标题', () => {
     expect(result.diagnostics?.titleStatus?.reason).toContain('标题服务不可用')
   })
 
-  it('不传 title：不调用 rename，返回里没有 titleStatus', async () => {
+  it('不传 title：自动写入「角色名：任务摘要」默认标题，返回里没有 titleStatus', async () => {
     const { records, roles } = await makeDeps()
     await roles.save({ name: '执行者', description: '职责' })
-    const sub = fakeSubagents('child-no-title')
+    const sub = fakeSubagents('child-auto-title')
     const renameChildTitle = vi.fn(async () => ({ ok: true as const }))
     const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog(), renameChildTitle })
-    const result = (await run(tool, BASE_ARGS)) as Record<string, unknown>
-    expect(renameChildTitle).not.toHaveBeenCalled()
+    const result = (await run(tool, { ...BASE_ARGS, task: '  改造登录模块\n\n拆成三步：\n1. 读代码\n2. 改实现  ' })) as Record<string, unknown>
+    // 空白折叠成单空格、开头 40 字以内；角色名在前。
+    expect(renameChildTitle).toHaveBeenCalledWith('child-auto-title', '执行者：改造登录模块 拆成三步： 1. 读代码 2. 改实现')
     expect(result).not.toHaveProperty('diagnostics')
+  })
+
+  it('autoChildTitle：空白折叠、摘要最多 40 字；角色或任务为空时退到另一方', () => {
+    expect(autoChildTitle('执行者', '  第一行\n\n第二行   第三行 ')).toBe('执行者：第一行 第二行 第三行')
+    const long = '很长的任务'.repeat(20)
+    expect(autoChildTitle('评审员', long)).toBe(`评审员：${long.slice(0, AUTO_CHILD_TITLE_MAX_CHARS)}`)
+    expect(autoChildTitle('', '只有任务')).toBe('只有任务')
+    expect(autoChildTitle('执行者', '   ')).toBe('执行者')
+    expect(autoChildTitle(undefined, '')).toBe('子会话')
+  })
+
+  it('自动标题失败（rename 抛错 / 服务缺失）：派发仍成功，结果不报 titleStatus（只有显式 title 才报）', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '职责' })
+    const sub = fakeSubagents('child-auto-fail')
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      subagents: sub.face,
+      modelCatalog: dispatchableCatalog(),
+      renameChildTitle: async () => { throw new Error('boom') },
+    })
+    const result = (await run(tool, BASE_ARGS)) as Record<string, unknown>
+    expect(result.ok).toBe(true)
+    expect(result.childId).toBe('child-auto-fail')
+    expect(result).not.toHaveProperty('diagnostics')
+
+    const noService = buildDispatchTool({ records, roles, subagents: fakeSubagents('child-auto-nosvc').face, modelCatalog: dispatchableCatalog() })
+    const r2 = (await run(noService, BASE_ARGS)) as Record<string, unknown>
+    expect(r2.ok).toBe(true)
+    expect(r2).not.toHaveProperty('diagnostics')
+  })
+
+  it('continue：子会话还没有标题（探到空串）→ 顺手补写「角色名：本次要求摘要」默认标题', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '职责' })
+    const taskId = await makeTask(records)
+    await records.create('root-1', {
+      kind: 'assignment',
+      taskId,
+      title: '已有分工',
+      body: '分工',
+      sessions: [{ sessionId: 'child-untitled', label: '执行者' }],
+    })
+    const sendMessage = vi.fn(async () => 'msg-untitled')
+    const renameChildTitle = vi.fn(async () => ({ ok: true as const }))
+    const childTitleOf = vi.fn(() => '')
+    const tool = buildDispatchTool({
+      records,
+      roles,
+      subagents: { startActivation: vi.fn(), sendMessage },
+      modelCatalog: dispatchableCatalog(),
+      renameChildTitle,
+      childTitleOf,
+    })
+    const result = (await run(tool, {
+      ...BASE_ARGS, mode: 'continue', expectedChildId: 'child-untitled', task: '把登录页样式改成暗色\n并补测试',
+    })) as Record<string, unknown>
+    expect(result).toMatchObject({ ok: true, childId: 'child-untitled', taskId, messageId: 'msg-untitled' })
+    expect(childTitleOf).toHaveBeenCalledWith('child-untitled')
+    expect(renameChildTitle).toHaveBeenCalledWith('child-untitled', '执行者：把登录页样式改成暗色 并补测试')
+    expect(result).not.toHaveProperty('diagnostics')
+  })
+
+  it('continue：子会话已有标题 → 保留原标题不覆盖；探不到 / 补写失败也不拦投递', async () => {
+    const { records, roles } = await makeDeps()
+    await roles.save({ name: '执行者', description: '职责' })
+    const taskId = await makeTask(records)
+    await records.create('root-1', {
+      kind: 'assignment',
+      taskId,
+      title: '已有分工',
+      body: '分工',
+      sessions: [{ sessionId: 'child-titled', label: '执行者' }],
+    })
+    const sendMessage = vi.fn(async () => 'msg-1')
+    const renameChildTitle = vi.fn(async () => ({ ok: true as const }))
+
+    // 已有标题：不调用 rename。
+    const titled = buildDispatchTool({
+      records,
+      roles,
+      subagents: { startActivation: vi.fn(), sendMessage },
+      modelCatalog: dispatchableCatalog(),
+      renameChildTitle,
+      childTitleOf: () => '已经有的标题',
+    })
+    const r1 = (await run(titled, { ...BASE_ARGS, mode: 'continue', expectedChildId: 'child-titled', task: '追加要求' })) as Record<string, unknown>
+    expect(r1).toMatchObject({ ok: true, messageId: 'msg-1' })
+    expect(renameChildTitle).not.toHaveBeenCalled()
+
+    // 探不到（undefined）：不动标题。
+    const unknown = buildDispatchTool({
+      records,
+      roles,
+      subagents: { startActivation: vi.fn(), sendMessage },
+      modelCatalog: dispatchableCatalog(),
+      renameChildTitle,
+      childTitleOf: () => undefined,
+    })
+    const r2 = (await run(unknown, { ...BASE_ARGS, mode: 'continue', expectedChildId: 'child-titled', task: '追加要求' })) as Record<string, unknown>
+    expect(r2).toMatchObject({ ok: true, messageId: 'msg-1' })
+    expect(renameChildTitle).not.toHaveBeenCalled()
+
+    // 探到了但没有标题、补写却抛错：消息照常投递，不报错。
+    const failing = buildDispatchTool({
+      records,
+      roles,
+      subagents: { startActivation: vi.fn(), sendMessage },
+      modelCatalog: dispatchableCatalog(),
+      renameChildTitle: async () => { throw new Error('title offline') },
+      childTitleOf: () => '',
+    })
+    const r3 = (await run(failing, { ...BASE_ARGS, mode: 'continue', expectedChildId: 'child-titled', task: '追加要求' })) as Record<string, unknown>
+    expect(r3).toMatchObject({ ok: true, childId: 'child-titled', taskId, messageId: 'msg-1' })
+    expect(sendMessage).toHaveBeenCalledTimes(3)
   })
 
   it('空标题、非字符串与超过 80 UTF-8 字节：创建子会话前拒绝', async () => {
