@@ -3,8 +3,10 @@
  *
  * 模型传：角色名、任务内容、派发方式（spawn 轻装新建 / continue 向既有子会话追加）、
  * 归属任务（可选）。子会话的背景由任务说明、交接单与工作记录传递（子会话自己读记录），
- * 不靠继承 Router 的对话历史；派发时另有一段**共享任务背景**放在初始指令最前面——取自任务树
- * 顶层任务的标题与完整说明，同一任务树的成员逐字节一致（见 resolveTaskBackground）。
+ * 不靠继承 Router 的对话历史；派发时另有一段**共享任务背景**写进子会话的规则快照（系统提示词）
+ * 的共享头之后、当前会话 ID 之前——取自任务树顶层任务的标题与完整说明，同一任务树的成员逐字节
+ * 一致（见 resolveTaskBackground）。放在系统提示词的共享前缀里，兄弟会话的前缀缓存才能共用这段背景；
+ * 初始指令不再重复带它。
  * 职责注入由代码完成——读角色 md，把**职责注入子会话的系统提示词**
  * （上下文行按会话贡献，见 role-duty.ts；初始指令里不再带角色名与职责正文）、经宿主
  * subagents 服务创建子会话（完成通知 delivery:'parent' 由服务包办）、再自动登记一条分工
@@ -278,8 +280,9 @@ export const TASK_BACKGROUND_HEADING = '## 任务背景（所有团队成员共�
 /**
  * 拼装共享任务背景块（纯函数）：任务树顶层任务的标题 + 完整说明。
  *
- * 同一任务树的成员拿到的是同一段文字（逐字一致）——它放在初始指令最前面，就是所有成员
- * 共享的那块前缀。背景来自顶层任务记录（见 resolveTaskBackground），不是调用方临场拼的。
+ * 同一任务树的成员拿到的是同一段文字（逐字一致）——它写进子会话规则快照的共享头之后、
+ * 当前会话 ID 之前，同任务树的子会话前缀到这里逐字节一致，兄弟会话的前缀缓存共用这一段。
+ * 背景来自顶层任务记录（见 resolveTaskBackground），不是调用方临场拼的。
  */
 export function formatTaskBackground(input: { taskId: string; title: string; body: string }): string {
   const body = input.body.trim()
@@ -324,20 +327,16 @@ export async function resolveTaskBackground(
 }
 
 /**
- * 拼装给子会话的初始指令：共享任务背景（可选，最前）+ 公共段（纯函数）。
+ * 拼装给子会话的初始指令：公共段（纯函数）。
  *
  * 方案 B 起职责只进子会话的规则快照（系统提示词唯一 complete 段），初始指令不再附职责正文
- * 尾巴；公共段仍包含任务、任务/根会话与报告链要点，同一任务派出的子会话逐字节一致。
+ * 尾巴；共享任务背景也写进那份规则快照（共享头之后、当前会话 ID 之前，见 formatTaskBackground），
+ * 初始指令不再带它。公共段只含任务、任务/根会话与报告链要点。
  */
 export function composeDispatchInstruction(input: {
   task: string
   taskId: string
   rootSessionId: string
-  /**
-   * 共享任务背景块（任务树顶层任务的标题 + 完整说明）。给了就放在最前面；不给就没有这一段。
-   * 纯函数：这段文本由调用方从工作记录读好后传入（读记录不在这里做）。
-   */
-  sharedBackground?: string
 }): string {
   const lines = [
     '本次任务：',
@@ -349,10 +348,7 @@ export function composeDispatchInstruction(input: {
     '工作资料用记录工具保存（task/assignment/report/summary）；进度、问题与结果按报告链报给上级（worker→Router→用户）。',
     '完成后保存报告记录（标注工作标签），并把结果与产物位置写清楚；不要等待额外系统确认。',
   ]
-  const head: string[] = []
-  const background = input.sharedBackground?.trim() ?? ''
-  if (background !== '') head.push(background, '')
-  return [...head, ...lines].join('\n')
+  return lines.join('\n')
 }
 
 /** 职责要点：职责正文第一段压成一行，超长截断（Agent Society roleDutySummary 同款口径）。 */
@@ -400,7 +396,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
   return {
     name: 'router_dispatch',
     description:
-      '按角色派发子会话（职责由代码注入子会话系统提示词，task 里不重复角色职责；初始指令自动带顶层任务背景块），成功后自动登记 assignment 分工记录。' +
+      '按角色派发子会话（职责与顶层任务背景块由代码注入子会话系统提示词规则快照，task 里不重复角色职责），成功后自动登记 assignment 分工记录。' +
       '任务归属：传 taskId 挂在该任务下；省略 taskId 自动新建任务（taskTitle 必填，可选 parentTaskId）。' +
       '模型选择三选一（只在 spawn 生效，continue 不改模型）：level 按能力级别自动选并组回退链（默认 medium，无路由模型退中档）；显式指定 provider+model 成对首项；显式模型列表 models（{provider,model} 数组）按权重选首项、其余依次回退（失败只在列表内回退）。' +
       '不传 provider/model/models 时按 level 自动选；与既有分工续接用 continue 模式。',
@@ -1015,10 +1011,11 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       const duties = deps.roleDuties
       const duty = { roleName: role.name, description: role.description.trim() }
       // 共享任务背景：从任务树顶层任务读（同树逐字节一致）。读不到就整段省略，不阻断派发。
+      // 它写进子会话规则快照（系统提示词）的共享头之后、当前会话 ID 之前，初始指令不再带它。
       const sharedBackground = await resolveTaskBackground(deps.records, rootSessionId, taskId)
-      // 分工记录正文与子会话初始指令都是公共段（共享背景在前），不再附职责正文尾巴。
+      // 分工记录正文与子会话初始指令都是公共段，不再附职责正文尾巴。
       const briefing = composeDispatchInstruction({ task, taskId, rootSessionId })
-      const instruction = composeDispatchInstruction({ task, taskId, rootSessionId, sharedBackground })
+      const instruction = composeDispatchInstruction({ task, taskId, rootSessionId })
       // 创建子会话；失败原样上抛（不落记录，也不替剩下的候选再循环创建）。
       // signal 必传：宿主 startActivation 会 spec.signal.throwIfAborted()，缺席即 TypeError。
       // 序列为空时 request 不出现 agentOptions 键（D6，保持今天的调用形状）。
@@ -1103,6 +1100,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
             taskId,
             roleName: role.name,
             description: duty.description,
+            ...(sharedBackground === undefined ? {} : { sharedBackground }),
           })
           if (!frozen.ok) {
             releaseAll()

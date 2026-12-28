@@ -26,7 +26,7 @@ import type { CollaborationLlm } from './collaboration/routes.ts'
 import { shuffleCandidates } from './collaboration/role-models.ts'
 import { createRoleCatalogCache, seedPresetRoles } from './collaboration/roles.ts'
 import { createRoleDutyService, type RoleDutyService } from './collaboration/role-duty.ts'
-import { createRouterPromptService, replaceLegacyFocusSection, replaceLegacyActiveTaskSection, type RouterPromptService } from './collaboration/router-prompt.ts'
+import { createRouterPromptService, replaceLegacyFocusSection, replaceLegacyActiveTaskSection, replaceLegacyTaskBackgroundNote, type RouterPromptService } from './collaboration/router-prompt.ts'
 import { createSessionRulesService, type SessionRulesService } from './collaboration/session-rules.ts'
 import { createPrefixStatsService, type PrefixStatsService } from './collaboration/prefix-stats.ts'
 import {
@@ -37,7 +37,7 @@ import {
 } from './collaboration/model-switch.ts'
 import type { BreakerTable } from './collaboration/circuit-breaker.ts'
 import type { ModelCatalogFace, ModelCatalogLookup } from './collaboration/reasoning-effort.ts'
-import type { ChildTitleRenameResult } from './collaboration/dispatch.ts'
+import { resolveTaskBackground, type ChildTitleRenameResult } from './collaboration/dispatch.ts'
 import { buildCatalogFromLlm, type ModelCatalogReaderFace, type ModelListedLlm } from './collaboration/model-catalog.ts'
 import { createModelWeightsStore } from './collaboration/model-weights.ts'
 import { createSlotKeeper, SLOT_SWEEP_INTERVAL_MS } from './collaboration/slot-keeper.ts'
@@ -260,6 +260,8 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
           }
         }
       } catch { /* 父会话只是快照里的可选信息，读不到就不写。 */ }
+      // 刷新子会话快照也带上任务树共享背景（读不到就不带）；与派发时同一来源（顶层任务记录）。
+      const sharedBackground = await resolveTaskBackground(runtime.records, binding.rootSessionId, binding.taskId)
       return {
         sessionId,
         rootSessionId: binding.rootSessionId,
@@ -267,6 +269,7 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
         taskId: binding.taskId,
         roleName: duty.roleName,
         description: duty.description,
+        ...(sharedBackground === undefined ? {} : { sharedBackground }),
       }
     },
   })
@@ -438,7 +441,7 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
   // Router 手册固定名文件（collaboration/prompts/router.md）：缺失才种内置默认，
   // 已存在（哪怕用户改过）永不覆盖。fire-and-forget 必须就地兜底（宿主把未捕获
   // rejection 当致命错误）；失败只告警，不挡装载。
-  // 种入 → 旧「聚焦」整节替换 → 旧「活跃任务每步注入」整段替换 → 最后读盘刷新缓存；
+  // 种入 → 旧「聚焦」整节替换 → 旧「活跃任务每步注入」整段替换 → 旧「共享任务背景在初始指令」说明行替换 → 最后读盘刷新缓存；
   // 全部结束后才标记这一路就绪（失败也在 finally 读盘并标记，避免门槛永远卡住）。
   void (async () => {
     try {
@@ -459,6 +462,12 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
         console.log('[dsh-router] router prompt legacy active-task section replaced')
       } else if (active.warning !== undefined) {
         console.warn(`[dsh-router] router prompt ${active.warning}`)
+      }
+      const background = await replaceLegacyTaskBackgroundNote(runtime.dataDir)
+      if (background.replaced) {
+        console.log('[dsh-router] router prompt legacy task-background note replaced')
+      } else if (background.warning !== undefined) {
+        console.warn(`[dsh-router] router prompt ${background.warning}`)
       }
     } catch (error) {
       console.warn('[dsh-router] router prompt setup failed:', error instanceof Error ? error.message : String(error))
