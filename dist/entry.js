@@ -2450,6 +2450,8 @@ function createRoleDutyService(deps) {
 */
 /** 预设 persona 的兜底人设：一句中性身份，不承载协作规则。 */
 const personaPrompt = ["你是 DSH Router 协作环境中的一个会话：协作规则在本会话开始时已固定注入系统提示词（根会话得到 Router 手册，子会话得到自己的角色与职责），按注入的规则行事。"].join("\n");
+/** 共享任务背景放置位置的手册说明行（派发与通知协议里的一条；旧版说明由 router-prompt.ts 一次性替换）。 */
+const TASK_BACKGROUND_NOTE = "- 派发时子会话的系统提示词规则快照会自动带一段「## 任务背景（所有团队成员共享）」（放在共享规则之后、当前会话 ID 之前，同一任务树的成员逐字节一致，跨会话前缀缓存能共用这一段）：内容取自任务树顶层任务（沿 parentRecordId 上溯到没有父任务的那条）的标题与完整说明。你不用在派发内容里重复抄背景；读不到顶层任务时这一段被省略，不影响派发；";
 /** Router 手册默认文本（Router 视角）。种文件与读失败兜底都用这一份。 */
 const routerPrompt = [
 	"你是轻量团队协作中的 Router 主会话——本会话直接担任主管：与用户交流、理解需求、组队、派发、",
@@ -2487,7 +2489,7 @@ const routerPrompt = [
 	"- 先用 router_record_create 建主任务说明（task），再用 router_dispatch 按角色派发：职责说明由代码从角色库读取并注入子会话的系统提示词（不在初始指令里），分工记录自动登记（关联子会话、待处理标签）；",
 	"- 归属任务两种给法：给 taskId 就在该任务下派发（一个任务可以挂多个子会话）；省略 taskId 就自动新建一条任务（taskTitle 必填；parentTaskId 可选，通常传主任务，新任务作为它的子任务）。想「一个子会话一条任务」就省略 taskId，想「一个需求多条分工共用一条任务」就给 taskId；",
 	"- 派发方式只有两种：spawn（轻装新建，任务说明材料自足，子会话不继承你的对话历史——子会话的背景由任务说明、交接单与工作记录传递，子会话自己读记录）与 continue（向既有子会话追加要求，见下）；",
-	"- 派发时子会话的初始指令最前面会自动带一段「## 任务背景（所有团队成员共享）」：内容取自任务树顶层任务（沿 parentRecordId 上溯到没有父任务的那条）的标题与完整说明，同一任务树派出的成员拿到的是同一段文字（逐字一致）。你不用在派发内容里重复抄背景；读不到顶层任务时这一段被省略，不影响派发；",
+	TASK_BACKGROUND_NOTE,
 	"- 追加或修改需求时，先用 router_record_list(taskId=归属任务, kind=assignment) 查出该任务下登记的子会话（assignment.sessions），再用 router_dispatch(mode=continue, expectedChildId=那个子会话) 投递；continue 会把追加要求自动拼进该任务的描述，任务描述始终是「现在要做什么」的权威来源，不要再手动重复更新；",
 	"- 成员把进度/问题/结果用 send_message 报给 Router，Router 把需用户决定的事项交给用户；",
 	"- list_agents 仅供查看其工具说明支持的成员。Router 向成员转达用户决定、澄清或追加需求一律走上面的 continue 只投递模式；",
@@ -2802,6 +2804,40 @@ async function replaceLegacyActiveTaskSection(dataDir, defaultText = routerPromp
 	if (raw.includes(LEGACY_ACTIVE_TASK_START_MARK)) return {
 		replaced: false,
 		warning: "Router 手册「活跃任务每步注入」一段被改过，本次未替换，请对照内置默认手动更新"
+	};
+	return { replaced: false };
+}
+/**
+* 旧版手册里「共享任务背景写在初始指令最前面」的那条说明行（2026-12-28 之前的内置默认；
+* 当时背景确实在初始指令里，之后写进子会话系统提示词规则快照的共享头之后）。
+*/
+const LEGACY_BACKGROUND_NOTE = "- 派发时子会话的初始指令最前面会自动带一段「## 任务背景（所有团队成员共享）」：内容取自任务树顶层任务（沿 parentRecordId 上溯到没有父任务的那条）的标题与完整说明，同一任务树派出的成员拿到的是同一段文字（逐字一致）。你不用在派发内容里重复抄背景；读不到顶层任务时这一段被省略，不影响派发；";
+/** 新说明行的识别前缀（从内置默认或传入 defaultText 里取整行，避免抄两份漂移）。 */
+const BACKGROUND_NOTE_PREFIX = "- 派发时子会话的系统提示词规则快照会自动带一段";
+/**
+* 启动时一次性替换旧「共享任务背景在初始指令最前面」说明行（2026-12-28）：
+* - 旧行整行逐字命中 → 换成内置默认里的新说明行（其余字节一个不动）；
+* - 旧句还在但整行被改过 → 不改文件，warning 请人对照新默认手工改；
+* - 文件里已经没有旧句（已是新句 / 用户删了）→ 不动、不报警。
+*/
+async function replaceLegacyTaskBackgroundNote(dataDir, defaultText = routerPrompt) {
+	let raw;
+	try {
+		raw = await readFile(routerPromptPath(dataDir), "utf8");
+	} catch (error) {
+		if (isErrno(error, "ENOENT")) return { replaced: false };
+		console.warn(`[dsh-router] 读取 Router 手册失败，本次未做「共享任务背景」说明替换（不改盘）：${errorText$1(error)}`);
+		return { replaced: false };
+	}
+	const newLine = defaultText.split("\n").find((line) => line.startsWith(BACKGROUND_NOTE_PREFIX));
+	if (newLine !== void 0 && raw.includes(newLine)) return { replaced: false };
+	if (raw.includes(LEGACY_BACKGROUND_NOTE) && newLine !== void 0) {
+		await saveRouterPrompt(dataDir, raw.replace(LEGACY_BACKGROUND_NOTE, newLine));
+		return { replaced: true };
+	}
+	if (raw.includes("派发时子会话的初始指令最前面会自动带一段")) return {
+		replaced: false,
+		warning: "Router 手册「共享任务背景」说明被改过，本次未替换，请对照内置默认手动更新"
 	};
 	return { replaced: false };
 }
@@ -3947,6 +3983,53 @@ function createActiveDescendantGate() {
 *  0.2.1 与 0.2.2 皆然），缺 signal 直接 TypeError。优先用调用方 turn 的 exec.signal；
 *  缺席时兜底插件级 controller（同 agent-kernel D2），保证任何宿主下都传真实 AbortSignal。 */
 const dispatchLifetime = new AbortController();
+/** 共享任务背景块的标题（所有团队成员共享的那一段）。 */
+const TASK_BACKGROUND_HEADING = "## 任务背景（所有团队成员共享）";
+/**
+* 拼装共享任务背景块（纯函数）：任务树顶层任务的标题 + 完整说明。
+*
+* 同一任务树的成员拿到的是同一段文字（逐字一致）——它写进子会话规则快照的共享头之后、
+* 当前会话 ID 之前，同任务树的子会话前缀到这里逐字节一致，兄弟会话的前缀缓存共用这一段。
+* 背景来自顶层任务记录（见 resolveTaskBackground），不是调用方临场拼的。
+*/
+function formatTaskBackground(input) {
+	const body = input.body.trim();
+	return [
+		TASK_BACKGROUND_HEADING,
+		"这是本任务树共享的任务背景：同一任务树的成员拿到的是同一段文字（逐字一致）。先看它，再看你要做的这一件。",
+		`顶层任务：${input.title}（taskId：${input.taskId}）`,
+		"顶层任务说明（完整）：",
+		body === "" ? "（无描述）" : body
+	].join("\n");
+}
+/**
+* 沿 parentRecordId 上溯到任务树的顶层任务（parentRecordId 为空的那条），读它的标题与完整说明。
+*
+* 读不到（记录缺失、坏盘、层级成环）→ 返回 undefined（省略该块，不阻断派发）。
+* 任务的父只能是另一个任务（records.ts 的 create 校验），所以上溯路径上的每一跳都是任务记录。
+*/
+async function resolveTaskBackground(records, rootSessionId, taskId) {
+	const seen = /* @__PURE__ */ new Set();
+	let current = taskId;
+	for (;;) {
+		if (seen.has(current)) return void 0;
+		seen.add(current);
+		let record;
+		try {
+			record = (await records.read(rootSessionId, current, current)).record;
+		} catch {
+			return;
+		}
+		if (record.kind !== "task") return void 0;
+		const parent = record.parentRecordId;
+		if (parent === void 0) return formatTaskBackground({
+			taskId: current,
+			title: record.title,
+			body: record.body
+		});
+		current = parent;
+	}
+}
 
 //#endregion
 //#region src/collaboration/tools.ts
@@ -4180,11 +4263,11 @@ function buildCollaborationContext(input) {
 		"所有工作记录与角色模板都存在该目录下的 JSON 文件里，文件是唯一事实源。",
 		"",
 		"可用的协作工具（共 " + String(COLLABORATION_TOOL_NAMES.length) + " 个）：" + toolList,
-		"记录种类：task（任务说明）、assignment（分工记录）、report（工作报告）、summary（汇总报告）。",
-		"",
-		"当前会话 ID：" + sessionId,
-		...renderRootSessionInfo(input)
+		"记录种类：task（任务说明）、assignment（分工记录）、report（工作报告）、summary（汇总报告）。"
 	];
+	const sharedBackground = isChild ? input.sharedBackground?.trim() ?? "" : "";
+	if (sharedBackground !== "") lines.push("", sharedBackground);
+	lines.push("", "当前会话 ID：" + sessionId, ...renderRootSessionInfo(input));
 	if (isChild) lines.push("", ...renderRoleSection(input), ...renderChildProtocol(input));
 	else lines.push("", ...renderRoleSection(input), RULES_TOOL_USAGE_HEADING, RULES_TOOL_USAGE_LINES);
 	while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
@@ -4541,7 +4624,8 @@ function createSessionRulesService(deps) {
 			duty: {
 				roleName: input.roleName,
 				description: input.description
-			}
+			},
+			...input.sharedBackground === void 0 ? {} : { sharedBackground: input.sharedBackground }
 		});
 		return makeRulesFile({
 			sessionId: input.sessionId,
@@ -6802,13 +6886,15 @@ function apply(ctx, rawConfig) {
 					}
 				}
 			} catch {}
+			const sharedBackground = await resolveTaskBackground(runtime.records, binding.rootSessionId, binding.taskId);
 			return {
 				sessionId,
 				rootSessionId: binding.rootSessionId,
 				...parentSessionId === void 0 ? {} : { parentSessionId },
 				taskId: binding.taskId,
 				roleName: duty.roleName,
-				description: duty.description
+				description: duty.description,
+				...sharedBackground === void 0 ? {} : { sharedBackground }
 			};
 		}
 	});
@@ -6947,6 +7033,9 @@ function apply(ctx, rawConfig) {
 			const active = await replaceLegacyActiveTaskSection(runtime.dataDir);
 			if (active.replaced) console.log("[dsh-router] router prompt legacy active-task section replaced");
 			else if (active.warning !== void 0) console.warn(`[dsh-router] router prompt ${active.warning}`);
+			const background = await replaceLegacyTaskBackgroundNote(runtime.dataDir);
+			if (background.replaced) console.log("[dsh-router] router prompt legacy task-background note replaced");
+			else if (background.warning !== void 0) console.warn(`[dsh-router] router prompt ${background.warning}`);
 		} catch (error) {
 			console.warn("[dsh-router] router prompt setup failed:", error instanceof Error ? error.message : String(error));
 		} finally {
