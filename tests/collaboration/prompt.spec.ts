@@ -40,6 +40,10 @@ describe('routerPrompt — Router 视角的手册文本', () => {
     expect(routerPrompt).toContain('子会话的背景由任务说明、交接单与工作记录传递')
     expect(routerPrompt).not.toContain('新建模式（spawn / fork）')
     expect(routerPrompt).toContain('只在 spawn 生效')
+    // 共享任务背景写进子会话的系统提示词规则快照（共享头之后、当前会话 ID 之前），不再放在初始指令里。
+    expect(routerPrompt).toContain('系统提示词规则快照会自动带一段')
+    expect(routerPrompt).toContain('当前会话 ID 之前')
+    expect(routerPrompt).not.toContain('初始指令最前面会自动带一段')
   })
 
   it('分工衔接参考小节：角色分类（适合承接上游上下文 / 需要独立视角 / 其余由 Router 判断）齐全', () => {

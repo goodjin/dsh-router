@@ -188,7 +188,7 @@ describe('dispatch_composes_duty — 代码拼装初始指令（公共段 + 末�
     expect(text).toContain('你的角色与职责')
   })
 
-  it('不再有职责正文尾巴：初始指令只剩共享背景（可选）+ 公共段', () => {
+  it('不再有职责正文尾巴：初始指令只剩公共段（共享背景与职责都在系统提示词快照里）', () => {
     const input = { task: '改造登录模块', taskId: 'task-1', rootSessionId: 'root-1' }
     const text = composeDispatchInstruction(input)
     expect(text.startsWith('本次任务：')).toBe(true)

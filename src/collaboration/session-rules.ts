@@ -87,6 +87,12 @@ export interface ChildSnapshotInput {
   taskId: string
   roleName: string
   description: string
+  /**
+   * 任务树共享任务背景块（可选；派发时或刷新时从顶层任务记录读出，已拼好的文本）。
+   * 写进子会话快照的共享头之后、当前会话 ID 之前：同一任务树的子会话前缀到这里逐字节一致，
+   * 兄弟会话的前缀缓存能共用这段背景。读不到（缺省）就不渲染这一段。
+   */
+  sharedBackground?: string
 }
 
 export interface SessionRulesFreezeResult {
@@ -467,6 +473,7 @@ export function createSessionRulesService(deps: SessionRulesDeps): SessionRulesS
       parentSessionId: input.parentSessionId,
       taskId: input.taskId,
       duty: { roleName: input.roleName, description: input.description },
+      ...(input.sharedBackground === undefined ? {} : { sharedBackground: input.sharedBackground }),
     })
     return makeRulesFile({
       sessionId: input.sessionId,
@@ -692,7 +699,8 @@ export function createSessionRulesService(deps: SessionRulesDeps): SessionRulesS
 
   async function freezeChild(input: ChildSnapshotInput): Promise<SessionRulesFreezeResult> {
     if (!isValidSessionId(input.sessionId)) return { ok: false, message: 'sessionId 非法' }
-    // 子会话快照只含本次职责/绑定，不依赖角色目录与手册缓存，启动初始化期间也可安全冻结。
+    // 子会话快照只含本次职责/绑定与任务树共享背景（派发时读出），不依赖角色目录与手册缓存，
+    // 启动初始化期间也可安全冻结。
     return enqueueWrite(input.sessionId, async () => {
       try {
         const file = buildChildFile(input)

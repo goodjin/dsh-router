@@ -25,6 +25,10 @@ export const personaPrompt = [
   '你是 DSH Router 协作环境中的一个会话：协作规则在本会话开始时已固定注入系统提示词（根会话得到 Router 手册，子会话得到自己的角色与职责），按注入的规则行事。',
 ].join('\n')
 
+/** 共享任务背景放置位置的手册说明行（派发与通知协议里的一条；旧版说明由 router-prompt.ts 一次性替换）。 */
+export const TASK_BACKGROUND_NOTE =
+  '- 派发时子会话的系统提示词规则快照会自动带一段「## 任务背景（所有团队成员共享）」（放在共享规则之后、当前会话 ID 之前，同一任务树的成员逐字节一致，跨会话前缀缓存能共用这一段）：内容取自任务树顶层任务（沿 parentRecordId 上溯到没有父任务的那条）的标题与完整说明。你不用在派发内容里重复抄背景；读不到顶层任务时这一段被省略，不影响派发；'
+
 /** Router 手册默认文本（Router 视角）。种文件与读失败兜底都用这一份。 */
 export const routerPrompt = [
   '你是轻量团队协作中的 Router 主会话——本会话直接担任主管：与用户交流、理解需求、组队、派发、',
@@ -62,7 +66,7 @@ export const routerPrompt = [
   '- 先用 router_record_create 建主任务说明（task），再用 router_dispatch 按角色派发：职责说明由代码从角色库读取并注入子会话的系统提示词（不在初始指令里），分工记录自动登记（关联子会话、待处理标签）；',
   '- 归属任务两种给法：给 taskId 就在该任务下派发（一个任务可以挂多个子会话）；省略 taskId 就自动新建一条任务（taskTitle 必填；parentTaskId 可选，通常传主任务，新任务作为它的子任务）。想「一个子会话一条任务」就省略 taskId，想「一个需求多条分工共用一条任务」就给 taskId；',
   '- 派发方式只有两种：spawn（轻装新建，任务说明材料自足，子会话不继承你的对话历史——子会话的背景由任务说明、交接单与工作记录传递，子会话自己读记录）与 continue（向既有子会话追加要求，见下）；',
-  '- 派发时子会话的初始指令最前面会自动带一段「## 任务背景（所有团队成员共享）」：内容取自任务树顶层任务（沿 parentRecordId 上溯到没有父任务的那条）的标题与完整说明，同一任务树派出的成员拿到的是同一段文字（逐字一致）。你不用在派发内容里重复抄背景；读不到顶层任务时这一段被省略，不影响派发；',
+  TASK_BACKGROUND_NOTE,
   '- 追加或修改需求时，先用 router_record_list(taskId=归属任务, kind=assignment) 查出该任务下登记的子会话（assignment.sessions），再用 router_dispatch(mode=continue, expectedChildId=那个子会话) 投递；continue 会把追加要求自动拼进该任务的描述，任务描述始终是「现在要做什么」的权威来源，不要再手动重复更新；',
   '- 成员把进度/问题/结果用 send_message 报给 Router，Router 把需用户决定的事项交给用户；',
   '- list_agents 仅供查看其工具说明支持的成员。Router 向成员转达用户决定、澄清或追加需求一律走上面的 continue 只投递模式；',

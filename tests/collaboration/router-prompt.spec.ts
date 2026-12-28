@@ -19,6 +19,7 @@ import {
   loadRouterPrompt,
   replaceLegacyActiveTaskSection,
   replaceLegacyFocusSection,
+  replaceLegacyTaskBackgroundNote,
   routerPromptPath,
   saveRouterPrompt,
 } from '../../src/collaboration/router-prompt.ts'
@@ -278,5 +279,50 @@ describe('replaceLegacyActiveTaskSection — 旧「活跃任务每步注入」�
     expect(await readFile(path, 'utf8')).toBe('全新手册。')
     const emptyDir = await makeDir()
     expect(await replaceLegacyActiveTaskSection(emptyDir)).toEqual({ replaced: false })
+  })
+})
+
+describe('replaceLegacyTaskBackgroundNote — 旧「共享任务背景在初始指令」说明行一次性替换', () => {
+  const OLD =
+    '- 派发时子会话的初始指令最前面会自动带一段「## 任务背景（所有团队成员共享）」：内容取自任务树顶层任务（沿 parentRecordId 上溯到没有父任务的那条）的标题与完整说明，同一任务树派出的成员拿到的是同一段文字（逐字一致）。你不用在派发内容里重复抄背景；读不到顶层任务时这一段被省略，不影响派发；'
+
+  it('旧行逐字还在：只替换这一行成新说明，其余字节不动；再跑一次不动', async () => {
+    const dir = await makeDir()
+    const path = routerPromptPath(dir)
+    await mkdir(join(dir, 'collaboration', 'prompts'), { recursive: true })
+    const before = `# 头部\n- 上一行保留；\n${OLD}\n- 下一行保留。\n`
+    await writeFile(path, before, 'utf8')
+    const result = await replaceLegacyTaskBackgroundNote(dir)
+    expect(result.replaced).toBe(true)
+    const after = await readFile(path, 'utf8')
+    expect(after.startsWith('# 头部\n- 上一行保留；\n')).toBe(true)
+    expect(after.endsWith('\n- 下一行保留。\n')).toBe(true)
+    expect(after).not.toContain('初始指令最前面会自动带一段')
+    expect(after).toContain('系统提示词规则快照会自动带一段')
+    expect(after).toContain('当前会话 ID 之前')
+    expect(await replaceLegacyTaskBackgroundNote(dir)).toEqual({ replaced: false })
+  })
+
+  it('旧句被改过：不改文件，返回 warning', async () => {
+    const dir = await makeDir()
+    const path = routerPromptPath(dir)
+    await mkdir(join(dir, 'collaboration', 'prompts'), { recursive: true })
+    const changed = '派发时子会话的初始指令最前面会自动带一段（用户自己改过）。\n'
+    await writeFile(path, changed, 'utf8')
+    const result = await replaceLegacyTaskBackgroundNote(dir)
+    expect(result.replaced).toBe(false)
+    expect(result.warning).toContain('共享任务背景')
+    expect(await readFile(path, 'utf8')).toBe(changed)
+  })
+
+  it('文件里没有旧句：不动、不报警；文件缺失也不动', async () => {
+    const dir = await makeDir()
+    const path = routerPromptPath(dir)
+    await mkdir(join(dir, 'collaboration', 'prompts'), { recursive: true })
+    await writeFile(path, '全新手册。', 'utf8')
+    expect(await replaceLegacyTaskBackgroundNote(dir)).toEqual({ replaced: false })
+    expect(await readFile(path, 'utf8')).toBe('全新手册。')
+    const emptyDir = await makeDir()
+    expect(await replaceLegacyTaskBackgroundNote(emptyDir)).toEqual({ replaced: false })
   })
 })

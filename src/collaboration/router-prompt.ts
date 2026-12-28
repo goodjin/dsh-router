@@ -271,6 +271,50 @@ export async function replaceLegacyActiveTaskSection(
   return { replaced: false }
 }
 
+/**
+ * 旧版手册里「共享任务背景写在初始指令最前面」的那条说明行（2026-12-28 之前的内置默认；
+ * 当时背景确实在初始指令里，之后写进子会话系统提示词规则快照的共享头之后）。
+ */
+const LEGACY_BACKGROUND_NOTE =
+  '- 派发时子会话的初始指令最前面会自动带一段「## 任务背景（所有团队成员共享）」：内容取自任务树顶层任务（沿 parentRecordId 上溯到没有父任务的那条）的标题与完整说明，同一任务树派出的成员拿到的是同一段文字（逐字一致）。你不用在派发内容里重复抄背景；读不到顶层任务时这一段被省略，不影响派发；'
+
+/** 新说明行的识别前缀（从内置默认或传入 defaultText 里取整行，避免抄两份漂移）。 */
+const BACKGROUND_NOTE_PREFIX = '- 派发时子会话的系统提示词规则快照会自动带一段'
+
+/**
+ * 启动时一次性替换旧「共享任务背景在初始指令最前面」说明行（2026-12-28）：
+ * - 旧行整行逐字命中 → 换成内置默认里的新说明行（其余字节一个不动）；
+ * - 旧句还在但整行被改过 → 不改文件，warning 请人对照新默认手工改；
+ * - 文件里已经没有旧句（已是新句 / 用户删了）→ 不动、不报警。
+ */
+export async function replaceLegacyTaskBackgroundNote(
+  dataDir: string,
+  defaultText: string = builtInRouterPrompt,
+): Promise<RouterPromptReplaceResult> {
+  let raw: string
+  try {
+    raw = await readFile(routerPromptPath(dataDir), 'utf8')
+  } catch (error) {
+    if (isErrno(error, 'ENOENT')) return { replaced: false }
+    console.warn(`[dsh-router] 读取 Router 手册失败，本次未做「共享任务背景」说明替换（不改盘）：${errorText(error)}`)
+    return { replaced: false }
+  }
+  const newLine = defaultText.split('\n').find((line) => line.startsWith(BACKGROUND_NOTE_PREFIX))
+  if (newLine !== undefined && raw.includes(newLine)) return { replaced: false }
+  if (raw.includes(LEGACY_BACKGROUND_NOTE) && newLine !== undefined) {
+    const next = raw.replace(LEGACY_BACKGROUND_NOTE, newLine)
+    await saveRouterPrompt(dataDir, next)
+    return { replaced: true }
+  }
+  if (raw.includes('派发时子会话的初始指令最前面会自动带一段')) {
+    return {
+      replaced: false,
+      warning: 'Router 手册「共享任务背景」说明被改过，本次未替换，请对照内置默认手动更新',
+    }
+  }
+  return { replaced: false }
+}
+
 /** Router 手册服务面：同步读缓存 + 后台刷新 + 启动种文件。 */
 export interface RouterPromptService {
   /** 文件路径（诊断与注入时告知用户可改）。 */

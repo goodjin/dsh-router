@@ -10,9 +10,10 @@
  * - 根会话快照包含：中性身份、协作目录与「文件是唯一事实源」、十条工具与记录种类、
  *   当前会话 ID 与「rootSessionId = 本会话 ID」、Router 手册全文与工具用法。
  *   角色目录不内联进系统提示词，改为需要派活时用 router_role_list 现查。
- * - 子会话快照包含：同一句中性身份、协作目录与工具名、本会话 ID / 根会话 ID / 父会话 ID、
- *   角色名与职责全文、子会话工作协议（taskId、报告链、不要猜根会话）。
- * - 不含手册、角色目录、任务总览。
+ * - 子会话快照包含：同一句中性身份、协作目录与工具名、任务树共享任务背景（可选，放在共享头之后、
+ *   当前会话 ID 之前——同一任务树的子会话逐字节一致，跨会话前缀缓存才能共用这一段）、本会话 ID /
+ *   根会话 ID / 父会话 ID、角色名与职责全文、子会话工作协议（taskId、报告链、不要猜根会话）。
+ * - 不含手册、角色目录、任务总览；共享任务背景是派发时定死的任务树级固定文本，不是活跃任务注入。
  */
 
 import { join } from 'node:path'
@@ -64,6 +65,11 @@ export interface CollaborationContextInput {
   parentSessionId?: string
   /** 子会话归属的任务 ID（派发时写入；只用于子会话快照的工作协议）。 */
   taskId?: string
+  /**
+   * 任务树共享任务背景块（可选；只有子会话快照渲染）：来自顶层任务的标题与完整说明（已由调用方拼好）。
+   * 放在共享头之后、当前会话 ID 之前，让同任务树的子会话共有前缀包含它；根会话忽略这个字段。
+   */
+  sharedBackground?: string
 }
 
 /** 非空字符串校验（坏入参直接拒绝，不产出误导文本）。 */
@@ -107,10 +113,14 @@ export function buildCollaborationContext(input: CollaborationContextInput): str
     '',
     '可用的协作工具（共 ' + String(COLLABORATION_TOOL_NAMES.length) + ' 个）：' + toolList,
     '记录种类：task（任务说明）、assignment（分工记录）、report（工作报告）、summary（汇总报告）。',
-    '',
-    '当前会话 ID：' + sessionId,
-    ...renderRootSessionInfo(input),
   ]
+  // 共享任务背景放在共享头之后、当前会话 ID 之前：同一任务树的子会话到这里为止逐字节一致，
+  // 兄弟会话的前缀缓存可以共用这段背景；从「当前会话 ID」起才是各自的个体内容。
+  const sharedBackground = isChild ? (input.sharedBackground?.trim() ?? '') : ''
+  if (sharedBackground !== '') {
+    lines.push('', sharedBackground)
+  }
+  lines.push('', '当前会话 ID：' + sessionId, ...renderRootSessionInfo(input))
 
   if (isChild) {
     lines.push('', ...renderRoleSection(input), ...renderChildProtocol(input))
