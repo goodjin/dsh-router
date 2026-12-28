@@ -639,7 +639,7 @@ function normalizeMaxDepth(value) {
 /** 自动标题里任务摘要的最多字数（角色名另计；标题服务按自己的字节上限再截）。 */
 const AUTO_CHILD_TITLE_MAX_CHARS = 40;
 /**
-* 子会话默认标题（派发 / 续派时自动写入）：`角色名：任务摘要` —— 摘要取任务文本开头
+* 子会话默认标题（派发 / 续派时自动写入）：`任务摘要（角色名）` —— 摘要取任务文本开头
 * AUTO_CHILD_TITLE_MAX_CHARS 个字、空白折叠成单空格。角色名或任务为空时退到另一方 / '子会话'。
 * 为什么要有：子代理会话（origin=subagent）不会被宿主自动起标题，没有标题时侧栏只能显示「未命名」。
 */
@@ -647,7 +647,7 @@ function autoChildTitle(roleName, task) {
 	const brief = task.replace(/\s+/g, " ").trim().slice(0, AUTO_CHILD_TITLE_MAX_CHARS).trim();
 	const role = (roleName ?? "").replace(/\s+/g, " ").trim();
 	if (role === "") return brief !== "" ? brief : "子会话";
-	return brief === "" ? role : `${role}：${brief}`;
+	return brief === "" ? role : `${brief}（${role}）`;
 }
 /** 派发方式：spawn 轻装自足新建 / continue 向既有子会话追加。
 *  子会话的背景由任务说明、交接单与工作记录传递（子会话自己读记录），不靠继承对话历史。 */
@@ -790,7 +790,7 @@ function buildDispatchTool(deps) {
 				},
 				title: {
 					type: "string",
-					description: "给新建子会话起的标题，去首尾空白后非空、最多 80 个 UTF-8 字节；不传时自动起一个「角色名：任务摘要」的默认标题（最多 40 字摘要），续派时若子会话还没有标题也会补写一个。设置后固定为子会话标题，不被自动生成覆盖。只在 spawn 生效，continue 不接受"
+					description: "给新建子会话起的标题，去首尾空白后非空、最多 80 个 UTF-8 字节；不传时自动起一个「任务摘要（角色名）」的默认标题（最多 40 字摘要），续派时若子会话还没有标题也会补写一个。设置后固定为子会话标题，不被自动生成覆盖。只在 spawn 生效，continue 不接受"
 				},
 				provider: {
 					type: "string",

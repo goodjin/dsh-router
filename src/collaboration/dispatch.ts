@@ -236,7 +236,7 @@ export type DispatchTitleStatus =
 export const AUTO_CHILD_TITLE_MAX_CHARS = 40
 
 /**
- * 子会话默认标题（派发 / 续派时自动写入）：`角色名：任务摘要` —— 摘要取任务文本开头
+ * 子会话默认标题（派发 / 续派时自动写入）：`任务摘要（角色名）` —— 摘要取任务文本开头
  * AUTO_CHILD_TITLE_MAX_CHARS 个字、空白折叠成单空格。角色名或任务为空时退到另一方 / '子会话'。
  * 为什么要有：子代理会话（origin=subagent）不会被宿主自动起标题，没有标题时侧栏只能显示「未命名」。
  */
@@ -244,7 +244,7 @@ export function autoChildTitle(roleName: string | undefined, task: string): stri
   const brief = task.replace(/\s+/g, ' ').trim().slice(0, AUTO_CHILD_TITLE_MAX_CHARS).trim()
   const role = (roleName ?? '').replace(/\s+/g, ' ').trim()
   if (role === '') return brief !== '' ? brief : '子会话'
-  return brief === '' ? role : `${role}：${brief}`
+  return brief === '' ? role : `${brief}（${role}）`
 }
 
 /** 工具执行上下文的最小面（宿主 execute(args, exec) 的 exec）。 */
@@ -431,7 +431,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
         },
         title: {
           type: 'string',
-          description: '给新建子会话起的标题，去首尾空白后非空、最多 80 个 UTF-8 字节；不传时自动起一个「角色名：任务摘要」的默认标题（最多 40 字摘要），续派时若子会话还没有标题也会补写一个。设置后固定为子会话标题，不被自动生成覆盖。只在 spawn 生效，continue 不接受',
+          description: '给新建子会话起的标题，去首尾空白后非空、最多 80 个 UTF-8 字节；不传时自动起一个「任务摘要（角色名）」的默认标题（最多 40 字摘要），续派时若子会话还没有标题也会补写一个。设置后固定为子会话标题，不被自动生成覆盖。只在 spawn 生效，continue 不接受',
         },
         provider: { type: 'string', description: '模型提供方 id（宿主模型目录里的提供方）；与 model 必须成对提供，只在 spawn 生效；与 models 互斥；不传则按 level 自动选' },
         model: { type: 'string', description: '模型 id（该提供方下的模型）；与 provider 必须成对提供，只在 spawn 生效；与 models 互斥；不传则按 level 自动选' },
@@ -730,7 +730,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
           deps.slotKeeper?.markActive(childId)
           // 续派时顺手补标题：老成员可能还没有标题（派发时宿主标题服务没写成）。先探当前标题——
           // 已有就保留（不覆盖派发时写的标题或用户改名）；确认没有（空串）才写一个默认的
-          // 「角色名：本次要求摘要」。探不到（服务缺席 / 没活 Session）就不动；补写失败静默，
+          // 「本次要求摘要（角色名）」。探不到（服务缺席 / 没活 Session）就不动；补写失败静默，
           // 不影响已投递的消息。
           try {
             if (deps.childTitleOf !== undefined && deps.renameChildTitle !== undefined) {
@@ -1176,7 +1176,7 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
       }
       // 子会话已确认启动：把 childId 绑到并发名额上，后续 continue 据此识别「已活跃，不重复占用」。
       treeSlot?.bindChild(childId)
-      // 子会话标题：调用方显式传的 title 优先；没传就自动起一个「角色名：任务摘要」——
+      // 子会话标题：调用方显式传的 title 优先；没传就自动起一个「任务摘要（角色名）」——
       // 子代理会话不会被宿主自动起标题，不写它侧栏只能显示「未命名」。
       // 写标题是派发后的可选增强：任何失败都只随结果说明（显式 title 失败进 diagnostics.titleStatus；
       // 自动标题是顺手而为，失败静默不动），绝不丢掉已创建的子会话。

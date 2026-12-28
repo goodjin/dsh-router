@@ -2144,22 +2144,22 @@ describe('dispatch_title — 新建子会话固定标题', () => {
     expect(result.diagnostics?.titleStatus?.reason).toContain('标题服务不可用')
   })
 
-  it('不传 title：自动写入「角色名：任务摘要」默认标题，返回里没有 titleStatus', async () => {
+  it('不传 title：自动写入「任务摘要（角色名）」默认标题，返回里没有 titleStatus', async () => {
     const { records, roles } = await makeDeps()
     await roles.save({ name: '执行者', description: '职责' })
     const sub = fakeSubagents('child-auto-title')
     const renameChildTitle = vi.fn(async () => ({ ok: true as const }))
     const tool = buildDispatchTool({ records, roles, subagents: sub.face, modelCatalog: dispatchableCatalog(), renameChildTitle })
     const result = (await run(tool, { ...BASE_ARGS, task: '  改造登录模块\n\n拆成三步：\n1. 读代码\n2. 改实现  ' })) as Record<string, unknown>
-    // 空白折叠成单空格、开头 40 字以内；角色名在前。
-    expect(renameChildTitle).toHaveBeenCalledWith('child-auto-title', '执行者：改造登录模块 拆成三步： 1. 读代码 2. 改实现')
+    // 空白折叠成单空格、开头 40 字以内；角色名放全角括号里在最后。
+    expect(renameChildTitle).toHaveBeenCalledWith('child-auto-title', '改造登录模块 拆成三步： 1. 读代码 2. 改实现（执行者）')
     expect(result).not.toHaveProperty('diagnostics')
   })
 
   it('autoChildTitle：空白折叠、摘要最多 40 字；角色或任务为空时退到另一方', () => {
-    expect(autoChildTitle('执行者', '  第一行\n\n第二行   第三行 ')).toBe('执行者：第一行 第二行 第三行')
+    expect(autoChildTitle('执行者', '  第一行\n\n第二行   第三行 ')).toBe('第一行 第二行 第三行（执行者）')
     const long = '很长的任务'.repeat(20)
-    expect(autoChildTitle('评审员', long)).toBe(`评审员：${long.slice(0, AUTO_CHILD_TITLE_MAX_CHARS)}`)
+    expect(autoChildTitle('评审员', long)).toBe(`${long.slice(0, AUTO_CHILD_TITLE_MAX_CHARS)}（评审员）`)
     expect(autoChildTitle('', '只有任务')).toBe('只有任务')
     expect(autoChildTitle('执行者', '   ')).toBe('执行者')
     expect(autoChildTitle(undefined, '')).toBe('子会话')
@@ -2187,7 +2187,7 @@ describe('dispatch_title — 新建子会话固定标题', () => {
     expect(r2).not.toHaveProperty('diagnostics')
   })
 
-  it('continue：子会话还没有标题（探到空串）→ 顺手补写「角色名：本次要求摘要」默认标题', async () => {
+  it('continue：子会话还没有标题（探到空串）→ 顺手补写「本次要求摘要（角色名）」默认标题', async () => {
     const { records, roles } = await makeDeps()
     await roles.save({ name: '执行者', description: '职责' })
     const taskId = await makeTask(records)
@@ -2214,7 +2214,7 @@ describe('dispatch_title — 新建子会话固定标题', () => {
     })) as Record<string, unknown>
     expect(result).toMatchObject({ ok: true, childId: 'child-untitled', taskId, messageId: 'msg-untitled' })
     expect(childTitleOf).toHaveBeenCalledWith('child-untitled')
-    expect(renameChildTitle).toHaveBeenCalledWith('child-untitled', '执行者：把登录页样式改成暗色 并补测试')
+    expect(renameChildTitle).toHaveBeenCalledWith('child-untitled', '把登录页样式改成暗色 并补测试（执行者）')
     expect(result).not.toHaveProperty('diagnostics')
   })
 
