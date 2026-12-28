@@ -39,8 +39,13 @@ const NAMESPACE = 'collaboration'
 const SESSIONS_DIR = 'sessions'
 const PROMPTS_REL = 'prompts/router.md'
 const RULES_VERSION = 1 as const
-/** 快照内容协议号：v2 起根会话不再内联角色目录（改由 router_role_list 按需查），旧快照读盘时自动重建一次。 */
-const RULES_PROTOCOL_TAG = 'router-rules-v2'
+/**
+ * 快照内容协议号：
+ * - v2 起根会话不再内联角色目录（改由 router_role_list 按需查）；
+ * - v3（2026-12-28）起子会话快照的共享头之后带任务树共享背景（跨会话前缀缓存共用）。
+ * 旧协议根快照读盘时自动重建一次（带入当前手册与最新正文）；子会话快照由新派发生成。
+ */
+const RULES_PROTOCOL_TAG = 'router-rules-v3'
 const SAFETY_FILE = '.safety.json'
 const RULES_SUFFIX = '.rules.json'
 
@@ -572,7 +577,7 @@ export function createSessionRulesService(deps: SessionRulesDeps): SessionRulesS
       if (state === undefined) {
         const file = readRulesFileSync(deps.dataDir, sessionId)
         if (file !== undefined && file.kind === 'root' && file.sources.protocol !== sha256(RULES_PROTOCOL_TAG)) {
-          // 协议升级（v1 内联角色目录 → v2 按需 router_role_list）：就绪后用最新手册重建根快照一次并落盘。
+          // 协议升级（旧协议 → 当前协议）：就绪后用最新手册重建根快照一次并落盘。
           if (!isReady()) return unavailableRulesText(deps.dataDir)
           const rebuilt = buildRootFile(sessionId)
           state = stateFromSnapshot(rebuilt, { adoptedIds: [], text: '' })
