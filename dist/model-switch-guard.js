@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-//#region ../../../dsh-superpowers/lib/model-switch-guard.js
+//#region ../dsh-superpowers/lib/model-switch-guard.js
 /**
 * Model-switch compaction guard (host-side preset row).
 *
