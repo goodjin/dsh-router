@@ -127,7 +127,7 @@ export function apply(ctx: WorkbenchContext): () => void {
       routerPrompt: ctx.routerCollaboration.routerPrompt,
       sessionRules: ctx.routerCollaboration.sessionRules,
       prefixStats: ctx.routerCollaboration.prefixStats,
-      sessionController: wrapCatalogReader(scFace, mcFace),
+      sessionController: wrapCatalogReader(() => scFace, () => mcFace),
       llm: () => llmFace,
       modelLevels: ctx.routerCollaboration.modelLevels,
       modelWeights: ctx.routerCollaboration.modelWeights,

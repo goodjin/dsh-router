@@ -122,11 +122,13 @@ export interface CollaborationSessionController {
 
 /** 从会话控制器（≤0.3）或模型控制器（≥0.4，`catalog()`）读取目录的最小包装。 */
 export function wrapCatalogReader(
-  sc: { modelCatalog?: () => Promise<ModelCatalog> | ModelCatalog } | undefined,
-  mc: { catalog: () => Promise<ModelCatalog> | ModelCatalog } | undefined,
-): (() => CollaborationSessionController | undefined) {
+  getSc: () => { modelCatalog?: () => Promise<ModelCatalog> | ModelCatalog } | undefined,
+  getMc: () => { catalog: () => Promise<ModelCatalog> | ModelCatalog } | undefined,
+): () => CollaborationSessionController | undefined {
   return () => {
+    const sc = getSc()
     if (sc !== undefined && typeof sc.modelCatalog === 'function') return { modelCatalog: sc.modelCatalog.bind(sc) }
+    const mc = getMc()
     if (mc !== undefined && typeof mc.catalog === 'function') return { modelCatalog: () => mc.catalog() }
     return undefined
   }

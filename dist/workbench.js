@@ -495,9 +495,11 @@ const COLLABORATION_SESSION_RULES_REFRESH_PATH = "/router/collaboration/session-
 /** 前缀一致性与缓存统计（GET ?sessionId=；只返回累计数字与哈希，不返回原文）。 */
 const COLLABORATION_PREFIX_STATS_PATH = "/router/collaboration/prefix-stats";
 /** 从会话控制器（≤0.3）或模型控制器（≥0.4，`catalog()`）读取目录的最小包装。 */
-function wrapCatalogReader(sc, mc) {
+function wrapCatalogReader(getSc, getMc) {
 	return () => {
+		const sc = getSc();
 		if (sc !== void 0 && typeof sc.modelCatalog === "function") return { modelCatalog: sc.modelCatalog.bind(sc) };
+		const mc = getMc();
 		if (mc !== void 0 && typeof mc.catalog === "function") return { modelCatalog: () => mc.catalog() };
 	};
 }
@@ -1169,7 +1171,7 @@ function apply(ctx) {
 			routerPrompt: ctx.routerCollaboration.routerPrompt,
 			sessionRules: ctx.routerCollaboration.sessionRules,
 			prefixStats: ctx.routerCollaboration.prefixStats,
-			sessionController: wrapCatalogReader(scFace, mcFace),
+			sessionController: wrapCatalogReader(() => scFace, () => mcFace),
 			llm: () => llmFace,
 			modelLevels: ctx.routerCollaboration.modelLevels,
 			modelWeights: ctx.routerCollaboration.modelWeights,
