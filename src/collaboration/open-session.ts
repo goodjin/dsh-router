@@ -293,18 +293,14 @@ export function buildOpenSessionTool(deps: OpenSessionDeps): ToolDefinition {
   return {
     name: 'router_open_session',
     description:
-      '把与当前任务无关的用户请求分流到一个新开的 Router 会话：调用即弹宿主原生提问浮窗（只有「新开会话」「先不做」两个选项），' +
-      '用户选「新开会话」就立即新建一个独立的 Router 根会话（同预设、同目录或同工作区），把用户原话发给它开工。' +
-      '传入：title（新会话标题，≤120 字）、utterance（用户原话，逐字照抄，≤2万）、reason（判断「与当前任务无关」的理由，≤1000）。' +
-      '返回：opened:false 时带 choice（declined/custom/dismissed/skipped）；opened:true 时带新会话 sessionId 与标题，jumped 恒为 false' +
-      '（宿主不支持让插件切会话，请把会话号与标题告诉用户、指引从会话列表或工作台记录打开）。' +
-      '只在确定请求与当前任务无关时调用；拿不准先在对话里用文字问一句，不要弹窗。',
+      '把与当前任务无关的用户请求分流到新开的 Router 根会话：弹窗让用户选「新开会话/先不做」，选新开会话则新建同预设、同目录会话并发送用户原话。' +
+      'opened:false（choice=declined/custom/dismissed/skipped）时不在本会话接下该请求（custom 文字只作附言转达）；opened:true 时返回 sessionId 与标题（不自动跳转，指引用户从会话列表打开）。仅确定无关时调用，拿不准先在对话里问。',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
         title: { type: 'string', description: '新会话标题（≤120 字，非空）' },
-        utterance: { type: 'string', description: '用户原话（逐字照抄，≤2万字，非空）' },
+        utterance: { type: 'string', description: '用户原话（逐字照抄，≤2 万字）' },
         reason: { type: 'string', description: '判断「与当前任务无关」的理由（≤1000 字，非空）' },
       },
       required: ['title', 'utterance', 'reason'],

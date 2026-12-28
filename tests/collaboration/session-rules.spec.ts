@@ -105,8 +105,9 @@ describe('懒生成 / 原子写 / 损坏降级 / 不覆盖', () => {
     expect(first).toContain('手册正文 v1')
     expect(first).toContain('根会话')
     expect(first).toContain('rootSessionId = 本会话 ID（root-1）')
-    expect(first).toContain('- 执行者：按分工完成改动并自检。')
-    expect(first).not.toContain('详细正文。')
+    expect(first).not.toContain('角色模板（专业类型）')
+    expect(first).not.toContain('按分工完成改动并自检')
+    expect(first).toContain('router_role_list')
     // 连续组装逐字相同（固定前缀）
     expect(service.textFor('root-1')).toBe(first)
     await service.flush()
@@ -455,14 +456,15 @@ describe('启动就绪门槛（B-1 / D3）', () => {
     expect(service.textFor('root-1')).toBe(unavailableRulesText(dir))
     expect(existsSync(rulesFile(dir, 'root-1'))).toBe(false)
 
-    // 就绪后：下一次组装生成完整快照并落盘（含完整角色目录与盘上手册）。
+    // 就绪后：下一次组装生成完整快照并落盘（角色目录不内联，含 router_role_list 指引与盘上手册）。
     ready = true
     const text = service.textFor('root-1')
-    expect(text).toContain('执行者')
+    expect(text).toContain('router_role_list')
+    expect(text).not.toContain('- 执行者：')
     expect(text).toContain('用户改过的手册正文')
     await service.flush()
     const parsed = parseRulesFile(await readFile(rulesFile(dir, 'root-1'), 'utf8'))!
-    expect(parsed.text).toContain('执行者')
+    expect(parsed.text).toContain('router_role_list')
     expect(parsed.text).toContain('用户改过的手册正文')
     expect(service.textFor('root-1')).toBe(parsed.text)
   })
@@ -517,5 +519,61 @@ describe('写队列串行（刷新 / 懒写 / 冻结）', () => {
     await service.flush()
     expect(service.textFor(ids[0]!)).toBe(first)
     expect(service.textFor(ids[259]!)).toContain('root-cap-259')
+  })
+})
+
+describe('根快照协议升级（v1 内联角色目录 → v2 按需查询）', () => {
+  it('盘上存在旧 protocol 的根快照时，重启后自动用最新手册重建一次并落盘、不内联角色目录；第二次直接读新文件', async () => {
+    const dir = await tempDir('router-proto-upgrade-')
+    const roles = createRoleStore(dir)
+    await roles.save({ name: '执行者', description: '按分工完成改动并自检。' })
+    const cache = createRoleCatalogCache(dir)
+    cache.refresh()
+
+    const first = createSessionRulesService({
+      dataDir: dir,
+      handbook: () => '## Router 手册\n旧版手册 v1',
+      roleCatalog: cache,
+      kindOf: () => 'root',
+    })
+    // 正常生成一份新快照后，把它改回 v1 协议与内联角色目录格式，模拟历史遗留落盘文件。
+    expect(first.textFor('legacy-root')).toContain('旧版手册 v1')
+    await first.flush()
+    const target = rulesFile(dir, 'legacy-root')
+    const raw = JSON.parse(await readFile(target, 'utf8')) as Record<string, unknown>
+    const legacyText = `${String(raw.text)}\n\n角色模板（专业类型）\n- 执行者：按分工完成改动并自检。`
+    const legacyFile = {
+      ...raw,
+      text: legacyText,
+      contentHash: sha(legacyText),
+      sources: { ...(raw.sources as Record<string, unknown>), protocol: sha('router-rules-v1') },
+    }
+    await writeFile(target, JSON.stringify(legacyFile), 'utf8')
+
+    let rebuiltHandbook = ''
+    const second = createSessionRulesService({
+      dataDir: dir,
+      handbook: () => { rebuiltHandbook = '## Router 手册\n升级后的最新手册'; return rebuiltHandbook },
+      roleCatalog: cache,
+      kindOf: () => 'root',
+    })
+    const upgraded = second.textFor('legacy-root')
+    expect(rebuiltHandbook).toBe('## Router 手册\n升级后的最新手册')
+    expect(upgraded).toContain('升级后的最新手册')
+    expect(upgraded).not.toContain('角色模板（专业类型）')
+    expect(upgraded).not.toContain('- 执行者：')
+    await second.flush()
+
+    const persisted = parseRulesFile(await readFile(target, 'utf8'))!
+    expect(persisted.contentHash).toBe(sha(persisted.text))
+    expect(persisted.text).not.toContain('角色模板（专业类型）')
+
+    const third = createSessionRulesService({
+      dataDir: dir,
+      handbook: () => '不应被重读的手册',
+      roleCatalog: cache,
+      kindOf: () => 'root',
+    })
+    expect(third.textFor('legacy-root')).toBe(upgraded)
   })
 })

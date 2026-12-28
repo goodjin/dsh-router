@@ -766,18 +766,18 @@ function buildDispatchTool(deps) {
 	const maxActiveLimit = normalizeMaxActiveDescendants(deps.maxActiveDescendants);
 	return {
 		name: "router_dispatch",
-		description: "按角色派发子会话（职责由代码注入子会话的系统提示词；初始指令最前面还有一段所有成员共享的「任务背景」）。传入角色名（须已存在于角色库）、任务内容与派发方式；创建成功自动登记一条分工记录（关联子会话、待处理标签）。归属任务两种给法：给 taskId → 在该任务下派发；省略 taskId → 自动新建一条任务（taskTitle 必填；parentTaskId 可选，新任务作为它的子任务，通常传主任务）。spawn=轻装新建（默认，材料自足，子会话不继承你的对话历史；子会话的背景由任务说明、交接单与工作记录传递，子会话自己读记录）；continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述，消息末尾附一行职责要点）。子会话模型可按能力级别自动选（level 参数，高/中/低，不传默认中），或显式指定 provider + model（必须成对提供），或用 models 传入显式模型列表（provider+model 对象数组）；自动选：从宿主可路由目录里该级别的模型（显式标签 > 内置预填 > 默认中）均匀随机选一个，排成回退链；熔断中的模型会被跳过（按提供方+模型逐个记，出错后一段时间内不参与回退），全部熔断时仍照常派；目录里已不存在的模型与额度不足的模型自动跳过（都不作为起点、不进回退链，目录/额度说明块写明）；所选级别没有可路由模型时退到「中」再派（level.fallback 写明原因）；「中」也没有可路由模型时拒绝派发并说明（建任务前拒绝，不留孤儿任务）。显式指定：传 provider + model（提供方 id + 模型 id，取值来自宿主模型目录），校验目录可路由后作为派发首项；失败后回退链去重续接既有按 level 得到的候选；不传则完全按 level 自动选。显式模型列表（models）：provider+model 对象数组，至少 1 项、无上限；与 provider/model 互斥，只在 spawn 生效；列表内按配置权重选首项，其余按同一顺序作为回退链；失败只在列表内回退，不从全局按 level 选候选。推理强度按换过去那个模型自己的中间档给：目录能查到它声明的档位时取中间一档，查不到就不带这一项（按模型/通道自己的默认）。rootSessionId 必须显式传入。",
+		description: "按角色派发子会话（职责由代码注入子会话系统提示词，task 里不重复角色职责；初始指令自动带顶层任务背景块），成功后自动登记 assignment 分工记录。任务归属：传 taskId 挂在该任务下；省略 taskId 自动新建任务（taskTitle 必填，可选 parentTaskId）。模型选择三选一（只在 spawn 生效，continue 不改模型）：level 按能力级别自动选并组回退链（默认 medium，无路由模型退中档）；显式指定 provider+model 成对首项；显式模型列表 models（{provider,model} 数组）按权重选首项、其余依次回退（失败只在列表内回退）。不传 provider/model/models 时按 level 自动选；与既有分工续接用 continue 模式。",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
 			properties: {
 				rootSessionId: {
 					type: "string",
-					description: "根会话 ID（显式传入，不可推断）"
+					description: "根会话 ID（整棵任务树的根会话，显式传入）"
 				},
 				role: {
 					type: "string",
-					description: "角色名（角色库中的名称，如 执行者/调研员/评审员）"
+					description: "角色库中的角色名（用 router_role_list 查询）"
 				},
 				task: {
 					type: "string",
@@ -786,34 +786,34 @@ function buildDispatchTool(deps) {
 				mode: {
 					type: "string",
 					enum: [...DISPATCH_MODES],
-					description: "spawn 新建子会话（默认，轻装不继承对话历史，背景靠任务说明、交接单与记录传递）；continue 向 expectedChildId 指定的既有子会话追加要求，失败不换模式"
+					description: "spawn=新建轻量子会话（不继承对话历史，靠 task 与记录传递材料）；continue=向 expectedChildId 指定的既有子会话追加要求（自动拼入任务描述）"
 				},
 				title: {
 					type: "string",
-					description: "给新建子会话起的标题，去首尾空白后非空、最多 80 个 UTF-8 字节；不传时自动起一个「任务摘要（角色名）」的默认标题（最多 40 字摘要），续派时若子会话还没有标题也会补写一个。设置后固定为子会话标题，不被自动生成覆盖。只在 spawn 生效，continue 不接受"
+					description: "固定子会话标题（去首尾空白后非空、最多 80 个 UTF-8 字节；只在 spawn 生效；不传自动起标题，设置后不被自动生成覆盖）"
 				},
 				provider: {
 					type: "string",
-					description: "模型提供方 id（宿主模型目录里的提供方）；与 model 必须成对提供，只在 spawn 生效；与 models 互斥；不传则按 level 自动选"
+					description: "模型提供方 id；须与 model 成对传（仅 spawn，与 models 互斥；不传则按 level 选）"
 				},
 				model: {
 					type: "string",
-					description: "模型 id（该提供方下的模型）；与 provider 必须成对提供，只在 spawn 生效；与 models 互斥；不传则按 level 自动选"
+					description: "模型 id；须与 provider 成对传（仅 spawn，与 models 互斥）"
 				},
 				models: {
 					type: "array",
-					description: "显式模型列表：provider+model 对象数组（至少 1 项，无上限）；与 provider/model 互斥，只在 spawn 生效；列表内按配置权重选首项、其余按同一顺序回退，失败只在列表内回退，不从全局按 level 选候选",
+					description: "显式模型列表（≥1 项；仅 spawn，与 provider/model 互斥；列表内选首项，失败只在列表内回退）",
 					items: {
 						type: "object",
 						additionalProperties: false,
 						properties: {
 							provider: {
 								type: "string",
-								description: "模型提供方 id（宿主模型目录里的提供方）"
+								description: "模型提供方 id"
 							},
 							model: {
 								type: "string",
-								description: "模型 id（该提供方下的模型）"
+								description: "模型 id"
 							}
 						},
 						required: ["provider", "model"]
@@ -822,23 +822,23 @@ function buildDispatchTool(deps) {
 				level: {
 					type: "string",
 					enum: [...DISPATCH_LEVELS],
-					description: "能力级别：high/medium/low（界面显示 高/中/低），不传默认 medium；只对 spawn 生效。不传 provider/model 时从该级别的候选里均匀随机选一个并自动排成回退链"
+					description: "能力级别，默认 medium；未指定 provider/model/models 时按此级别自动选模型（仅 spawn）"
 				},
 				taskId: {
 					type: "string",
-					description: "归属任务的记录 ID（给了就在该任务下派发；省略则自动新建任务）"
+					description: "归属任务记录 ID（给了挂到该任务下；省略自动新建任务）"
 				},
 				taskTitle: {
 					type: "string",
-					description: "省略 taskId 时必填：自动新建的任务标题"
+					description: "自动新建任务的标题（省略 taskId 时必填）"
 				},
 				parentTaskId: {
 					type: "string",
-					description: "省略 taskId 时可选：新任务挂在这个父任务下（通常传主任务）"
+					description: "自动新建任务时的父任务 ID（可选，通常传主任务）"
 				},
 				expectedChildId: {
 					type: "string",
-					description: "仅 continue 必填：从归属任务的分工记录（assignment.sessions）取得的确切子会话 ID"
+					description: "continue 模式必填：目标子会话 ID（取自该任务分工记录 assignment.sessions）"
 				}
 			},
 			required: [
@@ -2450,40 +2450,40 @@ function buildCompactTool(deps) {
 	const balancedBefore = deps.balancedBefore ?? ((session, seq) => toolPairingBalancedBefore(session, seq));
 	return {
 		name: "router_compact",
-		description: "自交接（自己交给自己）：把本会话此前的全部工作对话（含更早的交接单）一次性替换成一份**交接单**（主会话用；由你决定何时调）。范围：旧交接单一并被取代，当前这轮（含本次调用）一个字不动；工具调用/结果不会被切开。内容：从工作记录生成的任务列表（每条任务的状态、一句目标、子会话、最近报告；子任务挂在父任务下）+ 需求背景四点（brief：用户的原始需求 / 为什么要做 / 任务形成过程 / 任务的规范化说明——能写就写、不掌握可留空，不强求四点全有）+ 你用 notes 附上的关键决策 / 未决事项。它不花一次模型调用、不调宿主摘要器；被换掉的对话被这份交接单原位取代，之后每步都能看到。调完同一会话继续：会话 ID、rootSessionId、子会话树、工作记录都不变，不需要重新组队。什么时候调：阶段结束、进入新阶段、或上下文明显变长时；连续几轮拷问/讨论尘埃落定之后也可以——可反复调，每次都是把此前全部历史加旧交接单换成新的一份。缩减比例不足 50%（估算）时返回 compacted:false，不写 surface。调之前先把关键决策写进任务描述（router_record_update）——记录是交接单的来源，对话里没进记录的东西只有 notes 能带走。返回 compacted:false 表示没有可压的新内容（刚交接完且没有新内容 / 当前是第一轮），不是错误。",
+		description: "自交接：把本会话此前全部工作对话（含旧交接单）原位替换成一份交接单（从工作记录生成的任务清单 + brief 背景 + notes 要点）；当前轮不动、工具调用/结果不被切开，会话 ID、子会话树与工作记录不变。阶段结束或上下文明显变长时调用；缩减估算不足 50% 或无可压新内容时返回 compacted:false（不是错误，勿重试）。",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
 			properties: {
 				rootSessionId: {
 					type: "string",
-					description: "根会话 ID（显式传入；任务列表从这里的工作记录生成）"
+					description: "根会话 ID（交接单任务清单从它的工作记录生成）"
 				},
 				notes: {
 					type: "array",
 					items: { type: "string" },
-					description: "可选：关键决策 / 发现 / 用户纠正 / 未决事项，每条一句。记录里没有的对话结论靠它带走。"
+					description: "可选要点（关键决策/用户纠正/未决事项，每条一句）；未写进工作记录、又必须保留的对话结论靠它带走"
 				},
 				brief: {
 					type: "object",
 					additionalProperties: false,
-					description: "可选：需求背景四点说明，写进交接单「需求背景 / 形成过程」一节。能写就写、不掌握可留空（不写），不强求四点全有；哪点留空哪点就不出现，整份不传则整节省略。",
+					description: "可选需求背景（能写就写、可留空；留空字段不写入交接单）",
 					properties: {
 						originalRequirement: {
 							type: "string",
-							description: "用户的原始需求是什么（可留空）"
+							description: "用户原始需求"
 						},
 						motivation: {
 							type: "string",
-							description: "有没有说过为什么要做这个任务（可留空）"
+							description: "为什么要做这个任务"
 						},
 						process: {
 							type: "string",
-							description: "中间经过了什么样的大致过程，形成了这个任务（可留空）"
+							description: "任务形成过程"
 						},
 						spec: {
 							type: "string",
-							description: "这个任务的规范化说明是什么（可留空）"
+							description: "任务的规范化说明"
 						}
 					}
 				}
@@ -2825,7 +2825,7 @@ async function writeTrace(deps, currentSessionId, newSessionId, utterance, reaso
 function buildOpenSessionTool(deps) {
 	return {
 		name: "router_open_session",
-		description: "把与当前任务无关的用户请求分流到一个新开的 Router 会话：调用即弹宿主原生提问浮窗（只有「新开会话」「先不做」两个选项），用户选「新开会话」就立即新建一个独立的 Router 根会话（同预设、同目录或同工作区），把用户原话发给它开工。传入：title（新会话标题，≤120 字）、utterance（用户原话，逐字照抄，≤2万）、reason（判断「与当前任务无关」的理由，≤1000）。返回：opened:false 时带 choice（declined/custom/dismissed/skipped）；opened:true 时带新会话 sessionId 与标题，jumped 恒为 false（宿主不支持让插件切会话，请把会话号与标题告诉用户、指引从会话列表或工作台记录打开）。只在确定请求与当前任务无关时调用；拿不准先在对话里用文字问一句，不要弹窗。",
+		description: "把与当前任务无关的用户请求分流到新开的 Router 根会话：弹窗让用户选「新开会话/先不做」，选新开会话则新建同预设、同目录会话并发送用户原话。opened:false（choice=declined/custom/dismissed/skipped）时不在本会话接下该请求（custom 文字只作附言转达）；opened:true 时返回 sessionId 与标题（不自动跳转，指引用户从会话列表打开）。仅确定无关时调用，拿不准先在对话里问。",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
@@ -2836,7 +2836,7 @@ function buildOpenSessionTool(deps) {
 				},
 				utterance: {
 					type: "string",
-					description: "用户原话（逐字照抄，≤2万字，非空）"
+					description: "用户原话（逐字照抄，≤2 万字）"
 				},
 				reason: {
 					type: "string",
@@ -4067,15 +4067,15 @@ const SESSION_LINK_SCHEMA = {
 	properties: {
 		sessionId: {
 			type: "string",
-			description: "关联会话 ID"
+			description: "会话 ID"
 		},
 		label: {
 			type: "string",
-			description: "展示标签"
+			description: "标签"
 		},
 		parentSessionId: {
 			type: "string",
-			description: "父会话 ID（可选，缺省表示无父会话）"
+			description: "父会话 ID"
 		}
 	},
 	required: ["sessionId", "label"]
@@ -4091,7 +4091,7 @@ const ARTIFACT_REF_SCHEMA = {
 		},
 		label: {
 			type: "string",
-			description: "展示标签"
+			description: "标签"
 		}
 	},
 	required: ["location", "label"]
@@ -4343,19 +4343,18 @@ function buildCollaborationTools(deps) {
 		})),
 		{
 			name: "router_record_create",
-			description: "新建一条工作记录（任务说明 task / 分工 assignment / 工作报告 report / 汇总 summary）。rootSessionId 是整棵任务树的根会话，必须显式传入，不要拿当前会话 ID 充当根会话。空 body 合法，空 title 不合法。",
+			description: "新建一条工作记录（task/assignment/report/summary）。空 body 合法，title 必须非空。",
 			parameters: {
 				type: "object",
 				additionalProperties: false,
 				properties: {
 					rootSessionId: {
 						type: "string",
-						description: "根会话 ID（显式传入，不可推断）"
+						description: "根会话 ID（整棵任务树的根，显式传入）"
 					},
 					input: {
 						type: "object",
 						additionalProperties: false,
-						description: "新建记录入参",
 						properties: {
 							kind: {
 								type: "string",
@@ -4364,7 +4363,7 @@ function buildCollaborationTools(deps) {
 							},
 							taskId: {
 								type: "string",
-								description: "归属任务 ID（非任务记录必填；任务记录会忽略并等于本次记录 ID）"
+								description: "归属任务 ID（非 task 记录必填；task 记录自动等于自身 ID）"
 							},
 							parentRecordId: {
 								type: "string",
@@ -4464,7 +4463,7 @@ function buildCollaborationTools(deps) {
 		},
 		{
 			name: "router_record_list",
-			description: "列举某根会话下的工作记录，可按 taskId 或 kind 过滤。无匹配返回空列表。rootSessionId 必须显式传入。",
+			description: "列举根会话下的工作记录（可按 taskId / kind 过滤），无匹配返回空数组。",
 			parameters: {
 				type: "object",
 				additionalProperties: false,
@@ -4476,7 +4475,6 @@ function buildCollaborationTools(deps) {
 					query: {
 						type: "object",
 						additionalProperties: false,
-						description: "可选过滤条件",
 						properties: {
 							taskId: {
 								type: "string",
@@ -4508,7 +4506,7 @@ function buildCollaborationTools(deps) {
 		},
 		{
 			name: "router_record_update",
-			description: "更新一条记录的标题/正文/工作标签/关联会话/成果引用。种类、归属（taskId/rootSessionId）与创建时间不可更新。",
+			description: "按补丁更新一条记录的可改字段（title/body/workLabel/sessions/artifacts）；kind、taskId、rootSessionId、createdAt 不可改。",
 			parameters: {
 				type: "object",
 				additionalProperties: false,
@@ -4528,7 +4526,6 @@ function buildCollaborationTools(deps) {
 					patch: {
 						type: "object",
 						additionalProperties: false,
-						description: "更新补丁（只含可改字段）",
 						properties: {
 							title: {
 								type: "string",
@@ -4588,7 +4585,7 @@ function buildCollaborationTools(deps) {
 		},
 		{
 			name: "router_role_list",
-			description: "列出全部角色模板（专业类型）。dispatch/派发专业类型时只从这里选，不要凭记忆或猜测。",
+			description: "列出全部角色模板摘要（id/name/summary）。派发前从这里选角色名，不要凭记忆猜。",
 			parameters: {
 				type: "object",
 				additionalProperties: false,
@@ -4633,18 +4630,17 @@ function buildCollaborationTools(deps) {
 		},
 		{
 			name: "router_role_save",
-			description: "创建或修改角色模板（按名 upsert：同名覆盖职责说明，角色 ID 与文件路径不变）。角色模板是职责文本，一个角色一个 md 文件（文件名 = 角色 ID），可直接手工编辑。带 id 时按该 ID 更新（改名只改内容）；名称全局唯一，与别的角色重名会报错。",
+			description: "新增或更新角色职责模板：给 id 按 id 更新（可改名）；不给 id 按 name upsert（同名覆盖正文、ID 不变）。name 全局唯一。",
 			parameters: {
 				type: "object",
 				additionalProperties: false,
 				properties: { input: {
 					type: "object",
 					additionalProperties: false,
-					description: "模板入参",
 					properties: {
 						id: {
 							type: "string",
-							description: "角色 ID（可选；给了就按该 ID 更新，ID 与文件路径不变）"
+							description: "角色 ID（可选；给了按 id 更新，ID 不变）"
 						},
 						name: {
 							type: "string",

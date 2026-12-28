@@ -3,7 +3,7 @@
  *
  * - 删除活跃任务注入：正文里不再有「活跃任务」段。
  * - 根会话快照：中性身份、协作目录/文件是事实源、十条工具与记录种类、当前会话 ID、
- *   rootSessionId = 本会话 ID、Router 手册全文、角色目录（名称+职责首行）、工具用法与规则更新。
+ *   rootSessionId = 本会话 ID、Router 手册全文、工具用法与规则更新（角色目录不内联，用 router_role_list 按需查）。
  * - 子会话快照：同一身份、协作目录与工具名、本会话/根/父会话、角色名与职责全文、子会话工作协议；
  *   不含手册、角色目录、任务总览。
  * - context 行注册唯一一条 complete:true 的 router-rules section（不再注册 context）；
@@ -52,13 +52,13 @@ describe('buildCollaborationContext — 会话级固定规则正文', () => {
     }
   })
 
-  it('根会话快照：rootSessionId = 本会话 ID + Router 手册全文 + 角色目录 + 工具用法', () => {
+  it('根会话快照：rootSessionId = 本会话 ID + Router 手册全文 + 工具用法；角色目录不内联、指引按需查 router_role_list', () => {
     const out = buildCollaborationContext({
       sessionId: 'root-1', dataDir: '/data/plugin', sessionKind: 'root',
       routerPrompt: '手册正文：拷问式对齐。',
       routerPromptPath: '/data/plugin/collaboration/prompts/router.md',
       roles: [
-        { name: '执行者', description: '按分工完成改动并自检。\n\n详细职责不进目录。' },
+        { name: '执行者', description: '按分工完成改动并自检。' },
         { name: '测试工程师', description: '写用例并跑回归。' },
       ],
     })
@@ -66,23 +66,23 @@ describe('buildCollaborationContext — 会话级固定规则正文', () => {
     expect(out).toContain('## Router 手册')
     expect(out).toContain('手册正文：拷问式对齐。')
     expect(out).toContain('/data/plugin/collaboration/prompts/router.md')
-    expect(out).toContain('角色模板（专业类型）')
-    expect(out).toContain('- 执行者：按分工完成改动并自检。')
-    expect(out).toContain('- 测试工程师：写用例并跑回归。')
-    expect(out).not.toContain('详细职责不进目录。')
+    expect(out).not.toContain('角色模板（专业类型）')
+    expect(out).not.toContain('- 执行者：')
+    expect(out).not.toContain('- 测试工程师：')
     expect(out).toContain(RULES_TOOL_USAGE_HEADING)
+    expect(out).toContain('router_role_list')
     expect(out).toContain('router_record_list')
     expect(out).toContain('工作台刷新')
     expect(out).not.toContain('## 你的角色与职责')
   })
 
-  it('根会话角色目录三种状态：空目录写「暂无角色模板」；目录失败写固定句；未提供写暂不可用', () => {
-    const empty = buildCollaborationContext({ sessionId: 'root', dataDir: '/d', sessionKind: 'root', routerPrompt: 'H', roles: [] })
-    expect(empty).toContain('暂无角色模板')
-    const failed = buildCollaborationContext({ sessionId: 'root', dataDir: '/d', sessionKind: 'root', routerPrompt: 'H', roleCatalogFailed: true })
-    expect(failed).toContain('角色目录读取失败，用 router_role_list 查询')
-    const unknown = buildCollaborationContext({ sessionId: 'root', dataDir: '/d', sessionKind: 'root', routerPrompt: 'H' })
-    expect(unknown).toContain('暂不可用')
+  it('根会话无论角色目录为空、读取失败或未加载，都不内联角色目录，统一指引 router_role_list', () => {
+    for (const extra of [{ roles: [] }, { roleCatalogFailed: true }, {}]) {
+      const out = buildCollaborationContext({ sessionId: 'root', dataDir: '/d', sessionKind: 'root', routerPrompt: 'H', ...extra })
+      expect(out).not.toContain('角色模板（专业类型）')
+      expect(out).not.toContain('暂无角色模板')
+      expect(out).toContain('router_role_list')
+    }
   })
 
   it('子会话快照：身份/目录/工具 + 本会话/根/父会话 + 职责全文 + 工作协议；不含手册与角色目录', () => {

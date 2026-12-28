@@ -8,8 +8,8 @@
  * 方案 B 的核心变化：
  * - **不再注入活跃任务**（删除原 renderTasks 与 tasks 入参）；工作记录只由工具按需查询。
  * - 根会话快照包含：中性身份、协作目录与「文件是唯一事实源」、十条工具与记录种类、
- *   当前会话 ID 与「rootSessionId = 本会话 ID」、Router 手册全文、角色目录（名称 + 职责首行）
- *   与工具用法（记录按需查、规则固定、刷新走工作台）。
+ *   当前会话 ID 与「rootSessionId = 本会话 ID」、Router 手册全文与工具用法。
+ *   角色目录不内联进系统提示词，改为需要派活时用 router_role_list 现查。
  * - 子会话快照包含：同一句中性身份、协作目录与工具名、本会话 ID / 根会话 ID / 父会话 ID、
  *   角色名与职责全文、子会话工作协议（taskId、报告链、不要猜根会话）。
  * - 不含手册、角色目录、任务总览。
@@ -21,7 +21,6 @@ import { personaPrompt } from './prompt.ts'
 import { CollaborationError } from './types.ts'
 import { COLLABORATION_TOOL_NAMES } from './tools.ts'
 import type { RoleDuty, SessionKind } from './role-duty.ts'
-import { roleDutySummary } from './roles.ts'
 
 /** 协作目录名（与 RecordStore/RoleStore 的命名空间一致；只拼一次）。 */
 const COLLABORATION_DIR = 'collaboration'
@@ -32,8 +31,9 @@ export const UNAVAILABLE_RULES_NOTE = '规则快照不可用，用工具查记�
 /** 根会话快照里的工具用法与规则更新说明（纯静态，逐字稳定）。 */
 export const RULES_TOOL_USAGE_HEADING = '## 工具用法与规则更新'
 export const RULES_TOOL_USAGE_LINES = [
+  '- 角色清单不固定注入系统提示词：需要派发子会话时先调 router_role_list 查最新角色名与职责摘要，再按需用 router_role_read 查详情，不要凭记忆猜角色名。',
   '- 工作记录（task / assignment / report / summary）不自动注入上下文；查记录用 router_record_list / router_record_read，派发用 router_dispatch，交接用 router_compact（阶段结束、进入新阶段或上下文明显变长时再调）。',
-  '- 规则（Router 手册、角色目录、角色职责）在本会话创建时固定进系统提示词；改规则只影响之后新开的会话。要让本会话生效，请人在工作台刷新该会话的规则（POST /router/collaboration/session-rules/refresh）。',
+  '- 规则（Router 手册或角色职责）在本会话创建时固定进系统提示词；改规则只影响之后新开的会话。要让本会话生效，请人在工作台刷新该会话的规则（POST /router/collaboration/session-rules/refresh）。',
 ].join('\n')
 
 export interface CollaborationContextInput {
@@ -41,10 +41,7 @@ export interface CollaborationContextInput {
   sessionId: string
   /** 插件数据根，内部拼一次 collaboration 子目录。 */
   dataDir: string
-  /**
-   * 角色模板清单（根会话懒生成时来自同步角色目录缓存；undefined = 未提供/尚未加载）。
-   * 只用于根会话快照。
-   */
+  /** 保留入参兼容旧调用方；角色目录自 2026-12-28 起不再内联进系统提示词。 */
   roles?: ReadonlyArray<{ name: string; description: string }>
   /** 角色目录读取失败（懒生成时目录读失败）：写固定句「角色目录读取失败，用 router_role_list 查询」。 */
   roleCatalogFailed?: boolean
@@ -118,7 +115,7 @@ export function buildCollaborationContext(input: CollaborationContextInput): str
   if (isChild) {
     lines.push('', ...renderRoleSection(input), ...renderChildProtocol(input))
   } else {
-    lines.push('', ...renderRoleSection(input), ...renderRoles(input.roles, input.roleCatalogFailed), '', RULES_TOOL_USAGE_HEADING, RULES_TOOL_USAGE_LINES)
+    lines.push('', ...renderRoleSection(input), RULES_TOOL_USAGE_HEADING, RULES_TOOL_USAGE_LINES)
   }
   // 去掉末尾多余空行，保证正文稳定以非空行结尾。
   while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop()
@@ -199,23 +196,3 @@ function renderChildProtocol(input: CollaborationContextInput): string[] {
   lines.push('- rootSessionId 必须由上级显式传入；拿不到就问上级，不要自行推断或猜测。')
   return lines
 }
-
-/** 角色清单段：注入名称与首行摘要（v2 两层结构）+ 用法指引；缺失/失败/为空各自如实说明并指向工具。 */
-function renderRoles(roles: ReadonlyArray<{ name: string; description: string }> | undefined, failed?: boolean): string[] {
-  const header = '角色模板（专业类型）：派子会话时只写任务要求；选中角色的职责说明由代码注入子会话的系统提示词。'
-  if (failed === true) {
-    return [header, '角色目录读取失败，用 router_role_list 查询。']
-  }
-  if (roles === undefined) {
-    return [header, '角色清单暂不可用（尚未加载完成）：用 router_role_list 查询最新。']
-  }
-  if (roles.length === 0) {
-    return [header, '暂无角色模板：用 router_role_save 新建，或在协作页角色区创建。']
-  }
-  return [
-    header,
-    ...roles.map((role) => `- ${role.name}：${roleDutySummary(role.description) === '' ? '（无职责说明）' : roleDutySummary(role.description)}`),
-    '最新清单与详情用 router_role_list / router_role_read 查询；router_role_save 可新增或修改。',
-  ]
-}
-

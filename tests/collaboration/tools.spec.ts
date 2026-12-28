@@ -628,3 +628,22 @@ describe('router_role_save — 角色保存成功后同步重读角色目录缓�
     expect(refreshed).toBe(1)
   })
 })
+
+describe('router_* 工具 schema 瘦身', () => {
+  it('十条工具 schema 总体积控制在 20KB 以内，且不含与手册重复的策略长文', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'router-tool-size-'))
+    try {
+      const records = createRecordStore(dir)
+      const roles = createRoleStore(dir)
+      const tools = buildCollaborationTools({ records, roles })
+      const totalBytes = Buffer.byteLength(JSON.stringify(tools.map(({ name, description, parameters }) => ({ name, description, parameters }))), 'utf8')
+      expect(totalBytes).toBeLessThan(20000)
+      for (const tool of tools) {
+        expect(tool.description).not.toContain('先想的是把它拆成几个更小的任务')
+        expect(tool.description).not.toContain('判定向先看')
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+})

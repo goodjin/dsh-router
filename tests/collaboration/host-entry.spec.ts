@@ -255,13 +255,13 @@ describe('entry 启动就绪门槛（B-1 / D3）', () => {
     // 等启动链完成：下一次组装生成完整快照（含种子角色 + 盘上用户手册），且落盘。
     await waitUntil(async () => {
       const text = face.sessionRules.textFor('root-ready')
-      return text.includes('执行者') && text.includes('CUSTOM_HANDBOOK')
+      return text.includes('router_role_list') && text.includes('CUSTOM_HANDBOOK')
     }, 3000)
     await face.sessionRules.flush()
     const parsed = JSON.parse(await readFile(rulesFile, 'utf8')) as { text: string }
-    expect(parsed.text).toContain('执行者')
+    expect(parsed.text).toContain('router_role_list')
     expect(parsed.text).toContain('CUSTOM_HANDBOOK')
-    expect(parsed.text).not.toContain('暂无角色模板')
+    expect(parsed.text).not.toContain('- 执行者：')
   })
 })
 
