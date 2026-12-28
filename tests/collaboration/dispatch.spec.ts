@@ -408,7 +408,7 @@ describe('dispatch_spawns_and_records — 创建子会话并登记分工记录',
     expect(schema.properties?.mode?.description).toContain('spawn')
     expect(schema.properties?.mode?.description).toContain('continue')
     expect(tool.description).not.toContain('fork')
-    expect(tool.description).toContain('背景由任务说明、交接单与工作记录传递')
+    expect(schema.properties?.mode?.description).toContain('不继承对话历史')
     expect(tool.description).toContain('只在 spawn 生效')
   })
 
@@ -893,7 +893,7 @@ describe('dispatch role models', () => {
     expect(properties).toHaveProperty('provider')
     expect(properties).toHaveProperty('model')
     expect(tool.description).toContain('显式指定')
-    expect(tool.description).toContain('provider + model')
+    expect(tool.description).toContain('provider+model')
   })
 
   it('continue 带 provider 或 model 时 INVALID_INPUT，不投递也不改任务正文', async () => {

@@ -39,6 +39,8 @@ const NAMESPACE = 'collaboration'
 const SESSIONS_DIR = 'sessions'
 const PROMPTS_REL = 'prompts/router.md'
 const RULES_VERSION = 1 as const
+/** 快照内容协议号：v2 起根会话不再内联角色目录（改由 router_role_list 按需查），旧快照读盘时自动重建一次。 */
+const RULES_PROTOCOL_TAG = 'router-rules-v2'
 const SAFETY_FILE = '.safety.json'
 const RULES_SUFFIX = '.rules.json'
 
@@ -447,7 +449,7 @@ export function createSessionRulesService(deps: SessionRulesDeps): SessionRulesS
       text,
       now: now(),
       sources: {
-        protocol: sha256('router-rules-v1'),
+        protocol: sha256(RULES_PROTOCOL_TAG),
         handbook: sha256(handbook),
         roleCatalog: sha256(JSON.stringify(catalog)),
         duty: null,
@@ -473,7 +475,7 @@ export function createSessionRulesService(deps: SessionRulesDeps): SessionRulesS
       parentSessionId: input.parentSessionId,
       now: now(),
       sources: {
-        protocol: sha256('router-rules-v1'),
+        protocol: sha256(RULES_PROTOCOL_TAG),
         handbook: null,
         roleCatalog: null,
         duty: sha256(`${input.roleName}\n${input.description}`),
@@ -508,6 +510,22 @@ export function createSessionRulesService(deps: SessionRulesDeps): SessionRulesS
     })
     lazyWrites.set(sessionId, run)
     return run
+  }
+
+  function startProtocolRewrite(sessionId: string, file: SessionRulesFile): void {
+    const existing = lazyWrites.get(sessionId)
+    if (existing !== undefined) return
+    let run: Promise<void>
+    run = enqueueWrite(sessionId, async () => {
+      try {
+        await writeRulesFile(deps, sessionId, file, { overwrite: true, kind: 'refresh' })
+      } catch (error) {
+        warn('protocol snapshot rewrite failed', error)
+      }
+    }).finally(() => {
+      if (lazyWrites.get(sessionId) === run) lazyWrites.delete(sessionId)
+    })
+    lazyWrites.set(sessionId, run)
   }
 
   function stateFromSnapshot(snap: SessionRulesFile, safety: SafetyState): SessionState {
@@ -546,6 +564,15 @@ export function createSessionRulesService(deps: SessionRulesDeps): SessionRulesS
       let state = getState(sessionId)
       if (state === undefined) {
         const file = readRulesFileSync(deps.dataDir, sessionId)
+        if (file !== undefined && file.kind === 'root' && file.sources.protocol !== sha256(RULES_PROTOCOL_TAG)) {
+          // 协议升级（v1 内联角色目录 → v2 按需 router_role_list）：就绪后用最新手册重建根快照一次并落盘。
+          if (!isReady()) return unavailableRulesText(deps.dataDir)
+          const rebuilt = buildRootFile(sessionId)
+          state = stateFromSnapshot(rebuilt, { adoptedIds: [], text: '' })
+          setState(sessionId, state)
+          startProtocolRewrite(sessionId, rebuilt)
+          return applySecurity(state, sessionId)
+        }
         if (file !== undefined) {
           state = stateFromSnapshot(file, readSafetyFileSync(deps.dataDir, sessionId))
           setState(sessionId, state)

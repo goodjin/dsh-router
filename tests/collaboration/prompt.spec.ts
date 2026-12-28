@@ -150,14 +150,12 @@ describe('routerPrompt — Router 视角的手册文本', () => {
     expect(routerPrompt).toContain('router_compact')
     expect(routerPrompt).toContain('交接单')
     expect(routerPrompt).toMatch(/含更早的交接单/)
-    expect(routerPrompt).toMatch(/什么时候调/)
     expect(routerPrompt).toMatch(/交接之前先把关键决策写进任务描述/)
     expect(routerPrompt).toContain('compacted:false')
     expect(routerPrompt).toContain('不需要重新组队')
-    // 需求背景四点（brief）：能写就写、不掌握可留空
+    // 需求背景四点（brief）由工具 schema 说明格式，手册只点名参数
     expect(routerPrompt).toContain('brief')
     expect(routerPrompt).toContain('需求背景四点')
-    expect(routerPrompt).toMatch(/不强求四点全有/)
     expect(routerPrompt).not.toContain('任务列表检查点')
     expect(routerPrompt).not.toContain('上一次压缩以来')
   })

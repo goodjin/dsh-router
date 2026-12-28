@@ -2,7 +2,7 @@
  * Router 手册 / 角色职责在会话级规则快照里的隔离测试（方案 B 第一块）。
  *
  * 判据仍是盘上的会话绑定文件（kind）：
- * - 根会话（无绑定）：快照里有 Router 手册 + 角色目录，没有职责段；
+ * - 根会话（无绑定）：快照里有 Router 手册（不内联角色目录，指引 router_role_list），没有职责段；
  * - 被派发的子会话：快照里有职责全文，**手册一个字都不进**；
  * - 子会话职责解析失败：只返回固定常量（不泄漏手册、不渲染坏职责）。
  */
@@ -56,7 +56,7 @@ const MANUAL_MARK = '## Router 手册'
 const DUTY_MARK = '## 你的角色与职责'
 
 describe('会话规则快照：手册只在根会话，子会话只有职责', () => {
-  it('根会话（没有绑定文件）：快照含 Router 手册 + 角色目录，不含职责段', async () => {
+  it('根会话（没有绑定文件）：快照含 Router 手册、不内联角色目录（指引 router_role_list）、不含职责段', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'router-manual-root-'))
     roots.push(dir)
     const records = createRecordStore(dir)
@@ -68,8 +68,9 @@ describe('会话规则快照：手册只在根会话，子会话只有职责', (
     expect(text).toContain(MANUAL_MARK)
     expect(text).toContain('你是 Router 主会话。')
     expect(text).toContain('collaboration/prompts/router.md')
-    expect(text).toContain('角色模板（专业类型）')
-    expect(text).toContain('执行者：按分工完成改动并自检。')
+    expect(text).not.toContain('角色模板（专业类型）')
+    expect(text).not.toContain('执行者：按分工完成改动并自检。')
+    expect(text).toContain('router_role_list')
     expect(text).not.toContain(DUTY_MARK)
   })
 

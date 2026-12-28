@@ -400,59 +400,46 @@ export function buildDispatchTool(deps: DispatchDeps): ToolDefinition {
   return {
     name: 'router_dispatch',
     description:
-      '按角色派发子会话（职责由代码注入子会话的系统提示词；初始指令最前面还有一段所有成员共享的「任务背景」）。' +
-      '传入角色名（须已存在于角色库）、任务内容与派发方式；' +
-      '创建成功自动登记一条分工记录（关联子会话、待处理标签）。' +
-      '归属任务两种给法：给 taskId → 在该任务下派发；省略 taskId → 自动新建一条任务（taskTitle 必填；' +
-      'parentTaskId 可选，新任务作为它的子任务，通常传主任务）。' +
-      'spawn=轻装新建（默认，材料自足，子会话不继承你的对话历史；子会话的背景由任务说明、交接单与工作记录传递，子会话自己读记录）；' +
-      'continue=向既有子会话追加要求（expectedChildId 必填，从该任务的分工记录取；追加要求会自动拼进它归属的任务描述，消息末尾附一行职责要点）。' +
-      '子会话模型可按能力级别自动选（level 参数，高/中/低，不传默认中），或显式指定 provider + model（必须成对提供），或用 models 传入显式模型列表（provider+model 对象数组）；' +
-      '自动选：从宿主可路由目录里该级别的模型（显式标签 > 内置预填 > 默认中）均匀随机选一个，排成回退链；熔断中的模型会被跳过（按提供方+模型逐个记，出错后一段时间内不参与回退），' +
-      '全部熔断时仍照常派；目录里已不存在的模型与额度不足的模型自动跳过（都不作为起点、不进回退链，目录/额度说明块写明）；' +
-      '所选级别没有可路由模型时退到「中」再派（level.fallback 写明原因）；「中」也没有可路由模型时拒绝派发并说明（建任务前拒绝，不留孤儿任务）。' +
-      '显式指定：传 provider + model（提供方 id + 模型 id，取值来自宿主模型目录），校验目录可路由后作为派发首项；' +
-      '失败后回退链去重续接既有按 level 得到的候选；不传则完全按 level 自动选。' +
-      '显式模型列表（models）：provider+model 对象数组，至少 1 项、无上限；与 provider/model 互斥，只在 spawn 生效；' +
-      '列表内按配置权重选首项，其余按同一顺序作为回退链；失败只在列表内回退，不从全局按 level 选候选。' +
-      '推理强度按换过去那个模型自己的中间档给：目录能查到它声明的档位时取中间一档，查不到就不带这一项（按模型/通道自己的默认）。' +
-      'rootSessionId 必须显式传入。',
+      '按角色派发子会话（职责由代码注入子会话系统提示词，task 里不重复角色职责；初始指令自动带顶层任务背景块），成功后自动登记 assignment 分工记录。' +
+      '任务归属：传 taskId 挂在该任务下；省略 taskId 自动新建任务（taskTitle 必填，可选 parentTaskId）。' +
+      '模型选择三选一（只在 spawn 生效，continue 不改模型）：level 按能力级别自动选并组回退链（默认 medium，无路由模型退中档）；显式指定 provider+model 成对首项；显式模型列表 models（{provider,model} 数组）按权重选首项、其余依次回退（失败只在列表内回退）。' +
+      '不传 provider/model/models 时按 level 自动选；与既有分工续接用 continue 模式。',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        rootSessionId: { type: 'string', description: '根会话 ID（显式传入，不可推断）' },
-        role: { type: 'string', description: '角色名（角色库中的名称，如 执行者/调研员/评审员）' },
+        rootSessionId: { type: 'string', description: '根会话 ID（整棵任务树的根会话，显式传入）' },
+        role: { type: 'string', description: '角色库中的角色名（用 router_role_list 查询）' },
         task: { type: 'string', description: '给该角色的任务内容（目标、约束、验收条件、材料位置）' },
         mode: {
           type: 'string',
           enum: [...DISPATCH_MODES],
-          description: 'spawn 新建子会话（默认，轻装不继承对话历史，背景靠任务说明、交接单与记录传递）；continue 向 expectedChildId 指定的既有子会话追加要求，失败不换模式',
+          description: 'spawn=新建轻量子会话（不继承对话历史，靠 task 与记录传递材料）；continue=向 expectedChildId 指定的既有子会话追加要求（自动拼入任务描述）',
         },
         title: {
           type: 'string',
-          description: '给新建子会话起的标题，去首尾空白后非空、最多 80 个 UTF-8 字节；不传时自动起一个「任务摘要（角色名）」的默认标题（最多 40 字摘要），续派时若子会话还没有标题也会补写一个。设置后固定为子会话标题，不被自动生成覆盖。只在 spawn 生效，continue 不接受',
+          description: '固定子会话标题（去首尾空白后非空、最多 80 个 UTF-8 字节；只在 spawn 生效；不传自动起标题，设置后不被自动生成覆盖）',
         },
-        provider: { type: 'string', description: '模型提供方 id（宿主模型目录里的提供方）；与 model 必须成对提供，只在 spawn 生效；与 models 互斥；不传则按 level 自动选' },
-        model: { type: 'string', description: '模型 id（该提供方下的模型）；与 provider 必须成对提供，只在 spawn 生效；与 models 互斥；不传则按 level 自动选' },
+        provider: { type: 'string', description: '模型提供方 id；须与 model 成对传（仅 spawn，与 models 互斥；不传则按 level 选）' },
+        model: { type: 'string', description: '模型 id；须与 provider 成对传（仅 spawn，与 models 互斥）' },
         models: {
           type: 'array',
-          description: '显式模型列表：provider+model 对象数组（至少 1 项，无上限）；与 provider/model 互斥，只在 spawn 生效；列表内按配置权重选首项、其余按同一顺序回退，失败只在列表内回退，不从全局按 level 选候选',
+          description: '显式模型列表（≥1 项；仅 spawn，与 provider/model 互斥；列表内选首项，失败只在列表内回退）',
           items: {
             type: 'object',
             additionalProperties: false,
             properties: {
-              provider: { type: 'string', description: '模型提供方 id（宿主模型目录里的提供方）' },
-              model: { type: 'string', description: '模型 id（该提供方下的模型）' },
+              provider: { type: 'string', description: '模型提供方 id' },
+              model: { type: 'string', description: '模型 id' },
             },
             required: ['provider', 'model'],
           },
         },
-        level: { type: 'string', enum: [...DISPATCH_LEVELS], description: '能力级别：high/medium/low（界面显示 高/中/低），不传默认 medium；只对 spawn 生效。不传 provider/model 时从该级别的候选里均匀随机选一个并自动排成回退链' },
-        taskId: { type: 'string', description: '归属任务的记录 ID（给了就在该任务下派发；省略则自动新建任务）' },
-        taskTitle: { type: 'string', description: '省略 taskId 时必填：自动新建的任务标题' },
-        parentTaskId: { type: 'string', description: '省略 taskId 时可选：新任务挂在这个父任务下（通常传主任务）' },
-        expectedChildId: { type: 'string', description: '仅 continue 必填：从归属任务的分工记录（assignment.sessions）取得的确切子会话 ID' },
+        level: { type: 'string', enum: [...DISPATCH_LEVELS], description: '能力级别，默认 medium；未指定 provider/model/models 时按此级别自动选模型（仅 spawn）' },
+        taskId: { type: 'string', description: '归属任务记录 ID（给了挂到该任务下；省略自动新建任务）' },
+        taskTitle: { type: 'string', description: '自动新建任务的标题（省略 taskId 时必填）' },
+        parentTaskId: { type: 'string', description: '自动新建任务时的父任务 ID（可选，通常传主任务）' },
+        expectedChildId: { type: 'string', description: 'continue 模式必填：目标子会话 ID（取自该任务分工记录 assignment.sessions）' },
       },
       required: ['rootSessionId', 'role', 'task', 'mode'],
     },

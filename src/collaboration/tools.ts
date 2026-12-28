@@ -86,9 +86,9 @@ const SESSION_LINK_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   properties: {
-    sessionId: { type: 'string', description: '关联会话 ID' },
-    label: { type: 'string', description: '展示标签' },
-    parentSessionId: { type: 'string', description: '父会话 ID（可选，缺省表示无父会话）' },
+    sessionId: { type: 'string', description: '会话 ID' },
+    label: { type: 'string', description: '标签' },
+    parentSessionId: { type: 'string', description: '父会话 ID' },
   },
   required: ['sessionId', 'label'],
 }
@@ -99,7 +99,7 @@ const ARTIFACT_REF_SCHEMA = {
   additionalProperties: false,
   properties: {
     location: { type: 'string', description: '成果位置' },
-    label: { type: 'string', description: '展示标签' },
+    label: { type: 'string', description: '标签' },
   },
   required: ['location', 'label'],
 }
@@ -328,24 +328,20 @@ export function buildCollaborationTools(deps: {
     })),
     {
       name: 'router_record_create',
-      description:
-        '新建一条工作记录（任务说明 task / 分工 assignment / 工作报告 report / 汇总 summary）。' +
-        'rootSessionId 是整棵任务树的根会话，必须显式传入，不要拿当前会话 ID 充当根会话。' +
-        '空 body 合法，空 title 不合法。',
+      description: '新建一条工作记录（task/assignment/report/summary）。空 body 合法，title 必须非空。',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
-          rootSessionId: { type: 'string', description: '根会话 ID（显式传入，不可推断）' },
+          rootSessionId: { type: 'string', description: '根会话 ID（整棵任务树的根，显式传入）' },
           input: {
             type: 'object',
             additionalProperties: false,
-            description: '新建记录入参',
             properties: {
               kind: { type: 'string', enum: [...RECORD_KINDS], description: '记录种类' },
               taskId: {
                 type: 'string',
-                description: '归属任务 ID（非任务记录必填；任务记录会忽略并等于本次记录 ID）',
+                description: '归属任务 ID（非 task 记录必填；task 记录自动等于自身 ID）',
               },
               parentRecordId: { type: 'string', description: '父记录编号（同任务内，可选）' },
               title: { type: 'string', description: '标题（非空）' },
@@ -401,9 +397,7 @@ export function buildCollaborationTools(deps: {
     },
     {
       name: 'router_record_list',
-      description:
-        '列举某根会话下的工作记录，可按 taskId 或 kind 过滤。无匹配返回空列表。' +
-        'rootSessionId 必须显式传入。',
+      description: '列举根会话下的工作记录（可按 taskId / kind 过滤），无匹配返回空数组。',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -412,7 +406,6 @@ export function buildCollaborationTools(deps: {
           query: {
             type: 'object',
             additionalProperties: false,
-            description: '可选过滤条件',
             properties: {
               taskId: { type: 'string', description: '只列该任务' },
               kind: { type: 'string', enum: [...RECORD_KINDS], description: '只列该种类' },
@@ -431,9 +424,7 @@ export function buildCollaborationTools(deps: {
     },
     {
       name: 'router_record_update',
-      description:
-        '更新一条记录的标题/正文/工作标签/关联会话/成果引用。' +
-        '种类、归属（taskId/rootSessionId）与创建时间不可更新。',
+      description: '按补丁更新一条记录的可改字段（title/body/workLabel/sessions/artifacts）；kind、taskId、rootSessionId、createdAt 不可改。',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -444,7 +435,6 @@ export function buildCollaborationTools(deps: {
           patch: {
             type: 'object',
             additionalProperties: false,
-            description: '更新补丁（只含可改字段）',
             properties: {
               title: { type: 'string', description: '新标题（非空）' },
               body: { type: 'string', description: '新正文' },
@@ -478,7 +468,7 @@ export function buildCollaborationTools(deps: {
     },
     {
       name: 'router_role_list',
-      description: '列出全部角色模板（专业类型）。dispatch/派发专业类型时只从这里选，不要凭记忆或猜测。',
+      description: '列出全部角色模板摘要（id/name/summary）。派发前从这里选角色名，不要凭记忆猜。',
       parameters: { type: 'object', additionalProperties: false, properties: {} },
       output: { schema: { type: 'array', items: ROLE_SUMMARY_SCHEMA }, render: jsonRender },
       async execute(args: unknown): Promise<unknown> {
@@ -505,10 +495,7 @@ export function buildCollaborationTools(deps: {
     },
     {
       name: 'router_role_save',
-      description:
-        '创建或修改角色模板（按名 upsert：同名覆盖职责说明，角色 ID 与文件路径不变）。' +
-        '角色模板是职责文本，一个角色一个 md 文件（文件名 = 角色 ID），可直接手工编辑。' +
-        '带 id 时按该 ID 更新（改名只改内容）；名称全局唯一，与别的角色重名会报错。',
+      description: '新增或更新角色职责模板：给 id 按 id 更新（可改名）；不给 id 按 name upsert（同名覆盖正文、ID 不变）。name 全局唯一。',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -516,9 +503,8 @@ export function buildCollaborationTools(deps: {
           input: {
             type: 'object',
             additionalProperties: false,
-            description: '模板入参',
             properties: {
-              id: { type: 'string', description: '角色 ID（可选；给了就按该 ID 更新，ID 与文件路径不变）' },
+              id: { type: 'string', description: '角色 ID（可选；给了按 id 更新，ID 不变）' },
               name: { type: 'string', description: '角色名（非空；与别的角色重名会报错）' },
               description: { type: 'string', description: '职责说明' },
             },

@@ -2449,7 +2449,7 @@ function createRoleDutyService(deps) {
 * 由宿主 DSH 配置，本层不新造网络或通信通道，只负责记录、记忆与通知规则文本。
 */
 /** 预设 persona 的兜底人设：一句中性身份，不承载协作规则。 */
-const personaPrompt = ["你是 DSH Router 协作环境中的一个会话：协作规则在本会话开始时已固定注入系统提示词（根会话得到 Router 手册与角色目录，子会话得到自己的角色与职责），按注入的规则行事。"].join("\n");
+const personaPrompt = ["你是 DSH Router 协作环境中的一个会话：协作规则在本会话开始时已固定注入系统提示词（根会话得到 Router 手册，子会话得到自己的角色与职责），按注入的规则行事。"].join("\n");
 /** Router 手册默认文本（Router 视角）。种文件与读失败兜底都用这一份。 */
 const routerPrompt = [
 	"你是轻量团队协作中的 Router 主会话——本会话直接担任主管：与用户交流、理解需求、组队、派发、",
@@ -2561,12 +2561,8 @@ const routerPrompt = [
 	"",
 	"## 显式指定模型（provider + model / models 列表）",
 	"",
-	"需要指定具体模型时，同时传 provider（宿主模型目录里的提供方 id）和 model（该提供方下的模型 id），",
-	"或用 models 传一组 {provider, model} 对象（与 provider/model 互斥）：",
-	"- 单个模型：校验宿主模型目录可路由后，指定模型作为派发首项；失败后回退链去重续接按 level 选出的候选；",
-	"- 模型列表（models）：至少 1 项、无上限；列表内按配置权重选首项、其余按同一顺序作为回退链，失败只在列表内回退，不从全局按 level 选；",
-	"- 取值来自宿主模型目录（与模型设置/能力级别面板一致）；不确定就不要传，按 level 自动选；",
-	"- 只在 spawn 生效；continue 模式不接受（追加要求不能改模型）。",
+	"取值来自宿主模型目录（与模型设置/能力级别面板一致）；不确定就不要传，按 level 自动选。",
+	"参数组合、互斥与回退规则见 router_dispatch 工具说明。只在 spawn 生效；continue 模式不接受（追加要求不能改模型）。",
 	"",
 	"## 按任务类型组队（八类）",
 	"1. 需求理解与PRD：派「需求与PRD工程师」澄清并撰写 PRD；完稿后派「PRD审核员」做覆盖回扫与场景走查（需要用户视角时加派「交互设计师」），差异/漏洞清单转回撰写者修复，最多三轮，仍不过判失败上报；PRD 定稿后再决定是否进入开发。",
@@ -2589,30 +2585,20 @@ const routerPrompt = [
 	"- 找茬员只读不改：产出带证据/位置的问题清单，区分阻断与非阻断，指出应返回哪个环节（设计 / 实现 / 测试 / 文档），修改交对应环节的实现方。",
 	"",
 	"## 上下文与自交接（自己交给自己，用 router_compact）",
-	"本会话的规则（Router 手册、角色目录、角色职责）在会话创建时就固定进系统提示词，之后不再每步重渲染；改规则只影响之后新开的会话，要让本会话生效请人在工作台刷新该会话的规则。",
+	"本会话的规则（Router 手册或角色职责）在会话创建时就固定进系统提示词，之后不再每步重渲染；改规则只影响之后新开的会话，要让本会话生效请人在工作台刷新该会话的规则。",
 	"工作记录（task / assignment / report / summary）不自动注入上下文，要用 router_record_list / router_record_read 按需查询；任务描述写清楚就是给未来的自己留状态。",
 	"什么时候交接：阶段结束、进入新阶段、或上下文明显变长时再 router_compact，不要每一步都压。",
-	"",
-	"历史过长时自己交给自己，工具是 router_compact：它把此前的全部工作对话（含更早的交接单）一次性替换成一份**交接单**",
-	"（从工作记录生成：每条任务的状态、一句目标、子会话、最近报告；子任务挂在父任务下；",
-	"再带上需求背景四点（brief：用户的原始需求 / 为什么要做 / 任务形成过程 / 任务的规范化说明）和你用 notes 附的关键决策 / 未决事项），",
-	"原位取代那段对话，之后每步都能看到；当前这一轮一个字不动，不花一次模型调用。",
-	"什么时候调：历史很长、要开新阶段、上下文快满时；连续几轮拷问或讨论尘埃落定之后也可以——可反复调，",
-	"每次都是把此前全部历史加旧交接单换成新的一份，不会越积越多。",
-	"调完同一会话继续：会话 ID、rootSessionId、子会话树、工作记录都不变，不需要重新组队，旧子会话照样能 continue。",
-	"",
-	"交接之前先把关键决策写进任务描述（router_record_update）：交接单的来源是工作记录，对话里没进记录的东西只有 notes 能带走。",
-	"notes 写「关键决策 / 发现 / 用户纠正 / 未决事项」，每条一句，三五条以内；没有就别编。",
-	"brief 写需求背景四点（用户的原始需求 / 为什么要做这个任务 / 中间大致过程 / 任务的规范化说明）：能写就写、不掌握就留空，不强求四点全有。",
-	"用户说「不知道」、改了主意、纠正过你的地方，是最该进 notes 的——这些最容易在交接时丢。",
-	"compacted:false 不是错误，是「没有可压的新内容」（刚交接完且没有新内容、或当前是第一轮），别重试。",
+	"历史过长时调 router_compact：它把此前全部对话（含更早的交接单）一次性换成交接单（任务列表 + 需求背景四点 brief + notes 要点），",
+	"原位取代旧对话、当前轮不动，会话 ID、rootSessionId 与子会话树都不变，不需要重新组队。字段格式见工具说明。",
+	"交接之前先把关键决策写进任务描述（router_record_update）：交接单的来源是工作记录，对话里没进记录的东西只有 notes / brief 能带走。",
+	"compacted:false 表示没有可压的新内容或缩减不足，不是错误，别重试。",
 	"",
 	"决策与验收：怎么拆、拆几块由你判断；是否验收由用户决定，",
 	"用户确认后才算验收通过。会话结束不自动判任务成功；提交报告后可正常结束本轮，",
 	"模型汇总交用户判断；没有额外系统完成协议。",
 	"",
 	"角色模板（专业类型）只是职责文本，帮助选择合适类型，不注册运行时预设、不含插件树。",
-	"简单任务（单步可完成、低风险）派单个对口角色直达，不硬拉团队；角色清单见系统提示词里的角色目录或 router_role_list，详情用 router_role_read 查。",
+	"简单任务（单步可完成、低风险）派单个对口角色直达，不硬拉团队；角色清单用 router_role_list 现查，详情用 router_role_read 查。",
 	"",
 	"边界：父子邻接关系与最大深度（maxdepth）由下层宿主 DSH 配置，不是本层授权的协作拓扑；",
 	"本层不新建网络或通信通道，只负责记录、记忆与通知。"
@@ -3986,15 +3972,15 @@ const SESSION_LINK_SCHEMA = {
 	properties: {
 		sessionId: {
 			type: "string",
-			description: "关联会话 ID"
+			description: "会话 ID"
 		},
 		label: {
 			type: "string",
-			description: "展示标签"
+			description: "标签"
 		},
 		parentSessionId: {
 			type: "string",
-			description: "父会话 ID（可选，缺省表示无父会话）"
+			description: "父会话 ID"
 		}
 	},
 	required: ["sessionId", "label"]
@@ -4010,7 +3996,7 @@ const ARTIFACT_REF_SCHEMA = {
 		},
 		label: {
 			type: "string",
-			description: "展示标签"
+			description: "标签"
 		}
 	},
 	required: ["location", "label"]
@@ -4158,7 +4144,11 @@ const COLLABORATION_DIR = "collaboration";
 const UNAVAILABLE_RULES_NOTE = "规则快照不可用，用工具查记录。";
 /** 根会话快照里的工具用法与规则更新说明（纯静态，逐字稳定）。 */
 const RULES_TOOL_USAGE_HEADING = "## 工具用法与规则更新";
-const RULES_TOOL_USAGE_LINES = ["- 工作记录（task / assignment / report / summary）不自动注入上下文；查记录用 router_record_list / router_record_read，派发用 router_dispatch，交接用 router_compact（阶段结束、进入新阶段或上下文明显变长时再调）。", "- 规则（Router 手册、角色目录、角色职责）在本会话创建时固定进系统提示词；改规则只影响之后新开的会话。要让本会话生效，请人在工作台刷新该会话的规则（POST /router/collaboration/session-rules/refresh）。"].join("\n");
+const RULES_TOOL_USAGE_LINES = [
+	"- 角色清单不固定注入系统提示词：需要派发子会话时先调 router_role_list 查最新角色名与职责摘要，再按需用 router_role_read 查详情，不要凭记忆猜角色名。",
+	"- 工作记录（task / assignment / report / summary）不自动注入上下文；查记录用 router_record_list / router_record_read，派发用 router_dispatch，交接用 router_compact（阶段结束、进入新阶段或上下文明显变长时再调）。",
+	"- 规则（Router 手册或角色职责）在本会话创建时固定进系统提示词；改规则只影响之后新开的会话。要让本会话生效，请人在工作台刷新该会话的规则（POST /router/collaboration/session-rules/refresh）。"
+].join("\n");
 /** 非空字符串校验（坏入参直接拒绝，不产出误导文本）。 */
 function requireNonEmptyString(value, what) {
 	if (typeof value !== "string" || value.length === 0) throw new CollaborationError("INVALID_INPUT", `${what} 必须是非空字符串`);
@@ -4196,7 +4186,7 @@ function buildCollaborationContext(input) {
 		...renderRootSessionInfo(input)
 	];
 	if (isChild) lines.push("", ...renderRoleSection(input), ...renderChildProtocol(input));
-	else lines.push("", ...renderRoleSection(input), ...renderRoles(input.roles, input.roleCatalogFailed), "", RULES_TOOL_USAGE_HEADING, RULES_TOOL_USAGE_LINES);
+	else lines.push("", ...renderRoleSection(input), RULES_TOOL_USAGE_HEADING, RULES_TOOL_USAGE_LINES);
 	while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
 	return lines.join("\n");
 }
@@ -4253,18 +4243,6 @@ function renderChildProtocol(input) {
 	lines.push("- rootSessionId 必须由上级显式传入；拿不到就问上级，不要自行推断或猜测。");
 	return lines;
 }
-/** 角色清单段：注入名称与首行摘要（v2 两层结构）+ 用法指引；缺失/失败/为空各自如实说明并指向工具。 */
-function renderRoles(roles, failed) {
-	const header = "角色模板（专业类型）：派子会话时只写任务要求；选中角色的职责说明由代码注入子会话的系统提示词。";
-	if (failed === true) return [header, "角色目录读取失败，用 router_role_list 查询。"];
-	if (roles === void 0) return [header, "角色清单暂不可用（尚未加载完成）：用 router_role_list 查询最新。"];
-	if (roles.length === 0) return [header, "暂无角色模板：用 router_role_save 新建，或在协作页角色区创建。"];
-	return [
-		header,
-		...roles.map((role) => `- ${role.name}：${roleDutySummary(role.description) === "" ? "（无职责说明）" : roleDutySummary(role.description)}`),
-		"最新清单与详情用 router_role_list / router_role_read 查询；router_role_save 可新增或修改。"
-	];
-}
 
 //#endregion
 //#region src/collaboration/session-rules.ts
@@ -4272,6 +4250,8 @@ const NAMESPACE$1 = "collaboration";
 const SESSIONS_DIR = "sessions";
 const PROMPTS_REL = "prompts/router.md";
 const RULES_VERSION = 1;
+/** 快照内容协议号：v2 起根会话不再内联角色目录（改由 router_role_list 按需查），旧快照读盘时自动重建一次。 */
+const RULES_PROTOCOL_TAG = "router-rules-v2";
 const SAFETY_FILE = ".safety.json";
 const RULES_SUFFIX = ".rules.json";
 function sha256(text) {
@@ -4542,7 +4522,7 @@ function createSessionRulesService(deps) {
 			}),
 			now: now(),
 			sources: {
-				protocol: sha256("router-rules-v1"),
+				protocol: sha256(RULES_PROTOCOL_TAG),
 				handbook: sha256(handbook),
 				roleCatalog: sha256(JSON.stringify(catalog)),
 				duty: null,
@@ -4570,7 +4550,7 @@ function createSessionRulesService(deps) {
 			parentSessionId: input.parentSessionId,
 			now: now(),
 			sources: {
-				protocol: sha256("router-rules-v1"),
+				protocol: sha256(RULES_PROTOCOL_TAG),
 				handbook: null,
 				roleCatalog: null,
 				duty: sha256(`${input.roleName}\n${input.description}`),
@@ -4605,6 +4585,23 @@ function createSessionRulesService(deps) {
 		});
 		lazyWrites.set(sessionId, run);
 		return run;
+	}
+	function startProtocolRewrite(sessionId, file) {
+		if (lazyWrites.get(sessionId) !== void 0) return;
+		let run;
+		run = enqueueWrite(sessionId, async () => {
+			try {
+				await writeRulesFile(deps, sessionId, file, {
+					overwrite: true,
+					kind: "refresh"
+				});
+			} catch (error) {
+				warn$1("protocol snapshot rewrite failed", error);
+			}
+		}).finally(() => {
+			if (lazyWrites.get(sessionId) === run) lazyWrites.delete(sessionId);
+		});
+		lazyWrites.set(sessionId, run);
 	}
 	function stateFromSnapshot(snap, safety) {
 		return {
@@ -4643,6 +4640,17 @@ function createSessionRulesService(deps) {
 			let state = getState(sessionId);
 			if (state === void 0) {
 				const file = readRulesFileSync(deps.dataDir, sessionId);
+				if (file !== void 0 && file.kind === "root" && file.sources.protocol !== sha256(RULES_PROTOCOL_TAG)) {
+					if (!isReady()) return unavailableRulesText(deps.dataDir);
+					const rebuilt = buildRootFile(sessionId);
+					state = stateFromSnapshot(rebuilt, {
+						adoptedIds: [],
+						text: ""
+					});
+					setState(sessionId, state);
+					startProtocolRewrite(sessionId, rebuilt);
+					return applySecurity(state, sessionId);
+				}
 				if (file !== void 0) {
 					state = stateFromSnapshot(file, readSafetyFileSync(deps.dataDir, sessionId));
 					setState(sessionId, state);
@@ -6130,7 +6138,7 @@ function createProviderConcurrencyStore(dataDir) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/constants.js
+//#region ../../../dsh-model-quota/lib/constants.js
 /**
 * 额度快照契约的常量。
 *
@@ -6162,7 +6170,7 @@ const DEFAULT_QUOTA_REFRESH_MS = 5 * 6e4;
 const QUOTA_SLUG_PATTERN = /^[a-z0-9-]{1,40}$/;
 
 //#endregion
-//#region ../dsh-model-quota/lib/paths.js
+//#region ../../../dsh-model-quota/lib/paths.js
 /** 判断 slug 是否合法（文件名白名单，防路径穿越）。 */
 function isValidQuotaSlug(slug) {
 	return typeof slug === "string" && QUOTA_SLUG_PATTERN.test(slug);
@@ -6183,7 +6191,7 @@ function quotaDirectory(options = {}) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/scrub.js
+//#region ../../../dsh-model-quota/lib/scrub.js
 /**
 * 脱敏工具：契约不允许出现绝对路径。
 *
@@ -6238,7 +6246,7 @@ function describeError(error) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/normalize.js
+//#region ../../../dsh-model-quota/lib/normalize.js
 const STATES = new Set(QUOTA_STATES);
 const WINDOW_KINDS = new Set(QUOTA_WINDOW_KINDS);
 /** stateDetail 的长度上限（契约要求 ≤200 字符）。 */
@@ -6395,7 +6403,7 @@ function normalizeSnapshot(raw) {
 }
 
 //#endregion
-//#region ../dsh-model-quota/lib/read.js
+//#region ../../../dsh-model-quota/lib/read.js
 /**
 * 读 `model-quota/` 目录下全部 `*.json` 快照。
 *

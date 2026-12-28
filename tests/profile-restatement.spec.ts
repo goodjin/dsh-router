@@ -19,7 +19,7 @@ import { checkProfileRestatement } from '../src/host/presets/profile-restatement
 /* ────────────────────────── 造行小工具 ────────────────────────── */
 
 const REPO_PERSONA =
-  '你是 DSH Router 协作环境中的一个会话：协作规则在本会话开始时已固定注入系统提示词（根会话得到 Router 手册与角色目录，子会话得到自己的角色与职责），按注入的规则行事。'
+  '你是 DSH Router 协作环境中的一个会话：协作规则在本会话开始时已固定注入系统提示词（根会话得到 Router 手册，子会话得到自己的角色与职责），按注入的规则行事。'
 
 function personaRow(complete?: boolean, prefix = REPO_PERSONA): Record<string, unknown> {
   const config: Record<string, unknown> = { prefix }

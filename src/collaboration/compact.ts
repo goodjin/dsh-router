@@ -434,35 +434,28 @@ export function buildCompactTool(deps: {
   return {
     name: 'router_compact',
     description:
-      '自交接（自己交给自己）：把本会话此前的全部工作对话（含更早的交接单）一次性替换成一份**交接单**（主会话用；由你决定何时调）。' +
-      '范围：旧交接单一并被取代，当前这轮（含本次调用）一个字不动；工具调用/结果不会被切开。' +
-      '内容：从工作记录生成的任务列表（每条任务的状态、一句目标、子会话、最近报告；子任务挂在父任务下）+ 需求背景四点（brief：用户的原始需求 / 为什么要做 / 任务形成过程 / 任务的规范化说明——能写就写、不掌握可留空，不强求四点全有）+ 你用 notes 附上的关键决策 / 未决事项。' +
-      '它不花一次模型调用、不调宿主摘要器；被换掉的对话被这份交接单原位取代，之后每步都能看到。' +
-      '调完同一会话继续：会话 ID、rootSessionId、子会话树、工作记录都不变，不需要重新组队。' +
-      '什么时候调：阶段结束、进入新阶段、或上下文明显变长时；连续几轮拷问/讨论尘埃落定之后也可以——可反复调，每次都是把此前全部历史加旧交接单换成新的一份。缩减比例不足 50%（估算）时返回 compacted:false，不写 surface。' +
-      '调之前先把关键决策写进任务描述（router_record_update）——记录是交接单的来源，对话里没进记录的东西只有 notes 能带走。' +
-      '返回 compacted:false 表示没有可压的新内容（刚交接完且没有新内容 / 当前是第一轮），不是错误。',
+      '自交接：把本会话此前全部工作对话（含旧交接单）原位替换成一份交接单（从工作记录生成的任务清单 + brief 背景 + notes 要点）；' +
+      '当前轮不动、工具调用/结果不被切开，会话 ID、子会话树与工作记录不变。阶段结束或上下文明显变长时调用；' +
+      '缩减估算不足 50% 或无可压新内容时返回 compacted:false（不是错误，勿重试）。',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        rootSessionId: { type: 'string', description: '根会话 ID（显式传入；任务列表从这里的工作记录生成）' },
+        rootSessionId: { type: 'string', description: '根会话 ID（交接单任务清单从它的工作记录生成）' },
         notes: {
           type: 'array',
           items: { type: 'string' },
-          description: '可选：关键决策 / 发现 / 用户纠正 / 未决事项，每条一句。记录里没有的对话结论靠它带走。',
+          description: '可选要点（关键决策/用户纠正/未决事项，每条一句）；未写进工作记录、又必须保留的对话结论靠它带走',
         },
         brief: {
           type: 'object',
           additionalProperties: false,
-          description:
-            '可选：需求背景四点说明，写进交接单「需求背景 / 形成过程」一节。' +
-            '能写就写、不掌握可留空（不写），不强求四点全有；哪点留空哪点就不出现，整份不传则整节省略。',
+          description: '可选需求背景（能写就写、可留空；留空字段不写入交接单）',
           properties: {
-            originalRequirement: { type: 'string', description: '用户的原始需求是什么（可留空）' },
-            motivation: { type: 'string', description: '有没有说过为什么要做这个任务（可留空）' },
-            process: { type: 'string', description: '中间经过了什么样的大致过程，形成了这个任务（可留空）' },
-            spec: { type: 'string', description: '这个任务的规范化说明是什么（可留空）' },
+            originalRequirement: { type: 'string', description: '用户原始需求' },
+            motivation: { type: 'string', description: '为什么要做这个任务' },
+            process: { type: 'string', description: '任务形成过程' },
+            spec: { type: 'string', description: '任务的规范化说明' },
           },
         },
       },

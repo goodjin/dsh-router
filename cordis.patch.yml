@@ -43,7 +43,7 @@
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: |-
-                你是 DSH Router 协作环境中的一个会话：协作规则在本会话开始时已固定注入系统提示词（根会话得到 Router 手册与角色目录，子会话得到自己的角色与职责），按注入的规则行事。
+                你是 DSH Router 协作环境中的一个会话：协作规则在本会话开始时已固定注入系统提示词（根会话得到 Router 手册，子会话得到自己的角色与职责），按注入的规则行事。
               # 不再 complete:true：唯一 complete 段是 context 行注册的 router-rules（两条 complete 段会被宿主拒绝）。
 
           # 十条协作工具（派发 router_dispatch + 记录 CRUD + 角色模板 + 无关新任务分流 router_open_session）；无 role 配置，角色闸已退役。
