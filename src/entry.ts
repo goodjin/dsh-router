@@ -326,10 +326,23 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
           scFace = live
           return live
         }
+        // dsh 0.4 起宿主目录服务移到 modelController.catalog()（返回结构同 modelCatalog()）。
+        const mc = (ctx as { get?: (name: string) => unknown }).get?.('modelController') as { catalog?: () => Promise<unknown> } | undefined
+        if (mc !== undefined && typeof mc.catalog === 'function') {
+          const mcCatalog = mc.catalog.bind(mc)
+          return { modelCatalog: () => mcCatalog() }
+        }
         return undefined
       })
       return () => {
         const fromSc = catalogFromSc?.()
+        if (fromSc !== undefined) return fromSc
+        // dsh 0.4 起模型目录在 modelController.catalog()（0.3 及更早走 sessionController.modelCatalog()）。
+        const mc = (ctx as { get?: (name: string) => unknown }).get?.('modelController') as { catalog?: () => Promise<unknown> } | undefined
+        if (mc !== undefined && typeof mc.catalog === 'function') {
+          const mcCatalog = mc.catalog.bind(mc)
+          return { modelCatalog: () => mcCatalog() }
+        }
         // llm 是全局服务、也是目录的来源；目录面拿不到就现拼一份，别让派发因为一个作用域服务缺席而瘫住。
         const fallback = (llmFace as ModelListedLlm | undefined)
         if (fromSc !== undefined) return fromSc

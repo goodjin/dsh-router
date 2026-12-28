@@ -18,9 +18,11 @@ import Schema from '@deepseek-ai/schemastery'
 
 import {
   registerCollaborationRoutes,
+  wrapCatalogReader,
   type CollaborationRouteContext,
   type CollaborationSessionController,
   type CollaborationLlm,
+  type CollaborationModelCatalog,
 } from './collaboration/routes.ts'
 import type { RecordStore, RoleStore } from './collaboration/types.ts'
 import type { RouterPromptService } from './collaboration/router-prompt.ts'
@@ -76,6 +78,7 @@ export function apply(ctx: WorkbenchContext): () => void {
   // （只打一次、不刷屏），说明 models 路由会返回 unavailable:true；路由仍注册、models
   // 降级不致命。
   let scFace: CollaborationSessionController | undefined
+  let mcFace: { catalog: () => Promise<CollaborationModelCatalog> | CollaborationModelCatalog } | undefined
   let scWarned = false
   const warnScUnavailable = (): void => {
     if (scWarned) return
@@ -99,11 +102,13 @@ export function apply(ctx: WorkbenchContext): () => void {
   } else {
     track(injectFn(['sessionController'], (child) => {
       const sc = (child as { sessionController?: CollaborationSessionController }).sessionController
-      if (sc !== undefined && typeof sc.modelCatalog === 'function') {
-        scFace = sc
-      } else {
-        warnScUnavailable()
-      }
+      if (sc !== undefined && typeof sc.modelCatalog === 'function') scFace = sc
+      else if (mcFace === undefined) warnScUnavailable()
+    }))
+    // dsh 0.4 起目录服务移到 modelController.catalog()（0.3 及更早只有 sessionController.modelCatalog()）。
+    track(injectFn(['modelController'], (child) => {
+      const mc = (child as { modelController?: { catalog?: () => Promise<CollaborationModelCatalog> | CollaborationModelCatalog } }).modelController
+      if (mc !== undefined && typeof mc.catalog === 'function') mcFace = { catalog: () => mc.catalog!() }
     }))
     // llm 与 sessionController 分开注入：缺 llm 不影响 models 路由降级、缺 sessionController 不影响 llm。
     track(injectFn(['llm'], (child) => {
@@ -122,7 +127,7 @@ export function apply(ctx: WorkbenchContext): () => void {
       routerPrompt: ctx.routerCollaboration.routerPrompt,
       sessionRules: ctx.routerCollaboration.sessionRules,
       prefixStats: ctx.routerCollaboration.prefixStats,
-      sessionController: () => scFace,
+      sessionController: wrapCatalogReader(scFace, mcFace),
       llm: () => llmFace,
       modelLevels: ctx.routerCollaboration.modelLevels,
       modelWeights: ctx.routerCollaboration.modelWeights,

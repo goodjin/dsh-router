@@ -112,9 +112,24 @@ export interface ModelCatalog {
   failures: readonly ModelCatalogFailure[]
 }
 
+export type CollaborationModelCatalog = ModelCatalog
+
 /** 会话控制器最小面（models 路由用；可选依赖，缺席即清单 unavailable）。 */
 export interface CollaborationSessionController {
-  modelCatalog(): Promise<ModelCatalog> | ModelCatalog
+  modelCatalog?(): Promise<ModelCatalog> | ModelCatalog
+  /** dsh 0.4+ 的 modelController 由调用方适配成 modelCatalog 注入本面。 */
+}
+
+/** 从会话控制器（≤0.3）或模型控制器（≥0.4，`catalog()`）读取目录的最小包装。 */
+export function wrapCatalogReader(
+  sc: { modelCatalog?: () => Promise<ModelCatalog> | ModelCatalog } | undefined,
+  mc: { catalog: () => Promise<ModelCatalog> | ModelCatalog } | undefined,
+): (() => CollaborationSessionController | undefined) {
+  return () => {
+    if (sc !== undefined && typeof sc.modelCatalog === 'function') return { modelCatalog: sc.modelCatalog.bind(sc) }
+    if (mc !== undefined && typeof mc.catalog === 'function') return { modelCatalog: () => mc.catalog() }
+    return undefined
+  }
 }
 
 /** POST 体上限：1MiB（1024×1024）简单 UI 传输限（非源存储约束）；按累计字节计，非 string 长度。 */

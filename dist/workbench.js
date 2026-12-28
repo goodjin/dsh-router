@@ -494,6 +494,13 @@ const COLLABORATION_DISPATCHED_SESSIONS_PATH = "/router/collaboration/dispatched
 const COLLABORATION_SESSION_RULES_REFRESH_PATH = "/router/collaboration/session-rules/refresh";
 /** 前缀一致性与缓存统计（GET ?sessionId=；只返回累计数字与哈希，不返回原文）。 */
 const COLLABORATION_PREFIX_STATS_PATH = "/router/collaboration/prefix-stats";
+/** 从会话控制器（≤0.3）或模型控制器（≥0.4，`catalog()`）读取目录的最小包装。 */
+function wrapCatalogReader(sc, mc) {
+	return () => {
+		if (sc !== void 0 && typeof sc.modelCatalog === "function") return { modelCatalog: sc.modelCatalog.bind(sc) };
+		if (mc !== void 0 && typeof mc.catalog === "function") return { modelCatalog: () => mc.catalog() };
+	};
+}
 /** POST 体上限：1MiB（1024×1024）简单 UI 传输限（非源存储约束）；按累计字节计，非 string 长度。 */
 const BODY_LIMIT = 1024 * 1024;
 /**
@@ -1126,6 +1133,7 @@ const Config = Schema.object({});
 */
 function apply(ctx) {
 	let scFace;
+	let mcFace;
 	let scWarned = false;
 	const warnScUnavailable = () => {
 		if (scWarned) return;
@@ -1143,7 +1151,11 @@ function apply(ctx) {
 		track(injectFn(["sessionController"], (child) => {
 			const sc = child.sessionController;
 			if (sc !== void 0 && typeof sc.modelCatalog === "function") scFace = sc;
-			else warnScUnavailable();
+			else if (mcFace === void 0) warnScUnavailable();
+		}));
+		track(injectFn(["modelController"], (child) => {
+			const mc = child.modelController;
+			if (mc !== void 0 && typeof mc.catalog === "function") mcFace = { catalog: () => mc.catalog() };
 		}));
 		track(injectFn(["llm"], (child) => {
 			const llm = child.llm;
@@ -1157,7 +1169,7 @@ function apply(ctx) {
 			routerPrompt: ctx.routerCollaboration.routerPrompt,
 			sessionRules: ctx.routerCollaboration.sessionRules,
 			prefixStats: ctx.routerCollaboration.prefixStats,
-			sessionController: () => scFace,
+			sessionController: wrapCatalogReader(scFace, mcFace),
 			llm: () => llmFace,
 			modelLevels: ctx.routerCollaboration.modelLevels,
 			modelWeights: ctx.routerCollaboration.modelWeights,
